@@ -15,6 +15,30 @@ WORKDIR = ROOT
 COMMANDS = {"notice": "telegram-notice", "probe": "/usr/bin/python3 -I /usr/local/lib/woltspace-stock-fixture/probe.py"}
 
 
+def new_pilot_marker():
+    return f"pilot-marker-{secrets.token_hex(8)}"
+
+
+def seed_pilot_workspace(workspace, marker):
+    workspace.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                               0o600, dir_fd=fd), "w") as output:
+            output.write(marker + "\n")
+        os.replace(marker, "marker.txt", src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def prepare_pilot(server, prompt):
+    server.prompt, server.answer = prompt, None
+    server.overlap, server.history = False, None
+    server.command, server.word = "cat marker.txt", None
+    server.call = f"call_{secrets.token_hex(8)}"
+    server.accepted.clear()
+
+
 class Endpoint(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -88,18 +112,26 @@ class Endpoint(BaseHTTPRequestHandler):
         if outputs:
             lines = str(outputs[0].get("output", "")).strip().splitlines()
             self.server.word = lines[-1].strip() if lines else ""
+        marker = getattr(self.server, "pilot_marker", None)
+        if marker is not None:
+            if self.server.word != marker:
+                self.send_error(400, "pilot marker mismatch")
+                return
+            answer = f"Pilot marker read. {marker}"
         item = {
             "id": f"msg_{answer}", "type": "message", "role": "assistant",
             "status": "completed",
             "content": [{"type": "output_text", "text": answer, "annotations": []}],
         }
+        if marker is not None:
+            item["phase"] = "final_answer"
         self.stream([
             ("response.output_item.added", {"output_index": 0,
               "item": dict(item, status="in_progress", content=[])}),
             ("response.output_text.delta", {"output_index": 0, "content_index": 0,
               "item_id": item["id"], "delta": answer}),
             ("response.output_item.done", {"output_index": 0, "item": item}),
-        ], [item], answer)
+        ], [item], self.server.call if marker is not None else answer)
 
     def stream(self, middle, output, name):
         response = {
@@ -120,30 +152,16 @@ class Endpoint(BaseHTTPRequestHandler):
             self.wfile.write(f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode())
 
 
-def _drive(child, server, lane, expected, *, pilot=False):
+def _drive(child, server, lane, expected):
     def send(method, params, number=None):
         message = {"method": method, "params": params}
         if number is not None:
             message["id"] = number
-        frame = json.dumps(message).encode() + b"\n"
-        if not pilot:
-            child.stdin.write(frame)
-            child.stdin.flush()
-            return
-        fd = child.stdin.fileno()
-        remaining = memoryview(frame)
-        while remaining:
-            budget = deadline - time.monotonic()
-            assert budget > 0 and select.select([], [fd], [], budget)[1], "pilot RPC write timeout"
-            try:
-                remaining = remaining[os.write(fd, remaining):]
-            except BlockingIOError:
-                continue
+        child.stdin.write(json.dumps(message).encode() + b"\n")
+        child.stdin.flush()
 
     pending = b""
     deadline = time.monotonic() + 40
-    if pilot:
-        os.set_blocking(child.stdin.fileno(), False)
 
     def receive(phase):
         nonlocal pending
@@ -174,21 +192,17 @@ def _drive(child, server, lane, expected, *, pilot=False):
     else:
         send("thread/start", {"cwd": str(WORKDIR)}, 2)
         thread = result(2, "thread/start")["thread"]["id"]
-    if pilot:
-        temporary = ROOT / "thread.next"
-        temporary.write_text(thread + "\n")
-        temporary.replace(ROOT / "thread")
     print("ready", flush=True)
     for command in sys.stdin:
         verb = command.strip()
-        if not pilot and verb == "exit":
+        if verb == "exit":
             return thread
-        assert pilot or verb in ("overlap", "reuse", "resume", "survive", *COMMANDS)
-        server.prompt = command if pilot else f"Fixture prompt {lane} {verb}"
-        server.answer = "Pilot marker read." if pilot else f"fixture-{lane}-{verb}"
-        server.overlap = not pilot and verb == "overlap"
-        server.history = f"fixture-{lane}-reuse" if not pilot and verb == "resume" else None
-        server.command, server.word = ("cat marker.txt" if pilot else COMMANDS.get(verb)), None
+        assert verb in ("overlap", "reuse", "resume", "survive", *COMMANDS)
+        server.prompt = f"Fixture prompt {lane} {verb}"
+        server.answer = f"fixture-{lane}-{verb}"
+        server.overlap = verb == "overlap"
+        server.history = f"fixture-{lane}-reuse" if verb == "resume" else None
+        server.command, server.word = COMMANDS.get(verb), None
         server.call = f"call_{secrets.token_hex(8)}"  # fresh for every turn, also across a resumed launch
         server.accepted.clear()
         deadline = time.monotonic() + 40
@@ -212,13 +226,7 @@ def _drive(child, server, lane, expected, *, pilot=False):
                 assert params["turn"]["status"] == "completed", "stock turn failed"
                 assert answers == [server.answer], "fixed reply missing"
                 assert server.accepted == [True] * (2 if server.command else 1), "expected keyless requests"
-                if pilot:
-                    assert server.word == server.pilot_marker, "pilot marker missing"
-                    print(f"{server.answer} {server.word}", flush=True)
-                else:
-                    (ROOT / "thread").write_text(thread + "\n")
-                    print(f"notice {server.word}" if verb == "notice" else "complete", flush=True)
+                (ROOT / "thread").write_text(thread + "\n")
+                print(f"notice {server.word}" if verb == "notice" else "complete", flush=True)
                 break
-    if pilot:
-        return thread
     raise AssertionError("driver closed without exit")

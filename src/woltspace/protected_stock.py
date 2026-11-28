@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import select
 import signal
 import socket
@@ -14,7 +13,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from . import dummy_broker, protected_launcher as launcher, protected_pane
+from . import dummy_broker, protected_launcher as launcher, protected_chat, protected_pane
 from .broker_startup import protected
 
 NOTICE_WORDS = ("ok", "denied", "unavailable", "unknown")  # anything else the helper sees is "refused"
@@ -136,7 +135,7 @@ def serve(fd, state, principal):
     control, home = state / "control", state / "home"
     pilot = launcher.stock_profile() == launcher.PILOT_PROFILE
     worker.ROOT, worker.WORKDIR = control, home / "workspace" if pilot else home
-    marker = f"pilot-marker-{secrets.token_hex(8)}" if pilot else None
+    marker = worker.new_pilot_marker() if pilot else None
     with socket.socket(fileno=fd) as channel, HTTPServer(("127.0.0.1", 0), worker.Endpoint) as endpoint:
         channel.settimeout(2)
         raw, _, flags, _ = channel.recvmsg(512)
@@ -184,7 +183,7 @@ enabled = false
                         os.setuid(launcher.WORKER_UID)
                         os.chdir(home)
                         if pilot:
-                            seed_workspace(worker.WORKDIR, marker)
+                            worker.seed_pilot_workspace(worker.WORKDIR, marker)
                         with os.fdopen(config_file, "rb") as incoming, os.fdopen(
                             os.open("config.toml", os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
                                     os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb"
@@ -204,9 +203,14 @@ enabled = false
                 threading.Thread(target=endpoint.serve_forever, daemon=True).start()
                 child = SimpleNamespace(stdin=os.fdopen(engine_in[1], "wb"),
                                         stdout=os.fdopen(engine_out[0], "rb"))
-                driver = drive_pilot if pilot else drive
-                threading.Thread(target=driver, args=(worker, child, endpoint, bound,
-                                                      principal, expected, finished), daemon=True).start()
+                if pilot:
+                    driver = threading.Thread(target=drive_pilot, args=(
+                        child, worker.WORKDIR, control / "thread", expected,
+                        lambda text: worker.prepare_pilot(endpoint, text), finished), daemon=True)
+                else:
+                    driver = threading.Thread(target=drive, args=(
+                        worker, child, endpoint, bound, principal, expected, finished), daemon=True)
+                driver.start()
                 relay.start()
                 closed = select.poll()
                 closed.register(0, select.POLLHUP | select.POLLRDHUP | select.POLLERR)
@@ -218,19 +222,7 @@ enabled = false
     return 0
 
 
-def seed_workspace(workspace, marker):
-    workspace.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                               0o600, dir_fd=fd), "w") as output:
-            output.write(marker + "\n")
-        os.replace(marker, "marker.txt", src_dir_fd=fd, dst_dir_fd=fd)
-    finally:
-        os.close(fd)
-
-
-def drive_pilot(worker, child, endpoint, bound, principal, expected, finished):
+def drive_pilot(child, workspace, thread_file, expected, prepare, finished):
     def commands():
         limit = protected_pane.MAX_INPUT * 2 + 3  # JSON escapes only quote, backslash, tab and LF
         for line in iter(lambda: sys.stdin.buffer.readline(limit + 1), b""):
@@ -241,20 +233,15 @@ def drive_pilot(worker, child, endpoint, bound, principal, expected, finished):
                 raise ValueError("invalid pilot frame")
             yield text
 
-    def output(value, *, flush=False):
-        if value == "ready":
-            frame = launcher.PILOT_READY
-        else:
-            frame = launcher.PILOT_REPLY + protected_pane.display_text(value).encode() + b"\n"
+    def write(frame):
         sys.stdout.buffer.write(frame)
         sys.stdout.buffer.flush()
 
     try:
-        worker.sys = SimpleNamespace(stdin=commands())
-        worker.print = output
-        worker._drive(child, endpoint, principal, expected, pilot=True)
-    except (AssertionError, OSError, ValueError, KeyError):
-        output("Pilot turn unavailable.")
+        protected_chat.run(child, workspace, thread_file, expected, commands(),
+                           lambda: write(launcher.PILOT_READY),
+                           lambda text: write(launcher.PILOT_REPLY + text.encode() + b"\n"),
+                           prepare)
     finally:
         finished.set()
 

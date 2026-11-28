@@ -20,7 +20,7 @@ import termios
 import time
 import tty
 
-from . import dummy_broker, protected_pane
+from . import dummy_broker, protected_chat, protected_pane
 
 PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
@@ -367,8 +367,12 @@ def bridge(session, attempt):
         conn.connect(str(PATH))
         req = {"op": "launch-redeem", "session": session, "attempt": attempt}
         conn.sendall(json.dumps(req).encode() + b"\n")
+        failure = PILOT_REPLY + protected_chat.UNAVAILABLE.encode() + b"\n"
         with conn.makefile("rb", buffering=0) as io:
-            ready_message = io.readline(max(len(READY), len(STOCK_READY), len(PILOT_READY)) + 1)
+            ready_message = io.readline(max(map(len, (READY, STOCK_READY, PILOT_READY, failure))) + 1)
+            if ready_message == failure:
+                print(protected_chat.UNAVAILABLE, flush=True)
+                return 1
             if ready_message not in (READY, STOCK_READY, PILOT_READY):
                 return 1
         allowed = OUTPUT + STOCK_OUTPUT if ready_message == STOCK_READY else OUTPUT

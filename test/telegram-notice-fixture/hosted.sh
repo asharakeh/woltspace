@@ -346,7 +346,10 @@ if ! inside sh -c 'test -p "$1/request" && test -p "$1/reply" && test -d "$2/hom
     phase=sibling-target; line=$LINENO; exit 1  # a missing target would be "fenced" by ENOENT, not by the fence
 fi
 printf '%s %s /usr/bin/telegram-notice 7777\n' "$a_state/action" "$a_engine" | \
-    inside sh -c 'cat >"$1/home/probe-target"; chown 991:991 "$1/home/probe-target"' sh "$b_state"
+    docker exec -i -u 0 "$container" sh -c 'cat >"$1/home/probe-target"; chown 991:991 "$1/home/probe-target"' sh "$b_state"
+if [[ $(inside sh -c 'wc -w <"$1/home/probe-target"' sh "$b_state") != 4 ]]; then  # -i: without it cat got no stdin
+    phase=sibling-target; line=$LINENO; exit 1
+fi
 post "/sessions/$b/resume" '{"prompt":"fixture-probe"}'
 wait_for shows "$b_pane" 'fixture complete' 1
 probe_verdict "$b_state/home"

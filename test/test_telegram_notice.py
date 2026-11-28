@@ -213,3 +213,29 @@ def test_stop_interrupts_a_stalled_notice_and_admits_nothing_buffered(tmp_path, 
     assert time.monotonic() - started < 3 and not relay.is_alive() and not action.exists()
     assert call.communicate(timeout=10)[0] == b"unknown\n"  # submitted: ambiguous, never another call's word
     assert len(broker.requests) == 1 and bound.broken
+
+
+FENCED = ["ran", "target ok", *(f"{check} EACCES" for check in
+          "request reply listing fd cwd root stdin environ signal unix lodge".split()), "helper 4 unavailable", "result fenced"]
+
+
+@pytest.mark.parametrize("status, phase", [
+    (FENCED, "fenced"),
+    (None, "sibling-probe-none"),
+    ([line.replace("signal EACCES", "signal open") for line in FENCED[:-1]] + ["result open"], "sibling-open-signal"),
+    (FENCED[:5], "sibling-probe-crash"),
+    (["ran", "target other"], "sibling-probe-target"),
+    ([line.replace("fd EACCES", "fd EXSECRETBYTES") for line in FENCED], "sibling-probe-other"),  # errno-shaped, unlisted
+    ([line.replace("helper 4", "helper 41") for line in FENCED], "sibling-probe-other"),
+])
+def test_hosted_probe_verdict_reads_only_listed_words(tmp_path, status, phase):
+    """The hosted classifier of B's worker-written probe-status: fixed phases, and a log of listed literals only."""
+    script = (Path(__file__).parent / "telegram-notice-fixture" / "hosted.sh").read_text()
+    verdict = script[script.index("known() {"):script.index("\n}\n", script.index("probe_verdict() {")) + 3]
+    if status is not None:
+        (tmp_path / "probe-status").write_text("\n".join(status) + "\n")
+    run = subprocess.run(["bash", "-c", 'set -Eeuo pipefail; inside() { [[ -e $2 ]] && cat "$2"; }\n' + verdict +
+                          'phase=fenced; trap \'echo "phase=$phase"\' EXIT; probe_verdict "$1" 3>&1', "bash", str(tmp_path)],
+                         capture_output=True, text=True, timeout=30)
+    assert run.stdout.splitlines()[-1] == f"phase={phase}" and (run.returncode == 0) == (phase == "fenced")
+    assert "SECRET" not in run.stdout and "41" not in run.stdout

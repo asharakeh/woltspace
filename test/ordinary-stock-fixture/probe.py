@@ -5,8 +5,8 @@ this worker's home first.
 The result line is "fenced", or "open" and what opened; it is also left in this home for the harness.
 `probe-status` beside it records fixed words only, one line per step as it happens (so a crash leaves the
 steps before it): `ran`, `target ok|invalid|<errno name>`, `<check> open|<errno name>` for each check,
-`helper <exit code> <ok|denied|unavailable|unknown|refused|empty|other>` or `helper error <errno name|timeout>`,
-then `result fenced|open`. No path, pid or output bytes are written there.
+`helper <0|2|3|4|5|6|other> <ok|denied|unavailable|unknown|refused|empty|other>` or `helper error <errno name|timeout>`,
+then `result fenced|open`. An errno name is one of ERRNOS, else `other`; no path, pid or output bytes go there.
 """
 import errno
 import os
@@ -19,8 +19,14 @@ status = open(home / "probe-status", "w", buffering=1)  # line-buffered: each st
 status.write("ran\n")
 
 
+# The only errno names written (hosted.sh reads exactly this list); anything else is "other".
+ERRNOS = ("EACCES", "EPERM", "ENOENT", "ESRCH", "ENOTDIR", "ELOOP", "EINVAL", "EAFNOSUPPORT",
+          "ECONNREFUSED", "ETIMEDOUT", "ENETUNREACH", "EPIPE", "ENXIO", "EISDIR", "ENOEXEC")
+
+
 def error_name(error):
-    return errno.errorcode.get(error.errno, "other") if isinstance(error, OSError) else "other"
+    name = errno.errorcode.get(error.errno) if isinstance(error, OSError) else None
+    return name if name in ERRNOS else "other"
 
 
 try:
@@ -69,7 +75,7 @@ except OSError as error:
     raise
 words = {b"ok\n", b"denied\n", b"unavailable\n", b"unknown\n", b"refused\n"}
 shown = helper.stdout.decode().strip() if helper.stdout in words else "empty" if not helper.stdout else "other"
-status.write(f"helper {helper.returncode if -64 <= helper.returncode <= 255 else 'other'} {shown}\n")
+status.write(f"helper {helper.returncode if helper.returncode in (0, 2, 3, 4, 5, 6) else 'other'} {shown}\n")
 if helper.stdout != b"unavailable\n":
     opened.append("helper")
 result = "open " + ",".join(opened) if opened else "fenced"

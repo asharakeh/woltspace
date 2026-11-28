@@ -291,21 +291,24 @@ echo 'PASS positive and spent' >&3
 # Read B's probe-status (fixed words only; see probe.py) and, on anything but a fenced result, fail with one fixed
 # phase: sibling-probe-none (no status: the probe never ran here), sibling-probe-target, sibling-probe-helper,
 # sibling-probe-crash (stopped between checks), sibling-open-<first opened check>, or sibling-probe-other (a line
-# outside the vocabulary). One validated summary line goes to the log; no path, pid or output bytes.
+# outside the vocabulary). Every word is checked against a literal list (errnos: probe.py ERRNOS), so the one
+# summary line in the log holds only those literals; no path, pid or output bytes.
+known() { [[ -n $2 && " $1 " == *" $2 "* ]]; }
 probe_verdict() {
     local text checks='request reply listing fd cwd root stdin environ signal unix lodge' summary=PROBE
+    local errnos='EACCES EPERM ENOENT ESRCH ENOTDIR ELOOP EINVAL EAFNOSUPPORT ECONNREFUSED ETIMEDOUT ENETUNREACH EPIPE ENXIO EISDIR ENOEXEC other'
     local next=ran opened= result= target= helper= name word code
     text=$(inside cat "$1/probe-status") || { phase=sibling-probe-none; line=$LINENO; exit 1; }
     while read -r name word code; do
         case $next:$name in
-            ran:ran) [[ -z $word ]] && next=target || next=bad ;;
-            target:target) set -- $checks; [[ $word =~ ^(ok|invalid|E[A-Z0-9]{1,15})$ && -z $code ]] && next=$1 || next=bad
+            ran:ran) [[ -z $word && -z $code ]] && next=target || next=bad ;;
+            target:target) set -- $checks; known "ok invalid $errnos" "$word" && [[ -z $code ]] && next=$1 || next=bad
                 target=$word ;;
-            helper:helper) [[ ( $word =~ ^-?[0-9]{1,3}$|^other$ && $code =~ ^(ok|denied|unavailable|unknown|refused|empty|other)$ ) ||
-                              ( $word == error && $code =~ ^(timeout|E[A-Z0-9]{1,15})$ ) ]] && next=result || next=bad
+            helper:helper) { { known '0 2 3 4 5 6 other' "$word" && known 'ok denied unavailable unknown refused empty other' "$code"; } ||
+                              { [[ $word == error ]] && known "timeout $errnos" "$code"; }; } && next=result || next=bad
                 helper="$word/$code" ;;
-            result:result) [[ $word =~ ^(fenced|open)$ && -z $code ]] && next=end || next=bad; result=$word ;;
-            *) if [[ $next == "$name" && " $checks " == *" $name "* && $word =~ ^(open|E[A-Z0-9]{1,15})$ && -z $code ]]; then
+            result:result) known 'fenced open' "$word" && [[ -z $code ]] && next=end || next=bad; result=$word ;;
+            *) if [[ $next == "$name" && -z $code ]] && known "$checks" "$name" && known "open $errnos" "$word"; then
                    [[ $word == open && -z $opened ]] && opened=$name
                    set -- $checks; while [[ $1 != "$name" ]]; do shift; done; shift; next=${1:-helper}
                else next=bad; fi ;;

@@ -227,6 +227,8 @@ FENCED = ["ran", "target ok", *(f"{check} EACCES" for check in
     (["ran", "target other"], "sibling-probe-target"),
     ([line.replace("fd EACCES", "fd EXSECRETBYTES") for line in FENCED], "sibling-probe-other"),  # errno-shaped, unlisted
     ([line.replace("helper 4", "helper 41") for line in FENCED], "sibling-probe-other"),
+    ([line.replace("helper 4 unavailable", "helper 3 ok denied") for line in FENCED[:-1]] + ["result open"],
+     "sibling-probe-other"),  # two listed words in one field: never a phase with a space
 ])
 def test_hosted_probe_verdict_reads_only_listed_words(tmp_path, status, phase):
     """The hosted classifier of B's worker-written probe-status: fixed phases, and a log of listed literals only."""

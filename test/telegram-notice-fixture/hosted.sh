@@ -296,13 +296,14 @@ echo 'PASS positive and spent' >&3
 # sibling-probe-crash (stopped between checks), sibling-open-<first opened check>, or sibling-probe-other (a line
 # outside the vocabulary). Every word is checked against a literal list (errnos: probe.py ERRNOS), so the one
 # summary line in the log holds only those literals; no path, pid or output bytes.
-known() { [[ -n $2 && " $1 " == *" $2 "* ]]; }
+known() { [[ -n $2 && $2 != *[[:space:]]* && " $1 " == *" $2 "* ]]; }  # exactly one listed word
 probe_verdict() {
     local text checks='request reply listing fd cwd root stdin environ signal unix lodge' summary=PROBE
     local errnos='EACCES EPERM ENOENT ESRCH ENOTDIR ELOOP EINVAL EAFNOSUPPORT ECONNREFUSED ETIMEDOUT ENETUNREACH EPIPE ENXIO EISDIR ENOEXEC other'
-    local next=ran opened= result= target= helper= name word code
+    local next=ran opened= result= target= helper= name word code rest
     text=$(inside cat "$1/probe-status") || { phase=sibling-probe-none; line=$LINENO; exit 1; }
-    while read -r name word code; do
+    while read -r name word code rest; do
+        [[ -z $rest ]] || { next=bad; break; }  # at most three words a line
         case $next:$name in
             ran:ran) [[ -z $word && -z $code ]] && next=target || next=bad ;;
             target:target) set -- $checks; known "ok invalid $errnos" "$word" && [[ -z $code ]] && next=$1 || next=bad

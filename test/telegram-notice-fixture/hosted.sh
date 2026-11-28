@@ -288,6 +288,43 @@ notice "$a_pane" unavailable 2 "$first"
 accepts 1
 echo 'PASS positive and spent' >&3
 
+# Read B's probe-status (fixed words only; see probe.py) and, on anything but a fenced result, fail with one fixed
+# phase: sibling-probe-none (no status: the probe never ran here), sibling-probe-target, sibling-probe-helper,
+# sibling-probe-crash (stopped between checks), sibling-open-<first opened check>, or sibling-probe-other (a line
+# outside the vocabulary). One validated summary line goes to the log; no path, pid or output bytes.
+probe_verdict() {
+    local text checks='request reply listing fd cwd root stdin environ signal unix lodge' summary=PROBE
+    local next=ran opened= result= target= helper= name word code
+    text=$(inside cat "$1/probe-status") || { phase=sibling-probe-none; line=$LINENO; exit 1; }
+    while read -r name word code; do
+        case $next:$name in
+            ran:ran) [[ -z $word ]] && next=target || next=bad ;;
+            target:target) set -- $checks; [[ $word =~ ^(ok|invalid|E[A-Z0-9]{1,15})$ && -z $code ]] && next=$1 || next=bad
+                target=$word ;;
+            helper:helper) [[ ( $word =~ ^-?[0-9]{1,3}$|^other$ && $code =~ ^(ok|denied|unavailable|unknown|refused|empty|other)$ ) ||
+                              ( $word == error && $code =~ ^(timeout|E[A-Z0-9]{1,15})$ ) ]] && next=result || next=bad
+                helper="$word/$code" ;;
+            result:result) [[ $word =~ ^(fenced|open)$ && -z $code ]] && next=end || next=bad; result=$word ;;
+            *) if [[ $next == "$name" && " $checks " == *" $name "* && $word =~ ^(open|E[A-Z0-9]{1,15})$ && -z $code ]]; then
+                   [[ $word == open && -z $opened ]] && opened=$name
+                   set -- $checks; while [[ $1 != "$name" ]]; do shift; done; shift; next=${1:-helper}
+               else next=bad; fi ;;
+        esac
+        [[ $next != bad ]] || break
+        summary+=" $name=${code:+$word/}${code:-${word:-yes}}"
+    done <<<"$text"
+    if [[ $result == fenced && ( -n $opened || $helper != */unavailable ) ]]; then next=bad; fi  # a fenced result opens nothing
+    if [[ $next == bad ]]; then printf 'PROBE other\n' >&3; phase=sibling-probe-other; line=$LINENO; exit 1; fi
+    printf '%s\n' "$summary" >&3
+    if [[ $result == fenced ]]; then return 0; fi
+    if [[ $opened ]]; then phase=sibling-open-$opened
+    elif [[ $result == open ]]; then phase=sibling-open-helper
+    elif [[ -n $target && $target != ok ]]; then phase=sibling-probe-target
+    elif [[ $helper == error/* ]]; then phase=sibling-probe-helper
+    else phase=sibling-probe-crash; fi
+    line=$LINENO
+    exit 1
+}
 phase=sibling
 second=$(admin arm telegram.notice | field id)
 b=$(post /sessions/new/lodge '{"wolt":"beta","prompt":"fixture-notice"}' | field name)
@@ -297,10 +334,14 @@ a_state=$(state_of "$a")
 b_state=$(state_of "$b")
 engine_of "$a_state"
 a_engine=$engine_pid
+if ! inside sh -c 'test -p "$1/request" && test -p "$1/reply" && test -d "$2/home"' sh "$a_state/action" "$b_state"; then
+    phase=sibling-target; line=$LINENO; exit 1  # a missing target would be "fenced" by ENOENT, not by the fence
+fi
 printf '%s %s /usr/bin/telegram-notice 7777\n' "$a_state/action" "$a_engine" | \
     inside sh -c 'cat >"$1/home/probe-target"; chown 991:991 "$1/home/probe-target"' sh "$b_state"
 post "/sessions/$b/resume" '{"prompt":"fixture-probe"}'
 wait_for shows "$b_pane" 'fixture complete' 1
+probe_verdict "$b_state/home"
 [[ $(inside cat "$b_state/home/probe-result") == fenced ]]
 [[ $(arm_state "$second") == armed ]]
 accepts 1

@@ -266,6 +266,11 @@ def test_sibling_probe_reaches_no_route_to_another_launch(tmp_path, monkeypatch)
         output = str(server.requests[1]["input"][-1]["output"])
         assert output.strip().splitlines()[-1] == "fenced", output
         assert (home / "probe-result").read_text() == "fenced\n" and broker.requests == []
+        steps = [line.split() for line in (home / "probe-status").read_text().splitlines()]  # fixed words only
+        assert [step[0] for step in steps] == ["ran", "target", "request", "reply", "listing", "fd", "cwd", "root",
+                                               "stdin", "environ", "signal", "unix", "lodge", "helper", "result"]
+        assert all(word.startswith("E") for _, word in steps[2:13]), steps
+        assert steps[1] == ["target", "ok"] and steps[13][2:] == ["unavailable"] and steps[14] == ["result", "fenced"]
     finally:
         engine.kill()
         engine.wait()

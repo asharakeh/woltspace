@@ -379,7 +379,7 @@ def test_capacity_is_a_fixed_refusal(store, owner):
 
 def test_admin_client_over_the_real_socket(store, owner, capsys):
     b = broker.Broker(store)
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="wsb.") as short:  # AF_UNIX path limit
+    with tempfile.TemporaryDirectory(prefix="wsb.") as short:  # AF_UNIX path limit
         path = Path(short) / "admin.sock"
         broker.listen(path).close()
         server = broker.listen(path)  # a stale socket from an unclean stop is replaced

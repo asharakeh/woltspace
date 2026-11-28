@@ -724,3 +724,30 @@ class TestResumeRacesARest:
         assert _paste_into_live_agent(reg, "testwolt", self.NAME, "running", "claude", "hello") is False
         mock_paste.assert_not_called()
         assert reg._read("testwolt", self.NAME)["status"] == "resting"
+
+
+@pytest.mark.parametrize(("markers", "pane", "expected"), [
+    ({}, "%7", "first second"),
+    ({"attempt": "a", "stock_attempt": "a"}, "%7", "first second"),
+    ({"attempt": "a", "stock_attempt": "a", "stock_pilot_attempt": "b"}, "%7", "first second"),
+    ({"attempt": "a", "stock_attempt": "a", "stock_pilot_attempt": "a"}, "%8", "first second"),
+    ({"attempt": "a", "stock_attempt": "a", "stock_pilot_attempt": "a"}, "%7", "first\nsecond"),
+])
+def test_resume_preserves_multiline_only_for_the_published_pilot_pane(
+    wolt_env, monkeypatch, markers, pane, expected
+):
+    import sessions
+    from woltspace import protected_launcher
+
+    name = "testwolt-chompy-dam-abc123"
+    registry = sessions.SessionRegistry(wolt_env)
+    registry.update(name, wolt="testwolt", status="running", runtime=_agent_in("%7").to_record(), **markers)
+    seen = []
+    monkeypatch.setattr(protected_launcher, "stock_profile", lambda: protected_launcher.PILOT_PROFILE)
+    monkeypatch.setattr(sessions, "_tmux_alive", lambda *_: True)
+    monkeypatch.setattr(sessions, "_await_input_ready", lambda *_: True)
+    monkeypatch.setattr(sessions, "resolve_agent_handle", lambda *_a, **_kw: _agent_in(pane))
+    monkeypatch.setattr(sessions, "_tmux_paste", lambda target, text, **_kw: seen.append((target.pane_id, text)))
+    for _ in range(2):
+        assert sessions.resume_session(name, "first\nsecond")["status"] == "delivered"
+    assert seen == [(pane, expected)] * 2

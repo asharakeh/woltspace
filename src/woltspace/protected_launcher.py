@@ -382,6 +382,8 @@ def bridge(session, attempt):
         original = termios.tcgetattr(fd)
         try:
             if pilot:
+                sys.stdout.buffer.write(protected_pane.PASTE_ON)
+                sys.stdout.buffer.flush()
                 tty.setraw(fd, termios.TCSAFLUSH)
                 settings = termios.tcgetattr(fd)
                 settings[1] = original[1]  # retain normal terminal output processing
@@ -390,8 +392,6 @@ def bridge(session, attempt):
                 tty.setcbreak(fd, termios.TCSAFLUSH)
             if prctl(15, ctypes.c_char_p(PROCESS), 0, 0, 0):
                 return 1
-            if pilot:
-                sys.stdout.buffer.write(protected_pane.PASTE_ON)
             sys.stdout.buffer.write(ready_message)
             sys.stdout.buffer.flush()
             pending = b""

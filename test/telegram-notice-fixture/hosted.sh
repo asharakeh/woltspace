@@ -219,6 +219,37 @@ ok grant alpha telegram.notice
 echo 'PASS boot' >&3
 
 if [[ $profile == stock-pilot ]]; then
+    pilot_readback() {
+        inside /opt/woltspace/tools/woltspace/bin/python -I -c '
+import os, re, stat, sys
+from pathlib import Path
+pid, start, state, marker = sys.argv[1:]
+process = Path("/proc") / pid
+def start_time():
+    return (process / "stat").read_text().rsplit(")", 1)[1].split()[19]
+def status(path):
+    return dict(line.split(":", 1) for line in (path / "status").read_text().splitlines())
+assert start_time() == start
+worker = status(process)
+parent = Path("/proc") / worker["PPid"].strip()
+supervisor = status(parent)
+assert worker["Uid"].split() == ["991"] * 4 and worker["Gid"].split() == ["991"] * 4
+assert supervisor["Uid"].split() == ["0"] * 4
+assert worker["NoNewPrivs"].strip() == "1" and worker["Seccomp"].strip() == "2"
+assert int(worker["Seccomp_filters"]) > int(supervisor["Seccomp_filters"])
+argv = (parent / "cmdline").read_bytes().split(b"\0")
+assert argv[1:4] == [b"-I", b"-m", b"woltspace.protected_stock"] and argv[5] == os.fsencode(state)
+home = Path(state) / "home"
+for path in (home, home / "workspace", home / "workspace/marker.txt"):
+    info = path.lstat()
+    directory = path.name != "marker.txt"
+    assert (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+    assert (info.st_uid, info.st_gid) == (991, 991)
+    assert stat.S_IMODE(info.st_mode) == (0o700 if directory else 0o600)
+assert re.fullmatch(r"pilot-marker-[0-9a-f]{16}", marker)
+assert (home / "workspace/marker.txt").read_text() == marker + "\n"
+assert start_time() == start' "$engine_pid" "$engine_start" "$a_state" "$1"
+    }
     phase=pilot-create
     a=$(post /sessions/new/lodge '{"wolt":"alpha","prompt":"Read the marker."}' | field name)
     a_pane=$(api "/sessions/$a" | field runtime pane_id)
@@ -227,6 +258,7 @@ if [[ $profile == stock-pilot ]]; then
     [[ $marker =~ ^pilot-marker-[0-9a-f]{16}$ ]]
     wait_for shows "$a_pane" "Pilot marker read. $marker" 1
     engine_of "$a_state"
+    pilot_readback "$marker"
     original_pid=$engine_pid original_start=$engine_start
     thread=$(inside cat "$a_state/control/thread")
     [[ -n $thread ]]
@@ -249,6 +281,7 @@ if [[ $profile == stock-pilot ]]; then
     wait_for shows "$a_pane" "Pilot marker read. $fresh" 1
     engine_of "$a_state"
     [[ $engine_pid != "$original_pid" || $engine_start != "$original_start" ]]
+    pilot_readback "$fresh"
     post "/sessions/$a/stop" '{}' | field status | grep -Fx stopped
     gone "$engine_pid" "$engine_start"
     inside sh -ec 'test ! -e "$1/action"' sh "$a_state"

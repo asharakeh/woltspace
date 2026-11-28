@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import lifecycle
@@ -1764,8 +1764,10 @@ def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: s
     attempt = lifecycle.new_attempt()
     stock = track and _protected_stock_enabled()
     epoch = None
+    pilot = False
     if stock:
         from woltspace import protected_launcher
+        pilot = protected_launcher.stock_profile() == protected_launcher.PILOT_PROFILE
         epoch = protected_launcher.launcher_epoch(name, attempt)
         if epoch is None:
             raise lifecycle.LifecycleUnknown("protected launcher unavailable")
@@ -1773,6 +1775,7 @@ def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: s
     registry.update(name, wolt=wolt, launching={
         "attempt": attempt, "at": int(time.time()), "inbox_adapter": mode,
         **({"stock": True, "stock_epoch": epoch} if stock else {}),
+        **({"stock_pilot": True} if pilot else {}),
         # {kind, addr: a new private attempt dir, attempt}, or None: no native input
         "native": native.prepare(registry.wolts_dir, name, resolve_harness(harness), attempt)
         if native else None})
@@ -1788,6 +1791,7 @@ def publish_runtime(registry: "SessionRegistry", name: str, wolt: str, attempt: 
             if current is not None:
                 current.update(fields, runtime=runtime, last_activity=int(time.time()))
                 current.pop("launching", None)
+                current.pop("stock_pilot_attempt", None)
             return current is not None
         marker = (current or {}).get("launching") or {}
         if marker.get("attempt") != attempt:
@@ -1795,6 +1799,10 @@ def publish_runtime(registry: "SessionRegistry", name: str, wolt: str, attempt: 
         current.update(fields, runtime=runtime, attempt=attempt, last_activity=int(time.time()))
         if marker.get("stock") is True:
             current.update(stock_attempt=attempt, stock_epoch=marker["stock_epoch"])
+        if marker.get("stock") is True and marker.get("stock_pilot") is True:
+            current["stock_pilot_attempt"] = attempt
+        else:
+            current.pop("stock_pilot_attempt", None)
         current.pop("launching")
         for key in ("native", "inbox_adapter"):
             if marker.get(key):
@@ -2440,18 +2448,34 @@ def _paste_into_live_agent(registry: "SessionRegistry", wolt: str, name: str,
     target = resolve_agent_handle(seen, harness, include_launching=False)
     if target is None:
         return False
+    attempt = seen.get("attempt")
+    pilot = bool(attempt and not seen.get("launching")
+                 and seen.get("stock_pilot_attempt") == seen.get("stock_attempt") == attempt
+                 and target == RuntimeHandle.from_record(seen))
+    identity = ("runtime", "attempt", "stock_attempt", "stock_pilot_attempt")
     with registry.edit(name, wolt=wolt) as current:
-        lost = not still_as_seen(current, seen)
+        lost = not still_as_seen(current, seen) or (pilot and any(
+            current.get(key) != seen.get(key) for key in identity
+        ))
         if not lost:
             current["status"] = "running"
             current["runtime"] = target.to_record()
+            if not pilot:
+                current.pop("stock_pilot_attempt", None)
             current["last_activity"] = int(time.time())  # a message is use
     if lost:
         wait_out_stopping(registry, name)
         return False
     if prompt:
-        with _paste_lock(name, registry.db_dir):
-            _tmux_paste(target, _guard_paste_text(harness, prompt),
+        lock = lifecycle.agent_lock(registry.wolts_dir, wolt) if pilot else nullcontext()
+        with lock, _paste_lock(name, registry.db_dir):
+            if pilot:
+                fresh = registry.get(name, wolt=wolt, check_alive=False)
+                if (not fresh or fresh.get("status") != "running" or fresh.get("launching")
+                        or any(fresh.get(key) != seen.get(key) for key in identity)):
+                    return False
+            text = prompt if pilot else prompt.replace("\n", " ")
+            _tmux_paste(target, _guard_paste_text(harness, text),
                         settle=get_harness(harness).get("paste_settle", 0.0))
     return True
 
@@ -2569,15 +2593,7 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
                 f"was not taking input after {INPUT_READY_TIMEOUT}s, so the "
                 f"message was not sent"
             )
-        text = prompt
-        if "\n" in prompt:
-            pilot = False
-            if _protected_launch_enabled():
-                from woltspace import protected_launcher
-                pilot = protected_launcher.stock_profile() == protected_launcher.PILOT_PROFILE
-            if not pilot:
-                text = prompt.replace("\n", " ")
-        if _paste_into_live_agent(registry, wolt, name, data.get("status"), harness, text):
+        if _paste_into_live_agent(registry, wolt, name, data.get("status"), harness, prompt):
             _schedule_pickup(wolt)
             return {"name": name, "url": session_url, "status": "delivered",
                     "detail": "agent running, message sent"}
@@ -2802,6 +2818,7 @@ def _settle_protected_reap(registry, name, wolt, data):
         del current["stock_attempt"]
         del current["stock_epoch"]
         current.pop("stock_cancelled_attempt", None)
+        current.pop("stock_pilot_attempt", None)
 
 
 @contextmanager

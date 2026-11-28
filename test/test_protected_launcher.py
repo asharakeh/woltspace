@@ -13,7 +13,7 @@ from woltspace import protected_launcher as launcher
 
 
 def test_bridge_filters_worker_output_and_restores_terminal():
-    with tempfile.TemporaryDirectory(prefix="ws-pty.", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="ws-pty.") as directory:
         path = Path(directory) / "p.sock"
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             server.bind(str(path))

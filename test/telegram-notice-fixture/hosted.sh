@@ -10,24 +10,27 @@ name=telegram-notice-${run_id,,}
 base=$name:base
 image=$name:fixture
 volume=$name-secrets
-pid= container= owned= phase=setup line=1
+pid= container= owned= phase=setup line=1 also=  # also: one more fixed phase reported with the primary one
 trap 'line=$LINENO' ERR
-cleanup() {
-    local status=$? failed=0
+cleanup() {  # the failed phase and line first, as they were; a teardown failure separately, never in their place
+    local status=$? failed= at=
     trap - EXIT
     trap '' INT TERM
+    if (( status )); then
+        printf '::error::broker-smoke phase=%s line=%s\n' "$phase" "$line" >&3
+        if [[ $also ]]; then printf '::error::broker-smoke phase=%s line=%s\n' "$also" "$line" >&3; fi
+    fi
     if [[ $pid ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi
     if [[ $owned ]]; then
-        if docker container inspect "$name"; then docker rm -f "$name" || failed=1; fi
-        if docker volume inspect "$volume"; then docker volume rm "$volume" || failed=1; fi
+        if docker container inspect "$name"; then docker rm -f "$name" || { failed=${failed:-container} at=${at:-$LINENO}; }; fi
+        if docker volume inspect "$volume"; then docker volume rm "$volume" || { failed=${failed:-volume} at=${at:-$LINENO}; }; fi
         for target in "$image" "$base"; do
-            if docker image inspect "$target"; then docker image rm "$target" || failed=1; fi
+            if docker image inspect "$target"; then docker image rm "$target" || { failed=${failed:-image} at=${at:-$LINENO}; }; fi
         done
     fi
-    rm -rf -- "$root" || failed=1
-    if (( failed )); then phase=cleanup; status=1; fi
-    if (( status )); then printf '::error::broker-smoke phase=%s line=%s\n' "$phase" "$line" >&3
-    else printf 'PASS cleanup\n' >&3; fi
+    rm -rf -- "$root" || { failed=${failed:-root} at=${at:-$LINENO}; }
+    if [[ $failed ]]; then printf '::error::broker-smoke phase=cleanup-%s line=%s\n' "$failed" "$at" >&3; status=1
+    elif (( ! status )); then printf 'PASS cleanup\n' >&3; fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -320,6 +323,7 @@ probe_verdict() {
     if [[ $next == bad ]]; then printf 'PROBE other\n' >&3; phase=sibling-probe-other; line=$LINENO; exit 1; fi
     printf '%s\n' "$summary" >&3
     if [[ $result == fenced ]]; then return 0; fi
+    if [[ $helper != error/* && -n $helper && $helper != */unavailable ]]; then also=sibling-helper-${helper#*/}; fi  # its listed word
     if [[ $opened ]]; then phase=sibling-open-$opened
     elif [[ $result == open ]]; then phase=sibling-open-helper
     elif [[ -n $target && $target != ok ]]; then phase=sibling-probe-target

@@ -239,3 +239,28 @@ def test_hosted_probe_verdict_reads_only_listed_words(tmp_path, status, phase):
                          capture_output=True, text=True, timeout=30)
     assert run.stdout.splitlines()[-1] == f"phase={phase}" and (run.returncode == 0) == (phase == "fenced")
     assert "SECRET" not in run.stdout and "41" not in run.stdout
+
+
+@pytest.mark.parametrize("fails, expected", [
+    ("volume rm", ["phase=sibling-open-helper", "phase=sibling-helper-denied", "phase=cleanup-volume"]),
+    ("", ["phase=sibling-open-helper", "phase=sibling-helper-denied"]),
+])
+def test_hosted_cleanup_failure_is_reported_beside_the_failed_phase(tmp_path, fails, expected):
+    """A helper-open verdict and a teardown failure: the verdict's own phases come first, cleanup on its own line."""
+    script = (Path(__file__).parent / "telegram-notice-fixture" / "hosted.sh").read_text()
+    part = lambda start: script[script.index(start):script.index("\n}\n", script.index(start)) + 3]
+    status = [line.replace("helper 4 unavailable", "helper 3 denied") for line in FENCED[:-1]] + ["result open"]
+    (tmp_path / "probe-status").write_text("\n".join(status) + "\n")
+    (tmp_path / "root").mkdir()
+    run = subprocess.run(["bash", "-c", "set -Eeuo pipefail\n" + part("cleanup() {") + part("known() {") + f"""
+inside() {{ [[ -e $2 ]] && cat "$2"; }}
+docker() {{ [[ "$1 $2" != '{fails}' ]]; }}  # every listed step succeeds but this one
+pid= owned=1 name=n volume=v image=i base=b root="$1/root" phase=sibling line=1 also=
+exec 3>&1
+trap cleanup EXIT
+probe_verdict "$1"
+""", "bash", str(tmp_path)], capture_output=True, text=True, timeout=30)
+    errors = [line for line in run.stdout.splitlines() if line.startswith("::error::")]
+    assert run.returncode == 1 and not (tmp_path / "root").exists()
+    assert [e.split()[1] for e in errors] == expected and all(e.startswith("::error::broker-smoke phase=") for e in errors)
+    assert all(e.split()[2][len("line="):].isdigit() for e in errors)

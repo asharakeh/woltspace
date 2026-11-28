@@ -2549,7 +2549,7 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
     if tmux_alive and (agent_running or booting):
         # Agent is running — paste the prompt into the TUI as a single buffer paste.
         # A resume prompt is a single logical instruction, so we flatten \n here
-        # for EVERY harness (pre-existing behavior): a bare \n can submit the
+        # for ordinary harnesses and the old fixture: a bare \n can submit the
         # input early mid-message. This is deliberately different from the IWCL
         # deliver_message path, which preserves newlines for paste-aware TUIs so
         # the multi-line attributed message renders intact — hence the flatten
@@ -2569,8 +2569,15 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
                 f"was not taking input after {INPUT_READY_TIMEOUT}s, so the "
                 f"message was not sent"
             )
-        if _paste_into_live_agent(registry, wolt, name, data.get("status"), harness,
-                                  prompt.replace("\n", " ")):
+        text = prompt
+        if "\n" in prompt:
+            pilot = False
+            if _protected_launch_enabled():
+                from woltspace import protected_launcher
+                pilot = protected_launcher.stock_profile() == protected_launcher.PILOT_PROFILE
+            if not pilot:
+                text = prompt.replace("\n", " ")
+        if _paste_into_live_agent(registry, wolt, name, data.get("status"), harness, text):
             _schedule_pickup(wolt)
             return {"name": name, "url": session_url, "status": "delivered",
                     "detail": "agent running, message sent"}

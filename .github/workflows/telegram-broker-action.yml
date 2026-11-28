@@ -15,3 +15,4 @@ jobs:
           persist-credentials: false
       - run: env -i PATH=/usr/local/bin:/usr/bin:/bin bash test/telegram-notice-fixture/hosted.sh
       - run: env -i PATH=/usr/local/bin:/usr/bin:/bin bash test/telegram-broker-fixture/hosted.sh
+      - run: env -i PATH=/usr/local/bin:/usr/bin:/bin bash test/telegram-notice-fixture/hosted.sh stock-pilot

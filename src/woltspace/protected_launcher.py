@@ -20,7 +20,7 @@ import termios
 import time
 import tty
 
-from . import dummy_broker
+from . import dummy_broker, protected_pane
 
 PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
@@ -31,6 +31,9 @@ PROCESS = b"wolt-dummy"
 WOLTS = Path("/workspace/wolts")  # the lodge's tree inside the container
 OUTPUT = (b"dummy ok", b"dummy refused", b"dummy fenced", b"dummy open")  # all the bridge shows
 READY = b"protected dummy ready\n"
+PILOT_PROFILE = b"stock-pilot\n"
+PILOT_READY = b"protected pilot ready\n"
+PILOT_REPLY = b"reply "
 STOCK_READY = b"protected stock ready\n"
 STOCK_OUTPUT = (b"fixture complete", b"fixture refused",
                 *(b"fixture notice " + word for word in (b"ok", b"denied", b"unavailable", b"unknown", b"refused")))
@@ -126,18 +129,23 @@ def private_engine_state(principal, conversation):
     return state
 
 
-def stock_enabled():
+def stock_profile():
     """Only the root-installed opt-in selects the disposable stock profile."""
     from .broker_startup import protected
 
     try:
         PROFILE.lstat()
     except FileNotFoundError:
-        return False
+        return None
     protected(PROFILE)
-    if not PROFILE.is_file() or PROFILE.read_bytes() != b"stock-fixture\n":
+    value = PROFILE.read_bytes() if PROFILE.is_file() else None
+    if value not in (b"stock-fixture\n", PILOT_PROFILE):
         raise ValueError("invalid protected stock profile")
-    return True
+    return value
+
+
+def stock_enabled():
+    return stock_profile() is not None
 
 
 def request(conn, node_uid):
@@ -360,19 +368,30 @@ def bridge(session, attempt):
         req = {"op": "launch-redeem", "session": session, "attempt": attempt}
         conn.sendall(json.dumps(req).encode() + b"\n")
         with conn.makefile("rb", buffering=0) as io:
-            ready_message = io.readline(max(len(READY), len(STOCK_READY)) + 1)
-            if ready_message not in (READY, STOCK_READY):
+            ready_message = io.readline(max(len(READY), len(STOCK_READY), len(PILOT_READY)) + 1)
+            if ready_message not in (READY, STOCK_READY, PILOT_READY):
                 return 1
         allowed = OUTPUT + STOCK_OUTPUT if ready_message == STOCK_READY else OUTPUT
+        pilot = ready_message == PILOT_READY
+        parser = protected_pane.PaneInput() if pilot else None
+        limit = len(PILOT_REPLY) + protected_pane.MAX_OUTPUT if pilot else max(map(len, allowed))
         conn.settimeout(None)
         # The worker gets no PTY or terminal pathname. Flush queued input on
         # both transitions so leftover worker keystrokes cannot reach a shell.
         fd = sys.stdin.fileno()
         original = termios.tcgetattr(fd)
         try:
-            tty.setcbreak(fd, termios.TCSAFLUSH)
+            if pilot:
+                tty.setraw(fd, termios.TCSAFLUSH)
+                settings = termios.tcgetattr(fd)
+                settings[1] = original[1]  # retain normal terminal output processing
+                termios.tcsetattr(fd, termios.TCSANOW, settings)
+            else:
+                tty.setcbreak(fd, termios.TCSAFLUSH)
             if prctl(15, ctypes.c_char_p(PROCESS), 0, 0, 0):
                 return 1
+            if pilot:
+                sys.stdout.buffer.write(protected_pane.PASTE_ON)
             sys.stdout.buffer.write(ready_message)
             sys.stdout.buffer.flush()
             pending = b""
@@ -385,19 +404,32 @@ def bridge(session, attempt):
                     pending += chunk
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
-                        if line not in allowed:
+                        if pilot and line.startswith(PILOT_REPLY) and len(line) <= limit:
+                            text = protected_pane.display_text(line[len(PILOT_REPLY):].decode("utf-8", "replace"))
+                            line = text.encode()
+                        elif line not in allowed:
                             return 1
                         sys.stdout.buffer.write(line + b"\n")
                         sys.stdout.buffer.flush()
-                    if len(pending) > max(map(len, allowed)):
+                    if len(pending) > limit:
                         return 1
                 if fd in ready:
                     chunk = os.read(fd, 4096)
                     if not chunk:
                         return 0
-                    conn.sendall(chunk.replace(b"\r", b"\n"))
+                    if parser is None:
+                        conn.sendall(chunk.replace(b"\r", b"\n"))
+                    else:
+                        for text in parser.feed(chunk):
+                            if text is None:
+                                print("Pilot input refused.", flush=True)
+                            else:
+                                conn.sendall(json.dumps(text, ensure_ascii=False).encode() + b"\n")
         finally:
             termios.tcsetattr(fd, termios.TCSAFLUSH, original)
+            if pilot:
+                sys.stdout.buffer.write(protected_pane.PASTE_OFF)
+                sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":

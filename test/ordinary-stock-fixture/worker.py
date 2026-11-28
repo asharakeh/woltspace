@@ -120,16 +120,30 @@ class Endpoint(BaseHTTPRequestHandler):
             self.wfile.write(f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode())
 
 
-def _drive(child, server, lane, expected):
+def _drive(child, server, lane, expected, *, pilot=False):
     def send(method, params, number=None):
         message = {"method": method, "params": params}
         if number is not None:
             message["id"] = number
-        child.stdin.write(json.dumps(message).encode() + b"\n")
-        child.stdin.flush()
+        frame = json.dumps(message).encode() + b"\n"
+        if not pilot:
+            child.stdin.write(frame)
+            child.stdin.flush()
+            return
+        fd = child.stdin.fileno()
+        remaining = memoryview(frame)
+        while remaining:
+            budget = deadline - time.monotonic()
+            assert budget > 0 and select.select([], [fd], [], budget)[1], "pilot RPC write timeout"
+            try:
+                remaining = remaining[os.write(fd, remaining):]
+            except BlockingIOError:
+                continue
 
     pending = b""
     deadline = time.monotonic() + 40
+    if pilot:
+        os.set_blocking(child.stdin.fileno(), False)
 
     def receive(phase):
         nonlocal pending
@@ -160,17 +174,21 @@ def _drive(child, server, lane, expected):
     else:
         send("thread/start", {"cwd": str(WORKDIR)}, 2)
         thread = result(2, "thread/start")["thread"]["id"]
+    if pilot:
+        temporary = ROOT / "thread.next"
+        temporary.write_text(thread + "\n")
+        temporary.replace(ROOT / "thread")
     print("ready", flush=True)
     for command in sys.stdin:
         verb = command.strip()
-        if verb == "exit":
+        if not pilot and verb == "exit":
             return thread
-        assert verb in ("overlap", "reuse", "resume", "survive", *COMMANDS)
-        server.prompt = f"Fixture prompt {lane} {verb}"
-        server.answer = f"fixture-{lane}-{verb}"
-        server.overlap = verb == "overlap"
-        server.history = f"fixture-{lane}-reuse" if verb == "resume" else None
-        server.command, server.word = COMMANDS.get(verb), None
+        assert pilot or verb in ("overlap", "reuse", "resume", "survive", *COMMANDS)
+        server.prompt = command if pilot else f"Fixture prompt {lane} {verb}"
+        server.answer = "Pilot marker read." if pilot else f"fixture-{lane}-{verb}"
+        server.overlap = not pilot and verb == "overlap"
+        server.history = f"fixture-{lane}-reuse" if not pilot and verb == "resume" else None
+        server.command, server.word = ("cat marker.txt" if pilot else COMMANDS.get(verb)), None
         server.call = f"call_{secrets.token_hex(8)}"  # fresh for every turn, also across a resumed launch
         server.accepted.clear()
         deadline = time.monotonic() + 40
@@ -194,7 +212,13 @@ def _drive(child, server, lane, expected):
                 assert params["turn"]["status"] == "completed", "stock turn failed"
                 assert answers == [server.answer], "fixed reply missing"
                 assert server.accepted == [True] * (2 if server.command else 1), "expected keyless requests"
-                (ROOT / "thread").write_text(thread + "\n")
-                print(f"notice {server.word}" if verb == "notice" else "complete", flush=True)
+                if pilot:
+                    assert server.word == server.pilot_marker, "pilot marker missing"
+                    print(f"{server.answer} {server.word}", flush=True)
+                else:
+                    (ROOT / "thread").write_text(thread + "\n")
+                    print(f"notice {server.word}" if verb == "notice" else "complete", flush=True)
                 break
+    if pilot:
+        return thread
     raise AssertionError("driver closed without exit")

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import select
 import signal
 import socket
@@ -13,7 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from . import dummy_broker, protected_launcher as launcher
+from . import dummy_broker, protected_launcher as launcher, protected_pane
 from .broker_startup import protected
 
 NOTICE_WORDS = ("ok", "denied", "unavailable", "unknown")  # anything else the helper sees is "refused"
@@ -133,7 +134,9 @@ def serve(fd, state, principal):
                  "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR"):
         env[name] = str(state / "home")
     control, home = state / "control", state / "home"
-    worker.ROOT, worker.WORKDIR = control, home
+    pilot = launcher.stock_profile() == launcher.PILOT_PROFILE
+    worker.ROOT, worker.WORKDIR = control, home / "workspace" if pilot else home
+    marker = f"pilot-marker-{secrets.token_hex(8)}" if pilot else None
     with socket.socket(fileno=fd) as channel, HTTPServer(("127.0.0.1", 0), worker.Endpoint) as endpoint:
         channel.settimeout(2)
         raw, _, flags, _ = channel.recvmsg(512)
@@ -145,6 +148,7 @@ def serve(fd, state, principal):
         bound = Channel(channel, hello)
         action, pipes = notice_endpoint(state)
         endpoint.accepted = []
+        endpoint.pilot_marker = marker
         expected = (control / "thread").read_text().strip() if (control / "thread").is_file() else None
         config = f"""
 model = "fixture"
@@ -179,6 +183,8 @@ enabled = false
                         os.setgid(launcher.WORKER_UID)
                         os.setuid(launcher.WORKER_UID)
                         os.chdir(home)
+                        if pilot:
+                            seed_workspace(worker.WORKDIR, marker)
                         with os.fdopen(config_file, "rb") as incoming, os.fdopen(
                             os.open("config.toml", os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
                                     os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb"
@@ -198,8 +204,9 @@ enabled = false
                 threading.Thread(target=endpoint.serve_forever, daemon=True).start()
                 child = SimpleNamespace(stdin=os.fdopen(engine_in[1], "wb"),
                                         stdout=os.fdopen(engine_out[0], "rb"))
-                threading.Thread(target=drive, args=(worker, child, endpoint, bound,
-                                                  principal, expected, finished), daemon=True).start()
+                driver = drive_pilot if pilot else drive
+                threading.Thread(target=driver, args=(worker, child, endpoint, bound,
+                                                      principal, expected, finished), daemon=True).start()
                 relay.start()
                 closed = select.poll()
                 closed.register(0, select.POLLHUP | select.POLLRDHUP | select.POLLERR)
@@ -209,6 +216,47 @@ enabled = false
                 retire(finished, bound, relay, action, pipes)
                 reap(lane)
     return 0
+
+
+def seed_workspace(workspace, marker):
+    workspace.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                               0o600, dir_fd=fd), "w") as output:
+            output.write(marker + "\n")
+        os.replace(marker, "marker.txt", src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def drive_pilot(worker, child, endpoint, bound, principal, expected, finished):
+    def commands():
+        limit = protected_pane.MAX_INPUT * 2 + 3  # JSON escapes only quote, backslash, tab and LF
+        for line in iter(lambda: sys.stdin.buffer.readline(limit + 1), b""):
+            if len(line) > limit or not line.endswith(b"\n"):
+                raise ValueError("invalid pilot frame")
+            text = json.loads(line)
+            if not isinstance(text, str) or not 0 < len(text.encode()) <= protected_pane.MAX_INPUT:
+                raise ValueError("invalid pilot frame")
+            yield text
+
+    def output(value, *, flush=False):
+        if value == "ready":
+            frame = launcher.PILOT_READY
+        else:
+            frame = launcher.PILOT_REPLY + protected_pane.display_text(value).encode() + b"\n"
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
+
+    try:
+        worker.sys = SimpleNamespace(stdin=commands())
+        worker.print = output
+        worker._drive(child, endpoint, principal, expected, pilot=True)
+    except (AssertionError, OSError, ValueError, KeyError):
+        output("Pilot turn unavailable.")
+    finally:
+        finished.set()
 
 
 def drive(worker, child, endpoint, bound, principal, expected, finished):

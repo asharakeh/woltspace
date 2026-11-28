@@ -3,6 +3,8 @@
 # telegram-notice helper; the broker and the ordinary connector (a file-backed Telegram stand-in) do the rest.
 set -Eeuo pipefail
 umask 077
+profile=${1:-stock-fixture}
+[[ $profile == stock-fixture || $profile == stock-pilot ]]
 exec 3>&1 >/dev/null 2>&1
 root=$(mktemp -d)
 run_id=${root##*.}
@@ -66,7 +68,7 @@ cp test/ordinary-stock-fixture/{fence,lane,worker,probe}.py "$root/install/files
 cp test/telegram-broker-fixture/telegram.py "$root/install/"
 chmod 0755 "$root/install/files"  # worker 991 traverses it to run the engine
 chmod 0644 "$root/install/files/probe.py" "$root/install/telegram.py"  # the unprivileged entries: worker, node
-printf 'stock-fixture\n' >"$root/install/stock-fixture"
+printf '%s\n' "$profile" >"$root/install/stock-fixture"
 chmod 0644 "$root/install/stock-fixture"  # non-secret root opt-in the node reads (umask 077 above made it 0600)
 cat >"$root/install/Dockerfile" <<DOCKER
 FROM $base
@@ -199,7 +201,7 @@ wait_for api /health
 wait_for handoff
 [[ $(inside stat -c '%U:%G %a' /usr/bin/telegram-notice) == 'root:root 755' ]]  # the shipped helper
 [[ $(inside stat -c '%U:%G %a' /etc/woltspace/stock-fixture) == 'root:root 644' ]]  # the opt-in profile
-[[ $(docker exec --user node "$container" cat /etc/woltspace/stock-fixture) == stock-fixture ]]
+[[ $(docker exec --user node "$container" cat /etc/woltspace/stock-fixture) == "$profile" ]]
 docker exec -i -u 0 "$container" sh -ec '  # ordinary (unfenced) engines leave a marker if they ever start
     stand_in=$(cat)
     for engine in /home/node/.local/bin/claude /usr/local/bin/codex; do
@@ -215,6 +217,46 @@ ok enroll beta
 ok register telegram.notice
 ok grant alpha telegram.notice
 echo 'PASS boot' >&3
+
+if [[ $profile == stock-pilot ]]; then
+    phase=pilot-create
+    a=$(post /sessions/new/lodge '{"wolt":"alpha","prompt":"Read the marker."}' | field name)
+    a_pane=$(api "/sessions/$a" | field runtime pane_id)
+    a_state=$(state_of "$a")
+    marker=$(inside cat "$a_state/home/workspace/marker.txt")
+    [[ $marker =~ ^pilot-marker-[0-9a-f]{16}$ ]]
+    wait_for shows "$a_pane" "Pilot marker read. $marker" 1
+    engine_of "$a_state"
+    original_pid=$engine_pid original_start=$engine_start
+    thread=$(inside cat "$a_state/control/thread")
+    [[ -n $thread ]]
+
+    phase=pilot-multiline
+    post "/sessions/$a/resume" '{"prompt":"Read the marker again.\nUse the same workspace."}' >/dev/null
+    wait_for shows "$a_pane" "Pilot marker read. $marker" 2
+    accepts 0
+
+    phase=pilot-resume
+    post "/sessions/$a/stop" '{}' | field status | grep -Fx stopped
+    gone "$original_pid" "$original_start"
+    inside sh -ec 'test ! -e "$1/action"' sh "$a_state"
+    post "/sessions/$a/resume" '{"prompt":"Read the fresh marker."}' >/dev/null
+    a_pane=$(api "/sessions/$a" | field runtime pane_id)
+    [[ $(state_of "$a") == "$a_state" ]]
+    [[ $(inside cat "$a_state/control/thread") == "$thread" ]]
+    fresh=$(inside cat "$a_state/home/workspace/marker.txt")
+    [[ $fresh =~ ^pilot-marker-[0-9a-f]{16}$ && $fresh != "$marker" ]]
+    wait_for shows "$a_pane" "Pilot marker read. $fresh" 1
+    engine_of "$a_state"
+    [[ $engine_pid != "$original_pid" || $engine_start != "$original_start" ]]
+    post "/sessions/$a/stop" '{}' | field status | grep -Fx stopped
+    gone "$engine_pid" "$engine_start"
+    inside sh -ec 'test ! -e "$1/action"' sh "$a_state"
+    accepts 0
+    docker stop --time 15 "$container"
+    echo 'PASS controlled pilot' >&3
+    exit 0
+fi
 
 phase=unfenced  # unenrolled Wolts with ordinary engines start nothing on create or on a real resume
 status_of() {  # HTTP status only: no response text is kept

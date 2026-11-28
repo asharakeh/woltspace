@@ -334,3 +334,39 @@ def test_fixture_driver_runs_repeated_notice_turns(tmp_path, monkeypatch):
         stopped.set()
         relay.join(5)
         supervisor.remove_endpoint(action, pipes)
+
+
+def test_controlled_pilot_reads_exact_workspace_marker(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from woltspace import protected_stock as supervisor
+
+    sys.path.insert(0, str(FIXTURE))
+    import worker
+
+    home, control = tmp_path / "home", tmp_path / "control"
+    home.mkdir()
+    control.mkdir()
+    workspace = home / "workspace"
+    marker = f"pilot-marker-{secrets.token_hex(8)}"
+    supervisor.seed_workspace(workspace, marker)
+    monkeypatch.setattr(worker, "ROOT", control)
+    monkeypatch.setattr(worker, "WORKDIR", workspace)
+    endpoint = HTTPServer(("127.0.0.1", 0), worker.Endpoint)
+    endpoint.accepted = []
+    endpoint.pilot_marker = marker
+    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+    pid, engine_in, engine_out = engine(home, endpoint.server_port, "danger-full-access")
+    said = []
+    monkeypatch.setattr(worker, "sys", SimpleNamespace(stdin=iter(["Read the marker.\nSecond line."])))
+    monkeypatch.setattr(worker, "print", lambda value, **_: said.append(value), raising=False)
+    try:
+        with os.fdopen(engine_in, "wb") as incoming, os.fdopen(engine_out, "rb") as outgoing:
+            thread = worker._drive(SimpleNamespace(stdin=incoming, stdout=outgoing),
+                                   endpoint, "alpha", None, pilot=True)
+        assert (control / "thread").read_text() == thread + "\n"
+        assert said == ["ready", f"Pilot marker read. {marker}"]
+    finally:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        endpoint.shutdown()
+        endpoint.server_close()

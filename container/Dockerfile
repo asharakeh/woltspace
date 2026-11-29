@@ -82,6 +82,10 @@ RUN case "$WOLTSPACE_NODE_SUDO" in \
       *) echo "WOLTSPACE_NODE_SUDO must be true or false" >&2; exit 1 ;; \
     esac
 
+# Admin-owned dummy opt-in configuration; never stored in the lodge or inherited environment.
+RUN mkdir -p /etc/woltspace && printf 'dummy\n' > /etc/woltspace/broker-dummy
+ENV WOLTSPACE_FEATURE_ISOLATION=false
+
 # Install uv (fast Python package manager)
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
@@ -211,6 +215,8 @@ RUN set -eux; \
     ln -s "$BUNDLE" /workspace/woltspace; \
     ln -s "${UV_TOOL_DIR}/woltspace/bin/python" /usr/local/bin/woltspace-python; \
     chmod +x "$BUNDLE"/container/bin/*; \
+    if [ -f "$BUNDLE/container/telegram-notice" ]; then \
+      install -o root -g root -m 0755 "$BUNDLE/container/telegram-notice" /usr/bin/telegram-notice; fi; \
     /usr/local/bin/woltspace --version | awk '{print $2}' > "$BUNDLE/.version"; \
     gosu node /usr/local/bin/woltspace --version; \
     ln -sf /workspace/woltspace/container/config/tmux.conf /etc/tmux.conf

@@ -50,30 +50,36 @@ def start(w, work, argv, env, reads=()) -> int:
     pid = os.fork()
     if pid:
         return pid
+    step = "open"
     try:
         fd = os.open(w, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         want = os.fstat(fd)
         if want.st_uid != WORKER:
             raise OSError("w is not the worker's own directory")
-        host = os.readlink("/proc/self/ns/mnt")
+        step, host = "unshare", os.readlink("/proc/self/ns/mnt")
         F.checked(F.LIB.unshare(NEWNS))
         if os.readlink("/proc/self/ns/mnt") == host:
             raise OSError("still in the parent's mount namespace")
+        step = "mount"
         _mount(None, b"/", REC | PRIVATE)  # nothing below propagates back to the host
         _mount(f"/proc/self/fd/{fd}".encode(), str(work).encode(), BIND)
         _mount(None, str(work).encode(), REMOUNT | BIND | NOSUID | NODEV)
+        step = "identity"
         got = os.stat(work, follow_symlinks=False)
         if (got.st_dev, got.st_ino) != (want.st_dev, want.st_ino):
             raise OSError("the working path is not w")
         os.close(fd)
+        step = "uid"
         os.setgroups([])
         os.setgid(WORKER)
         os.setuid(WORKER)
+        step = "fence"
         own_fence(work, reads)
+        step = "exec"
         os.chdir(work)
         os.execve(argv[0], argv, env)
-    except BaseException as exc:  # noqa: BLE001  any refusal is a definite non-start
-        os.write(2, f"launch refused: {exc}\n".encode())
+    except BaseException:  # noqa: BLE001  any refusal is a definite non-start; only the fixed step is said
+        os.write(2, f"launch refused step={step}\n".encode())
     os._exit(127)
 
 

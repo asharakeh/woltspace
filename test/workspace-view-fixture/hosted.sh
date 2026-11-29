@@ -25,6 +25,7 @@ phase=forced
 fresh
 if forced=$(run python3 -I "$here/prove.py" "${roots[-1]}" fail); then false; fi
 [[ $(tail -n 1 <<<"$forced") == '::error::broker-smoke phase=forced line='* ]]  # kept out of the log on purpose
+[[ $(tail -n 2 <<<"$forced" | head -n 1) == 'PASS host mounts unchanged'* ]]  # postconditions held before the report
 [[ -z $(pgrep -u 61991 || :) ]]  # a check only: nothing is ever killed by uid
 echo "PASS a forced failure with both workers alive left no worker"
 

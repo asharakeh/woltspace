@@ -181,22 +181,25 @@ def main():
             assert not users(uid)
     if MODE != "nocap":
         setup()
-    before = snapshot()
+    before, failure = snapshot(), None
     try:
         nocap() if MODE == "nocap" else positive()
-    finally:
-        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # nothing interrupts the teardown itself
-            signal.signal(number, signal.SIG_IGN)
-        saved, phase = phase, "teardown"
-        teardown()
-        phase = saved
-    phase = "cleanup"
+    except BaseException as exc:  # noqa: BLE001  reported only after the teardown and its checks below
+        failure, failed = exc, phase
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # nothing interrupts the teardown itself
+        signal.signal(number, signal.SIG_IGN)
+    phase = "teardown"
+    teardown()
+    phase = "cleanup"  # on success and on every failure, before the shell may remove ROOT
     assert not users(WORKER)
     after = snapshot()
-    assert after[1] == before[1]  # this namespace's mounts
+    assert after[1] == before[1] and str(ROOT) not in after[1]  # no mount here, none under ROOT
     assert (after[0] == before[0]) if MODE == "nocap" else [x[4] for x in after[0] if x[0].endswith("/w")] == [
         x[4] for x in before[0] if x[0].endswith("/w")]  # the store untouched, or at least every w the same inode
     print("PASS host mounts unchanged, w identity kept, store untouched where nothing ran; no worker left")
+    if failure is not None:
+        phase = failed
+        raise failure
 
 
 try:

@@ -78,11 +78,33 @@ boot() {
 }
 healthy() {
     local end=$((SECONDS + 45))
-    until docker exec --user node "$prefix-$1" curl --noproxy '*' -fsS http://127.0.0.1:7777/health; do
+    until docker exec --user node "$prefix-$1" curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:7777/health; do
+        [[ $(docker inspect -f '{{.State.Status}}' "$prefix-$1") == running ]] || return 1
         (( SECONDS < end )) || return 1
         sleep .25
     done
 }
+restored_boot_failure() {
+    local state log
+    phase=restored-boot-inspect
+    state=$(docker inspect -f '{{.State.Status}}' "$prefix-restored") || return 0
+    case $state in
+        running) phase=restored-boot-health-timeout ;;
+        exited|dead) phase=restored-boot-exited ;;
+        *) phase=restored-boot-state ;;
+    esac
+    # Consume a bounded log tail privately and report only fixed categories.
+    log=$(timeout 5 docker logs --tail 80 "$prefix-restored" 2>&1) || return 0
+    case $log in
+        *PermissionError*"/workspace/wolts/.codex"*) phase=restored-boot-codex-dir ;;
+        *'Lodge data is locked for offline recovery.'*) phase=restored-boot-lease ;;
+        *'unsafe broker policy volume'*) phase=restored-boot-policy ;;
+        *PermissionError*) phase=restored-boot-permission ;;
+        *'serve failed:'*) phase=restored-boot-serve ;;
+        *'Application startup failed'*) phase=restored-boot-app ;;
+    esac
+}
+
 stopped() {
     python3 test/protected_backup_stop.py "$prefix-$1" "$data" "$policy" "$folders"
 }
@@ -245,8 +267,22 @@ offline fresh -ec '
     cd /workspace/wolts/ready/wolts
     sha256sum -c /pair-proof/stopped-write.sha
 '
+phase=restored-node-path
+offline fresh -ec '
+    test "$(stat -c %u /workspace/wolts)" = 0
+    test ! -e /workspace/wolts/.codex
+    gosu node test -w /workspace/wolts/ready/wolts
+'
+phase=restored-boot
 boot restored fresh true "$data/ready/wolts"
-healthy restored
+if ! healthy restored; then
+    restored_boot_failure
+    line=$LINENO
+    exit 1
+fi
+phase=restored-readback
+docker exec --user node "$prefix-restored" test -d "$data/ready/wolts/.codex"
+docker exec --user 0 "$prefix-restored" test ! -e "$data/.codex"
 docker exec --user node "$prefix-restored" test -r "$data/ready/wolts/alpha/wolt/wolt.json"
 docker exec --user 0 "$prefix-restored" test -f "$policy/action.key"
 docker stop -t 15 "$prefix-restored"

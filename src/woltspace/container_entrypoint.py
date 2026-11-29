@@ -545,6 +545,11 @@ def run_node_phase() -> int:
         from .supervisor import load_environment
         env_file_keys = load_environment(wolts_dir / ".env")
 
+    # Docker's image defaults follow the active lodge when it is a nested restore.
+    for name, subdir in (("CODEX_HOME", ".codex"), ("WORKTUI_DIR", ".worktui")):
+        if os.environ.get(name) == str(Path(DEFAULT_WOLTS_DIR) / subdir):
+            os.environ[name] = str(wolts_dir / subdir)
+
     # Lodge infrastructure — always, regardless of whether any wolts exist
     scaffold_lodge(wolts_dir, woltspace_dir)
 

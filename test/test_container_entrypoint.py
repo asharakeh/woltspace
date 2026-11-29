@@ -9,6 +9,7 @@ Usage: uv run pytest test/test_container_entrypoint.py -v
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -591,3 +592,36 @@ def test_missing_override_is_created_by_node_under_the_volume_lease(tmp_path, mo
     uid = 1000
     monkeypatch.setattr(boot, "run_node_phase", admitted)
     assert boot.main() == 9
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_restored_boot_uses_nested_seed_paths_and_preserves_explicit_overrides(tmp_path, monkeypatch, custom):
+    from woltspace import cli
+
+    monkeypatch.setattr(boot.os, "environ", os.environ.copy())
+
+    outer = tmp_path / "volume"
+    active = outer / "ready/wolts"
+    active.mkdir(parents=True)
+    codex = tmp_path / "explicit-codex" if custom else outer / ".codex"
+    worktui = tmp_path / "explicit-worktui" if custom else outer / ".worktui"
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(outer))
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(active))
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
+    monkeypatch.setenv("CODEX_HOME", str(codex))
+    monkeypatch.setenv("WORKTUI_DIR", str(worktui))
+    monkeypatch.setattr(boot, "resolve_install_root", lambda *_: tmp_path / "bundle")
+    for method in ("scaffold_lodge", "derive_worktui_skill", "sync_claude_md_platform_section", "configure_git",
+                   "write_trust_config", "write_settings_json", "open_tmux_window", "start_tunnel_report"):
+        monkeypatch.setattr(boot, method, lambda *_: None)
+    monkeypatch.setattr(boot, "resolve_wolt_name", lambda *_: "")
+    monkeypatch.setattr(cli, "serve", lambda **_: 7)
+
+    outer.chmod(0o555)
+    try:
+        assert boot.run_node_phase() == 7
+    finally:
+        outer.chmod(0o755)
+    assert not (outer / ".codex").exists()
+    assert (codex if custom else active / ".codex").is_dir()
+    assert os.environ["WORKTUI_DIR"] == str(worktui if custom else active / ".worktui")

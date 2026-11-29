@@ -40,7 +40,8 @@ def lodge(tmp_path, monkeypatch):
     monkeypatch.setattr(broker, "ADMIN_UID", os.getuid())
     for name in ("policy", "folders"):
         (tmp_path / name).mkdir(mode=0o700)
-    b = broker.Broker(tmp_path / "policy", node_uid=NODE, folders=tmp_path / "folders", folder_peers=(OWNER, BRIDGE))
+    b = broker.Broker(tmp_path / "policy", node_uid=NODE, folders=tmp_path / "folders", folder_peers=(OWNER, BRIDGE),
+                      folder_gated=False)  # as after the supervisor's ready line
     for wolt in ("alpha", "beta"):
         assert b.apply({"op": "enroll", "wolt": wolt})["result"] == "ok"
     assert b.apply({"op": "provision", "wolt": "alpha"})["result"] == "ok"

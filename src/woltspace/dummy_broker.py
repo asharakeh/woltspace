@@ -1205,7 +1205,7 @@ class FolderPairing:
     TOKEN = re.compile(r"[0-9a-f]{64}")
     OPS = {op: FIELDS[op] for op in ("folder-status", "share", "unshare")}
 
-    def __init__(self, owner_uid: int, bridge_uid: int, node_uid: int):
+    def __init__(self, owner_uid: int, bridge_uid: int, node_uid: int, *, gated: bool = True):
         # Neither peer can be root, the node, the broker, or a stock worker.
         excluded = {0, node_uid, os.geteuid(), 990, 991}
         if (owner_uid == bridge_uid or any(type(uid) is not int or uid <= 0 or uid in excluded
@@ -1214,6 +1214,22 @@ class FolderPairing:
         self.owner_uid, self.bridge_uid = owner_uid, bridge_uid
         self.lock = threading.Lock()
         self.code = self.session = None
+        self.ready = not gated  # gated: closed until the supervisor reports the bridge on its listener
+
+    def set_ready(self, ready: bool) -> None:
+        """The trusted supervisor's word for this generation; losing it ends every code and session."""
+        with self.lock:
+            self.ready = ready
+            if not ready:
+                self.code = self.session = None
+
+    def watch(self, control: socket.socket) -> None:
+        """One "ready" line opens pairing; anything else, or the supervisor's end closing, closes it for good."""
+        with control, control.makefile("rb") as stream:
+            if stream.readline(7) == b"ready\n":
+                self.set_ready(True)
+                stream.readline(1)  # blocks until the supervisor closes or writes anything more
+        self.set_ready(False)
 
     @staticmethod
     def issue(length, now, lifetime):
@@ -1228,7 +1244,7 @@ class FolderPairing:
     def handle(self, route, uid, request, apply, audit_event):
         denied = {"result": "denied"}
         expected = self.owner_uid if route == "owner-pair" else self.bridge_uid
-        if uid != expected or not isinstance(request, dict):
+        if uid != expected or not isinstance(request, dict) or not self.ready:
             return denied
         op = request.get("op")
         with self.lock:
@@ -1264,10 +1280,11 @@ class FolderPairing:
 
 class Broker:
     def __init__(self, policy_dir: Path, node_uid: int | None = None, effect=False, folders: Path | None = None,
-                 *, folder_peers: tuple[int, int] | None = None):
+                 *, folder_peers: tuple[int, int] | None = None, folder_gated: bool = True):
         if folder_peers is not None and (node_uid is None or folders is None):
             raise ValueError("folder owner pairing requires protected folder storage and a node identity")
-        self.folder_pairing = FolderPairing(*folder_peers, node_uid) if folder_peers is not None else None
+        self.folder_pairing = (FolderPairing(*folder_peers, node_uid, gated=folder_gated)
+                               if folder_peers is not None else None)
         self.node_uid = node_uid
         self.folders = FolderStore(folders) if folders else None  # opt-in: only a prepared volume
         self.policy_dir, db = policy_dir, open_registry(policy_dir)
@@ -1522,8 +1539,8 @@ if __name__ == "__main__":
         options = sys.argv[4:]
         folders = [Path(o[8:]) for o in options if o.startswith("folders=")]
         nodes = [o[5:] for o in options if o.startswith("node=")]
-        owners = [re.fullmatch(r"owner=([0-9]{1,4}),([0-9]{1,4}),([0-9]{1,10}),([0-9]{1,10})", o) for o in options
-                  if o.startswith("owner=")]  # inherited pairing and owner listeners, then the enrolled uids
+        owners = [re.fullmatch(r"owner=([0-9]{1,4}),([0-9]{1,4}),([0-9]{1,4}),([0-9]{1,10}),([0-9]{1,10})", o)
+                  for o in options if o.startswith("owner=")]  # pairing and owner listeners, control, enrolled uids
         if (set(options) - {"telegram", *(f"folders={f}" for f in folders), *(f"node={n}" for n in nodes),
                             *(m.group(0) for m in owners if m)}
                 or len(folders) > 1 or len(nodes) > 1 or len(owners) > 1 or not all(owners)):
@@ -1532,10 +1549,15 @@ if __name__ == "__main__":
             raise ValueError("unsafe node identity")
         node_uid = int(nodes[0]) if nodes else pwd.getpwnam("node").pw_uid
         effect = "telegram" in options
-        peers = tuple(map(int, owners[0].groups()[2:])) if owners else None
-        broker = Broker(policy_dir, node_uid, effect, folders[0] if folders else None, folder_peers=peers)
+        peers = tuple(map(int, owners[0].groups()[3:])) if owners else None
+        broker = Broker(policy_dir, node_uid, effect, folders[0] if folders else None,
+                        folder_peers=peers)  # closed until the supervisor's ready line
         owned = [(inherited(int(fd)), route) for fd, route in zip(owners[0].groups()[:2], ("owner-pair", "owner"))
                  ] if owners else []
+        control = socket.socket(fileno=int(owners[0].group(3))) if owners else None
+        if control is not None and (control.family, control.type) != (socket.AF_UNIX, socket.SOCK_STREAM):
+            control.detach()
+            raise ValueError("not the supervisor's control channel")
         server, ordinary = listen(path), listen(path.with_name(CREATE), 0o666)
         launch = listen(path.with_name(LAUNCH), 0o666)
         if effect:
@@ -1544,6 +1566,8 @@ if __name__ == "__main__":
         print(json.dumps({"result": "accepted"}), flush=True)
     except (OSError, ValueError):
         sys.exit(1)  # never print the store or exception text
+    if control is not None:
+        threading.Thread(target=broker.folder_pairing.watch, args=(control,), daemon=True).start()
     for owner_server, route in owned:
         threading.Thread(target=serve, args=(broker, owner_server, route), daemon=True).start()
     threading.Thread(target=serve, args=(broker, ordinary, "create"), daemon=True).start()

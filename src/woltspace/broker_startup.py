@@ -196,7 +196,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
         settings = owner_startup.read_config()  # opt-in: absent means no owner page at all
         if settings is not None:
             owners = owner_startup.reserve(*settings)  # every listener before any child; a collision aborts
-        owner_fds = (owners.pair.fileno(), owners.owner.fileno()) if owners else ()
+        owner_fds = owners.broker_fds() if owners else ()
 
         broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(STORE),
                                    str(dummy_broker.POLICY_DIR), str(dummy_broker.SOCKET),
@@ -223,6 +223,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             if bridge is None:
                 return 1
             children.append(bridge)
+            owner_startup.announce(owners)  # only now may the broker issue or redeem a code
         node_env = os.environ.copy()
         node_env.pop("WOLTSPACE_BROKER_TELEGRAM", None)
         if telegram:
@@ -253,8 +254,10 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             return 0
         return 1 if node.returncode is None or (native is not None and node.returncode == 0) else node.returncode
     finally:
-        # Reverse creation order: preserve node's connector drain before stopping its broker.
         cleanup_failed = False
+        if owners:  # any exit, the bridge's included, ends pairing in the broker before anything else stops
+            owners.control.close()
+        # Reverse creation order: preserve node's connector drain before stopping its broker.
         for child in reversed(children):
             try:
                 if child.poll() is None:

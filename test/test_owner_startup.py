@@ -1,16 +1,18 @@
 """Owner page startup: root-reserved listeners inherited by a real broker and a real bridge process.
 
-Distinct uids need the later host proof. Here every process is this test's uid, so the broker's kernel peer
-check must refuse it on both owner routes even though it holds the reserved sockets' paths."""
+Distinct uids and a real privileged-port host need the later host proof. Here every process is this test's
+uid, so the broker's kernel peer check must refuse it on both owner routes even though it holds the paths."""
 import http.client
 import json
 import os
 import select
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -18,7 +20,8 @@ import pytest
 from woltspace import dummy_broker, owner_bridge, owner_startup
 
 ME = os.getuid()
-OK = {"check": lambda path: None}  # protected() needs root-owned ancestors; the real check is tested below
+OWNER, BRIDGE = 12301, 12302
+OK = {"check": lambda path: None, "denied": lambda port, uid: True}  # root-only facts, tested on their own below
 
 
 def free_port():
@@ -33,49 +36,115 @@ def run():
         yield Path(short) / "owner"
 
 
-@pytest.mark.parametrize("text", ["12301 12301 8123\n", "12301 12302 80\n", "12301 12302 1000\n", "12301 12302 70000\n", "0 12302 8123\n",
-                                  "12301  12302 8123\n", "12301 12302 8123", "12301 12302 8123\n\n", "١ 2 8123\n"])
-def test_owner_page_is_off_unless_configured_and_refuses_bad_config(tmp_path, text):
-    path = tmp_path / "owner-folders"
-    assert owner_startup.read_config(path, **OK) is None  # absent: no listener, no bridge, no broker option
-    path.write_text("12301 12302 8123\n")
-    assert owner_startup.read_config(path, **OK) == (12301, 12302, 8123)
+@pytest.mark.parametrize("text, threshold", [
+    ("12301 12301 80\n", "1024"), ("12301 12302 1024\n", "1024"), ("12301 12302 8123\n", "1024"),
+    ("12301 12302 80\n", "0"), ("12301 12302 0\n", "1024"), ("0 12302 80\n", "1024"), ("12301  12302 80\n", "1024"),
+    ("12301 12302 80", "1024"), ("12301 12302 80\n\n", "1024"), ("١ 2 80\n", "1024")])
+def test_owner_page_is_off_unless_configured_on_a_privileged_port(tmp_path, text, threshold):
+    path, start = tmp_path / "owner-folders", tmp_path / "threshold"
+    start.write_text("1024\n")
+    check = {"check": OK["check"], "threshold": start}
+    assert owner_startup.read_config(path, **check) is None  # absent: no listener, no bridge, no broker option
+    path.write_text("12301 12302 80\n")
+    assert owner_startup.read_config(path, **check) == (12301, 12302, 80)
     with pytest.raises(ValueError):
-        owner_startup.read_config(path)  # the real check: this file is not root-owned
+        owner_startup.read_config(path, threshold=start)  # the real check: this file is not root-owned
     path.write_text(text, encoding="utf-8")
+    start.write_text(threshold + "\n")  # "0", as in many containers: every port is claimable
     with pytest.raises(ValueError):
-        owner_startup.read_config(path, **OK)
+        owner_startup.read_config(path, **check)
 
 
-def test_reserve_binds_every_listener_privately_and_release_removes_only_them(run, monkeypatch):
+def test_the_bind_proof_counts_only_a_refused_bind_as_that_identity():
+    if ME == 0:
+        pytest.skip("needs an ordinary test identity")
+    assert owner_startup.ordinary_bind_denied(free_port(), ME + 1) is False  # cannot become it: no proof
+    assert owner_startup.ordinary_bind_denied(free_port(), ME) is False  # this uid can bind a high port
+    assert owner_startup.ordinary_bind_denied(free_port(), 0) is False
+
+
+def test_reserve_binds_every_listener_exactly_under_any_umask(run, monkeypatch):
     port, owners = free_port(), []
     real_chown = owner_startup.os.chown
     monkeypatch.setattr(owner_startup.os, "chown", lambda path, uid, gid: owners.append((Path(path).name, uid, gid))
                         or real_chown(path, ME, gid))
-    held = owner_startup.reserve(12301, 12302, port, run, **OK)
-    assert owners == [("pair.sock", 12301, -1), ("owner.sock", 12302, -1)]  # each to exactly its own peer
+    old = os.umask(0o077)
     try:
+        held = owner_startup.reserve(OWNER, BRIDGE, port, run, **OK)
+    finally:
+        os.umask(old)
+    try:
+        assert owners == [("pair.sock", OWNER, -1), ("owner.sock", BRIDGE, -1)]  # each to exactly its own peer
         assert oct(run.stat().st_mode & 0o777) == "0o755" and sorted(p.name for p in run.iterdir()) == ["owner.sock", "pair.sock"]
         for name in ("pair.sock", "owner.sock"):
-            info = (run / name).stat()
-            assert oct(info.st_mode & 0o777) == "0o600" and info.st_uid == ME
+            assert oct((run / name).stat().st_mode & 0o777) == "0o600"
         assert held.http.getsockname() == ("127.0.0.1", port)
-        assert held.broker_option() == f"owner={held.pair.fileno()},{held.owner.fileno()},12301,12302"
+        pair, owner, control = held.broker_fds()
+        assert held.broker_option() == f"owner={pair},{owner},{control},{OWNER},{BRIDGE}"
     finally:
         owner_startup.release(held)
-    assert not run.exists() and held.http.fileno() == -1
+    assert not run.exists() and held.http.fileno() == held.control.fileno() == -1
 
 
-def test_a_taken_port_or_leftover_directory_aborts_with_nothing_left(run):
+def test_a_claimable_or_taken_port_or_leftover_directory_aborts_with_nothing_left(run):
+    with pytest.raises(ValueError):
+        owner_startup.reserve(OWNER, BRIDGE, free_port(), run, check=OK["check"], denied=lambda port, uid: False)
+    assert not run.exists()
     with socket.create_server(("127.0.0.1", 0)) as taken:
         with pytest.raises(OSError):
-            owner_startup.reserve(ME, ME, taken.getsockname()[1], run, **OK)
+            owner_startup.reserve(OWNER, BRIDGE, taken.getsockname()[1], run, **OK)
     assert not run.exists()
     run.mkdir()
     (run / "pair.sock").write_text("left by someone else")
     with pytest.raises(FileExistsError):
-        owner_startup.reserve(ME, ME, free_port(), run, **OK)
+        owner_startup.reserve(OWNER, BRIDGE, free_port(), run, **OK)
     assert (run / "pair.sock").read_text() == "left by someone else"  # never adopted or removed
+
+
+class Peer:
+    def __init__(self, conn, uid):
+        self.conn, self.uid = conn, uid
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+    def getsockopt(self, *args):
+        return struct.pack("3i", os.getpid(), self.uid, os.getgid())
+
+
+def ask(b, route, uid, request):
+    server, client = socket.socketpair()
+    with server, client:
+        client.sendall(json.dumps(request).encode() + b"\n")
+        b.answer(Peer(server, uid), route)
+        return json.loads(client.makefile("rb").readline())
+
+
+def test_pairing_opens_only_on_the_supervisors_word_and_ends_with_its_channel(tmp_path):
+    for name in ("policy", "folders"):
+        (tmp_path / name).mkdir(mode=0o700)
+    b = dummy_broker.Broker(tmp_path / "policy", node_uid=12303, folders=tmp_path / "folders",
+                            folder_peers=(OWNER, BRIDGE))  # closed by default
+    issue = {"op": "pair-issue"}
+    assert ask(b, "owner-pair", OWNER, issue) == {"result": "denied"}  # no ready bridge yet
+    supervisor, broker_end = socket.socketpair()
+    watcher = threading.Thread(target=b.folder_pairing.watch, args=(broker_end,), daemon=True)
+    watcher.start()
+    supervisor.sendall(b"ready\n")
+    deadline = time.monotonic() + 5
+    while not b.folder_pairing.ready:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    code = ask(b, "owner-pair", OWNER, issue)["code"]
+    token = ask(b, "owner", BRIDGE, {"op": "pair-redeem", "code": ask(b, "owner-pair", OWNER, issue)["code"]})["token"]
+    status = {"op": "folder-status", "wolt": "alpha", "token": token}
+    assert ask(b, "owner", BRIDGE, status)["result"] == "unknown-wolt"  # authenticated: the broker answered
+    supervisor.close()  # the bridge exited, or the supervisor stopped
+    watcher.join(5)
+    assert not watcher.is_alive() and not b.folder_pairing.ready
+    assert ask(b, "owner", BRIDGE, status) == {"result": "denied"}  # the session from this generation is gone
+    assert ask(b, "owner", BRIDGE, {"op": "pair-redeem", "code": code}) == {"result": "denied"}
+    assert ask(b, "owner-pair", OWNER, issue) == {"result": "denied"}  # and nothing new is issued
 
 
 def child_line(child):
@@ -89,21 +158,22 @@ def test_broker_and_bridge_inherit_the_listeners_and_keep_kernel_peer_checks(tmp
     store.write_text("synthetic-only")
     policy.mkdir(mode=0o700)
     folders.mkdir(mode=0o700)
-    pair, owner = held.pair.fileno(), held.owner.fileno()
-    option = f"owner={pair},{owner},12301,12302"  # enrolled uids that this test process is not
+    pair, owner, control = held.broker_fds()
+    option = f"owner={pair},{owner},{control},{OWNER},{BRIDGE}"  # enrolled uids that this test process is not
     broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(store), str(policy),
                                str(run.parent / "admin.sock"), f"folders={folders}", option],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"},
-                              pass_fds=(pair, owner), close_fds=True)
+                              pass_fds=held.broker_fds(), close_fds=True)
     bridge = None
     try:
         assert json.loads(child_line(broker)) == {"result": "accepted"}
-        issue = {"op": "pair-issue"}
-        assert dummy_broker.call(issue, run / "pair.sock") == {"result": "denied"}  # peer uid is not the owner
-        assert dummy_broker.call({"op": "pair-redeem", "code": "a" * 32}, run / "owner.sock") == {"result": "denied"}
-        assert sorted(p.name for p in run.iterdir()) == ["owner.sock", "pair.sock"]  # the broker bound nothing here
         bridge = owner_startup.start_bridge(held, drop=False)
         assert bridge is not None
+        owner_startup.announce(held)
+        assert dummy_broker.call({"op": "pair-issue"}, run / "pair.sock") == {"result": "denied"}  # peer is not 12301
+        assert dummy_broker.call({"op": "pair-redeem", "code": "a" * 32}, run / "owner.sock") == {"result": "denied"}
+        assert owner_startup.request_code(run) is None
+        assert sorted(p.name for p in run.iterdir()) == ["owner.sock", "pair.sock"]  # the broker bound nothing here
         conn = http.client.HTTPConnection("127.0.0.1", held.port, timeout=10)
         conn.request("GET", "/")
         page = conn.getresponse()
@@ -123,40 +193,60 @@ def test_broker_and_bridge_inherit_the_listeners_and_keep_kernel_peer_checks(tmp
                 child.stdout.close()
                 if child.stderr:
                     child.stderr.close()
-        (run.parent / "admin.sock").unlink(missing_ok=True)
-        for name in (dummy_broker.CREATE, dummy_broker.LAUNCH):
+        for name in ("admin.sock", dummy_broker.CREATE, dummy_broker.LAUNCH):
             (run.parent / name).unlink(missing_ok=True)
         owner_startup.release(held)
     assert broker.returncode is not None and bridge.returncode is not None
 
 
-@pytest.mark.parametrize("option", ["owner=3,4,12301", "owner=x,4,12301,12302", "owner=999,998,12301,12302", "regular", "idle"])
-def test_broker_refuses_anything_but_two_inherited_unix_listeners(tmp_path, option):
+@pytest.mark.parametrize("option", ["owner=3,4,5,12301", "owner=x,4,5,12301,12302", "owner=999,998,997,12301,12302",
+                                    "regular", "idle", "control"])
+def test_broker_refuses_anything_but_two_inherited_unix_listeners_and_a_channel(tmp_path, option):
     store, policy, folders = tmp_path / "dummy", tmp_path / "policy", tmp_path / "folders"
     store.write_text("synthetic-only")
     policy.mkdir(mode=0o700)
     folders.mkdir(mode=0o700)
-    with (open(tmp_path / "file", "w") as plain, socket.socket(socket.AF_UNIX) as idle,
-          socket.socket(socket.AF_UNIX) as other):  # a file, and Unix sockets that are not listening
-        fds = (plain.fileno(), idle.fileno(), other.fileno())
-        if option in {"regular", "idle"}:
-            first = fds[0] if option == "regular" else fds[2]
-            option = f"owner={first},{fds[1]},12301,12302"
-        with tempfile.TemporaryDirectory(prefix="ob-") as short:
-            done = subprocess.run([sys.executable, "-I", "-S", dummy_broker.__file__, str(store), str(policy),
-                                   str(Path(short) / "admin.sock"), f"folders={folders}", option],
-                                  capture_output=True, env={"PATH": "/usr/bin:/bin"}, pass_fds=fds, timeout=10)
+    with tempfile.TemporaryDirectory(prefix="ob-") as short, \
+            open(tmp_path / "file", "w") as plain, socket.socket(socket.AF_UNIX) as idle, \
+            socket.socket(socket.AF_UNIX) as other:  # a file, and Unix sockets that are not listening
+        listening = [socket.socket(socket.AF_UNIX) for _ in range(2)]
+        for index, server in enumerate(listening):
+            server.bind(str(Path(short) / f"l{index}"))
+            server.listen()
+        fds = [plain.fileno(), idle.fileno(), other.fileno(), *(s.fileno() for s in listening)]
+        first, second, channel = {"regular": fds[:3], "idle": [fds[2], fds[1], fds[3]],
+                                  "control": [fds[3], fds[4], fds[0]]}.get(option, [0, 0, 0])
+        if option in {"regular", "idle", "control"}:
+            option = f"owner={first},{second},{channel},12301,12302"
+        done = subprocess.run([sys.executable, "-I", "-S", dummy_broker.__file__, str(store), str(policy),
+                               str(Path(short) / "admin.sock"), f"folders={folders}", option],
+                              capture_output=True, env={"PATH": "/usr/bin:/bin"}, pass_fds=fds, timeout=10)
+        for server in listening:
+            server.close()
     assert (done.returncode, done.stdout, done.stderr) == (1, b"", b"")
 
 
-def test_bridge_must_report_ready_and_refuses_a_foreign_listener(run, monkeypatch):
+@pytest.mark.parametrize("script", ["exit 0", "printf acc; exec sleep 30", "printf 'accepted\\nmore'; exec sleep 30"])
+def test_the_bridge_must_report_ready_within_the_bound_or_is_reaped(run, monkeypatch, tmp_path, script):
     held = owner_startup.reserve(ME, ME, free_port(), run, **OK)
+    fake = tmp_path / "fake-python"
+    fake.write_text(f"#!/bin/sh\n{script}\n")
+    fake.chmod(0o755)
+    started = []
+    real = owner_startup.subprocess.Popen
+    monkeypatch.setattr(owner_startup.subprocess, "Popen", lambda *a, **kw: started.append(real(*a, **kw)) or started[-1])
+    monkeypatch.setattr(owner_startup, "READY_SECONDS", 0.5)
+    monkeypatch.setattr(owner_startup.sys, "executable", str(fake))
     try:
-        monkeypatch.setattr(owner_startup, "READY_SECONDS", 0.5)
-        monkeypatch.setattr(owner_startup.sys, "executable", "/bin/true")  # exits without the readiness line
-        assert owner_startup.start_bridge(held, drop=False) is None
+        begun = time.monotonic()
+        assert owner_startup.start_bridge(held, drop=False) is None  # never a buffered read past the deadline
+        assert time.monotonic() - begun < 3
+        assert started[0].returncode is not None and started[0].stdout.closed  # this exact child, reaped
     finally:
         owner_startup.release(held)
+
+
+def test_bridge_main_refuses_a_foreign_listener():
     with socket.socket(socket.AF_UNIX) as wrong:  # main takes over (and closes) the descriptor it is given
         assert owner_bridge.main([str(os.dup(wrong.fileno())), "/run/x.sock"]) == 1
     assert owner_bridge.main(["1"]) == 1 and owner_bridge.main(["x", "/run/x.sock"]) == 1
@@ -170,9 +260,38 @@ def test_bridge_must_report_ready_and_refuses_a_foreign_listener(run, monkeypatc
     assert result == [1]
 
 
-@pytest.mark.parametrize("reply, code", [({"result": "ok", "code": "a" * 32}, 0), ({"result": "denied"}, 1),
-                                         ({"result": "ok", "code": "<b>"}, 1), (None, 1)])
-def test_pair_command_shows_only_a_valid_code(run, capsys, reply, code):
+def test_the_bridge_runs_as_its_own_identity_with_only_the_loopback_listener(run, monkeypatch):
+    held = owner_startup.reserve(ME, ME, free_port(), run, **OK)
+    seen = {}
+    read, write = os.pipe()
+    os.write(write, b"accepted\n")
+    os.close(write)
+
+    class Started:
+        stdout = os.fdopen(read, "rb")
+
+        def poll(self):
+            return None
+
+    def spawn(argv, **kw):
+        seen.update(kw, argv=argv)
+        return Started()
+
+    try:
+        monkeypatch.setattr(owner_startup.subprocess, "Popen", spawn)
+        assert isinstance(owner_startup.start_bridge(held._replace(bridge_uid=BRIDGE)), Started)
+        assert seen["pass_fds"] == (held.http.fileno(),) and str(held.http.fileno()) in seen["argv"]
+    finally:
+        Started.stdout.close()
+        owner_startup.release(held)
+    assert (seen["user"], seen["group"], seen["extra_groups"]) == (BRIDGE, BRIDGE, [])
+    assert seen["close_fds"] and seen["env"] == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"} and seen["cwd"] == "/"
+    assert seen["argv"][1:3] == ["-I", "-c"] and seen["argv"][-1] == str(run / "owner.sock")
+
+
+@pytest.mark.parametrize("reply, code", [({"result": "ok", "code": "a" * 32}, "a" * 32), ({"result": "denied"}, None),
+                                         ({"result": "ok", "code": "<b>"}, None), (None, None)])
+def test_the_code_request_is_typed_and_writes_nothing(run, capfd, reply, code):
     run.mkdir()
     if reply is not None:
         server = socket.socket(socket.AF_UNIX)
@@ -186,38 +305,8 @@ def test_pair_command_shows_only_a_valid_code(run, capsys, reply, code):
                 conn.sendall(json.dumps(reply).encode() + b"\n")
         worker = threading.Thread(target=answer)
         worker.start()
-    assert owner_startup.pair(run, 8123) == code
+    assert owner_startup.request_code(run) == code
     if reply is not None:
         worker.join(5)
         server.close()
-    out, err = capsys.readouterr()
-    if code:
-        assert (out, err) == ("", "Folder sharing pairing is unavailable.\n")
-    else:
-        assert out == f"Open http://127.0.0.1:8123/ and enter this one-time code within five minutes:\n{'a' * 32}\n"
-
-
-def test_the_bridge_runs_as_its_own_identity_with_only_the_loopback_listener(run, monkeypatch):
-    held = owner_startup.reserve(ME, ME, free_port(), run, **OK)
-    seen = {}
-
-    class Started:
-        stdout = type("Out", (), {"readline": lambda self, n: b"accepted\n"})()
-
-        def poll(self):
-            return None
-
-    def spawn(argv, **kw):
-        seen.update(kw, argv=argv)
-        return Started()
-
-    try:
-        monkeypatch.setattr(owner_startup.subprocess, "Popen", spawn)
-        monkeypatch.setattr(owner_startup.select, "select", lambda r, w, x, t: (r, [], []))
-        assert isinstance(owner_startup.start_bridge(held._replace(bridge_uid=12302)), Started)
-        assert seen["pass_fds"] == (held.http.fileno(),) and str(held.http.fileno()) in seen["argv"]
-    finally:
-        owner_startup.release(held)
-    assert (seen["user"], seen["group"], seen["extra_groups"]) == (12302, 12302, [])
-    assert seen["close_fds"] and seen["env"] == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"} and seen["cwd"] == "/"
-    assert seen["argv"][1:3] == ["-I", "-c"] and seen["argv"][-1] == str(run / "owner.sock")
+    assert capfd.readouterr() == ("", "")  # no terminal handoff: only the trusted launcher may show a code

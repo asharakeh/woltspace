@@ -1,25 +1,30 @@
 """Opt-in owner folder page: the root supervisor reserves every listener, the broker and the bridge inherit them.
 
-Nothing here runs unless the host owner wrote CONFIG. The supervisor binds one loopback port and two Unix
-sockets in a fresh root-owned directory: the pairing socket for the enrolled owner login and the owner
-socket for the bridge's own identity, each 0600 to exactly that uid. The broker still checks every peer
-by its kernel credentials; the file modes only keep other local users from reaching it at all."""
+Nothing here runs unless the host owner wrote CONFIG. The page's origin is a fixed privileged port on IPv4
+loopback, so only trusted host components can ever serve it, stopped or not; the supervisor proves that an
+ordinary identity cannot bind it before it binds it itself. Two Unix sockets in a fresh root-owned directory
+carry the pairing request (enrolled owner login) and the owner routes (the bridge identity), each 0600 to
+exactly that uid; the broker still checks every peer's kernel credentials. Pairing opens only after the
+supervisor tells the broker, over an inherited private channel, that the bridge is ready on this listener,
+and closes for good with that channel."""
 import json
 import os
 import re
 import select
 import socket
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import NamedTuple
 
-CONFIG = Path("/etc/woltspace/owner-folders")  # "<owner uid> <bridge uid> <loopback port>\n"
+CONFIG = Path("/etc/woltspace/owner-folders")  # "<owner uid> <bridge uid> <privileged loopback port>\n"
 RUN = Path("/run/woltspace-owner")
+THRESHOLD = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")  # this network namespace's value
 PAIR, OWNER = "pair.sock", "owner.sock"
 READY_SECONDS = 5.0
-SHAPE = re.compile(r"([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{3,4})\n")
+SHAPE = re.compile(r"([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,4})\n")
 
 
 class Reservation(NamedTuple):
@@ -30,13 +35,18 @@ class Reservation(NamedTuple):
     pair: socket.socket
     owner: socket.socket
     http: socket.socket
+    control: socket.socket  # the supervisor's end of the readiness channel
+    control_child: socket.socket  # the broker's end
+
+    def broker_fds(self) -> tuple:
+        return self.pair.fileno(), self.owner.fileno(), self.control_child.fileno()
 
     def broker_option(self) -> str:
-        return f"owner={self.pair.fileno()},{self.owner.fileno()},{self.owner_uid},{self.bridge_uid}"
+        return "owner=" + ",".join(map(str, (*self.broker_fds(), self.owner_uid, self.bridge_uid)))
 
 
-def read_config(path: Path = CONFIG, check=None):
-    """None unless the host owner opted in; a malformed or unprotected file refuses startup."""
+def read_config(path: Path = CONFIG, check=None, threshold: Path = THRESHOLD):
+    """None unless the host owner opted in; anything else that is not a protected privileged port refuses."""
     if not os.path.lexists(path):
         return None
     if check is None:
@@ -44,9 +54,30 @@ def read_config(path: Path = CONFIG, check=None):
     check(path)
     match = SHAPE.fullmatch(path.read_text(encoding="ascii"))
     owner, bridge, port = map(int, match.groups()) if match else (0, 0, 0)
-    if not match or owner == bridge or not 1024 <= port <= 65535:
+    if not match or owner == bridge or not 0 < port < int(threshold.read_text(encoding="ascii")):
         raise ValueError("unsafe owner folder configuration")
     return owner, bridge, port
+
+
+def ordinary_bind_denied(port: int, uid: int) -> bool:
+    """Prove, as an ordinary identity in this namespace, that the origin port cannot be claimed."""
+    child = os.fork()
+    if child == 0:
+        code = 1
+        try:
+            os.setgroups([])
+            os.setgid(uid)
+            os.setuid(uid)
+            if os.getuid() == os.geteuid() == uid != 0:  # truly that identity, or no proof at all
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    try:
+                        probe.bind(("127.0.0.1", port))
+                    except PermissionError:
+                        code = 0  # only the bind's own refusal counts
+        except BaseException:  # noqa: BLE001  failing to become the identity proves nothing
+            code = 1
+        os._exit(code)
+    return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
 
 
 def _unix(path: Path, uid: int) -> socket.socket:
@@ -62,20 +93,28 @@ def _unix(path: Path, uid: int) -> socket.socket:
     return server
 
 
-def reserve(owner_uid: int, bridge_uid: int, port: int, run: Path = RUN, check=None) -> Reservation:
+def reserve(owner_uid: int, bridge_uid: int, port: int, run: Path = RUN, check=None,
+            denied=ordinary_bind_denied) -> Reservation:
     """Every listener exists before either child starts; any collision aborts with nothing left behind."""
     if check is None:
         from .broker_startup import protected as check
     check(run.parent)
+    if not denied(port, bridge_uid):
+        raise ValueError("the owner origin port is claimable by an ordinary identity")
     os.mkdir(run, 0o755)  # a leftover directory means an unclean stop: refuse rather than adopt it
     opened = []
     try:
+        os.chmod(run, 0o755)  # exactly, whatever the supervisor's umask: both enrolled uids must traverse it
+        info = run.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o755:
+            raise ValueError("unsafe owner socket directory")
         opened.append(_unix(run / PAIR, owner_uid))
         opened.append(_unix(run / OWNER, bridge_uid))
         http = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # no SO_REUSEADDR: a taken port refuses
         opened.append(http)
         http.bind(("127.0.0.1", port))
         http.listen(16)
+        opened.extend(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM))
     except BaseException:
         for server in opened:
             server.close()
@@ -91,15 +130,35 @@ def _remove(run: Path) -> None:
 
 
 def release(reservation: Reservation) -> None:
-    for server in (reservation.pair, reservation.owner, reservation.http):
+    reservation.control.close()  # first: the broker ends pairing before anything else stops
+    for server in (reservation.control_child, reservation.pair, reservation.owner, reservation.http):
         server.close()
     _remove(reservation.run)
+
+
+def announce(reservation: Reservation) -> None:
+    """The bridge reported ready on this generation's listener: let the broker open pairing."""
+    reservation.control.sendall(b"ready\n")
+
+
+def _ready_line(stream, deadline) -> bool:
+    line = b""
+    while not line.endswith(b"\n") and len(line) < 16:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([stream], [], [], left)[0]:
+            return False
+        chunk = os.read(stream.fileno(), 16 - len(line))  # raw reads: no buffer can outlive the deadline
+        if not chunk:
+            return False
+        line += chunk
+    return line == b"accepted\n"
 
 
 def start_bridge(reservation: Reservation, *, drop: bool = True) -> "subprocess.Popen | None":
     """The bridge under its own uid and gid with no extra groups, holding only the loopback listener.
 
-    It runs this same package tree, never whatever another path would import. Ready or refused within the bound."""
+    It runs this same package tree, never whatever another path would import. It is ready within the bound,
+    or this exact child is killed and reaped here before None is returned."""
     fd = reservation.http.fileno()
     code = ("import sys; sys.path.insert(0, sys.argv[1]); from woltspace.owner_bridge import main; "
             "sys.exit(main(sys.argv[2:]))")
@@ -108,41 +167,33 @@ def start_bridge(reservation: Reservation, *, drop: bool = True) -> "subprocess.
         [sys.executable, "-I", "-c", code, str(Path(__file__).resolve().parents[1]), str(fd), str(reservation.run / OWNER)],
         env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/", pass_fds=(fd,), close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **identity)
-    if (select.select([bridge.stdout], [], [], READY_SECONDS)[0] and bridge.stdout.readline(16) == b"accepted\n"
-            and bridge.poll() is None):
-        return bridge
-    bridge.kill()
-    bridge.wait()
-    bridge.stdout.close()
+    try:
+        if _ready_line(bridge.stdout, time.monotonic() + READY_SECONDS) and bridge.poll() is None:
+            return bridge
+    except BaseException:
+        _reap(bridge)
+        raise
+    _reap(bridge)
     return None
 
 
-def pair(run: Path = RUN, port: int | None = None) -> int:
-    """The enrolled owner's desktop command: ask the broker for one code and show it here only."""
-    request = {"op": "pair-issue"}
+def _reap(child) -> None:
+    if child.poll() is None:
+        child.kill()
+    child.wait()
+    child.stdout.close()
+
+
+def request_code(run: Path = RUN) -> "str | None":
+    """The enrolled owner's typed request for one pairing code. Only the trusted desktop launcher may show it,
+    in its own private dialog; there is deliberately no terminal command."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5)
             client.connect(str(run / PAIR))
-            client.sendall(json.dumps(request).encode() + b"\n")
+            client.sendall(json.dumps({"op": "pair-issue"}).encode() + b"\n")
             reply = json.loads(client.makefile("rb").readline(256))
-        code = reply.get("code") if isinstance(reply, dict) and reply.get("result") == "ok" else None
     except (OSError, ValueError):
-        code = None
-    if not isinstance(code, str) or not re.fullmatch(r"[0-9a-f]{32}", code):
-        print("Folder sharing pairing is unavailable.", file=sys.stderr)
-        return 1
-    where = f"http://127.0.0.1:{port}/" if port else "the folder sharing page"
-    print(f"Open {where} and enter this one-time code within five minutes:\n{code}")
-    return 0
-
-
-if __name__ == "__main__":  # `python -m woltspace.owner_startup pair`, run as the enrolled owner login
-    if sys.argv[1:] != ["pair"]:
-        print("usage: python -m woltspace.owner_startup pair", file=sys.stderr)
-        sys.exit(2)
-    try:
-        settings = read_config()
-    except (OSError, ValueError):
-        settings = None
-    sys.exit(pair(port=settings[2]) if settings else 1)
+        return None
+    code = reply.get("code") if isinstance(reply, dict) and reply.get("result") == "ok" else None
+    return code if isinstance(code, str) and re.fullmatch(r"[0-9a-f]{32}", code) else None

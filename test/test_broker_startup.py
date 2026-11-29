@@ -144,7 +144,7 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
             assert kw["user"] == kw["group"] == 990 and kw["extra_groups"] == []
             assert (argv[-1] == "telegram") == (mode == "telegram")
             owner = mode.startswith("owner")
-            assert (argv[-1] == "owner=5,6,12301,12302", kw["pass_fds"]) == ((True, (5, 6)) if owner else (False, ()))
+            assert (argv[-1] == "owner=5,6,7,12301,12302", kw["pass_fds"]) == ((True, (5, 6, 7)) if owner else (False, ()))
             if mode == "early-loss":
                 child.returncode = 7
         if child.role == "node":
@@ -167,12 +167,13 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
     monkeypatch.setattr(dummy_broker, "SOCKET", tmp_path / "run" / "admin.sock")
     monkeypatch.setattr(boot, "prepare_policy", lambda: dummy_broker.SOCKET.parent.mkdir() or dummy_broker.SOCKET.touch())
     monkeypatch.setattr(boot, "prepare_folders", lambda: [])  # no private folder volume in this lodge
-    owners = SimpleNamespace(pair=SimpleNamespace(fileno=lambda: 5), owner=SimpleNamespace(fileno=lambda: 6),
-                             broker_option=lambda: "owner=5,6,12301,12302")
+    owners = SimpleNamespace(broker_fds=lambda: (5, 6, 7), broker_option=lambda: "owner=5,6,7,12301,12302",
+                             control=SimpleNamespace(close=lambda: events.append(("control", "closed"))))
     owner_mode = mode.startswith("owner")
     monkeypatch.setattr(boot.owner_startup, "read_config", lambda: (12301, 12302, 8123) if owner_mode else None)
     monkeypatch.setattr(boot.owner_startup, "reserve", lambda *settings: events.append(("reserve", len(children), *settings)) or owners)
     monkeypatch.setattr(boot.owner_startup, "release", lambda reservation: events.append(("release", reservation is owners)))
+    monkeypatch.setattr(boot.owner_startup, "announce", lambda reservation: events.append(("announce", len(children))))
 
     def bridge(reservation):
         assert reservation is owners and [c.role for c in children] == ["broker", "launcher"]  # before node
@@ -210,7 +211,11 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
     if owner_mode:  # reserved before any child; released after every child ended, also when the bridge fails
         assert ("reserve", 0, 12301, 12302, 8123) in events and ("release", True) in events
         assert events.index(("release", True)) > max(i for i, e in enumerate(events) if e[1] in {"wait", "kill"})
+    if owner_mode:  # pairing ends first on any exit, before a child is stopped
+        assert events.index(("control", "closed")) < min(i for i, e in enumerate(events) if e[1] in {"term", "wait", "kill"})
+    assert (("announce", 2) in events) == (mode == "owner")  # only after the bridge reported ready, before node
     if mode == "owner":
+        assert events.index(("announce", 2)) < events.index(("node", "wait"))
         assert events.index(("node", "wait")) < events.index(("bridge", "wait")) < events.index(("broker", "wait"))
     assert all(child.returncode is not None for child in children)
     assert ((dummy_broker.SOCKET.with_name(dummy_broker.EFFECT), 990, 1000) in events) == (mode == "telegram")

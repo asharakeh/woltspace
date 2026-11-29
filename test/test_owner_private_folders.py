@@ -510,7 +510,7 @@ def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credential
     owner_uid, bridge_uid = 12301, 12302
     now = [1000]
     monkeypatch.setattr(broker, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
-    config = {"node_uid": 12303, "folders": folders, "folder_peers": (owner_uid, bridge_uid)}
+    config = {"node_uid": 12303, "folders": folders, "folder_peers": (owner_uid, bridge_uid), "folder_gated": False}
     b = broker.Broker(store, **config)
     alpha, beta = enrolled(b, "alpha"), enrolled(b, "beta")
     assert admin(b, "provision", "alpha")["result"] == "ok"
@@ -587,7 +587,7 @@ def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credential
 
 def test_folder_pairing_audit_failure_withholds_authority_and_does_not_undo_signout(store, folders, monkeypatch):
     owner_uid, bridge_uid = 12301, 12302
-    b = broker.Broker(store, node_uid=12303, folders=folders, folder_peers=(owner_uid, bridge_uid))
+    b = broker.Broker(store, node_uid=12303, folders=folders, folder_peers=(owner_uid, bridge_uid), folder_gated=False)
     enrolled(b, "alpha")
     issue = {"op": "pair-issue"}
 

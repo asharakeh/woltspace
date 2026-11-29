@@ -6,13 +6,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import broker_startup
+from . import broker_startup, native_bootstrap
 
 UNIT_NAME = "woltspace-isolation.service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
 USERS_PATH = Path("/etc/sysusers.d/woltspace-isolation.conf")
 DIRS_PATH = Path("/etc/tmpfiles.d/woltspace-isolation.conf")
-PYTHON = Path("/opt/woltspace/bin/python")
+BOOTSTRAP_PATH = Path("/etc/woltspace/native-bootstrap.py")
 SYSTEMCTL = Path("/usr/bin/systemctl")
 SYSUSERS = Path("/usr/bin/systemd-sysusers")
 TMPFILES = Path("/usr/bin/systemd-tmpfiles")
@@ -27,8 +27,8 @@ StartLimitBurst=3
 [Service]
 Type=notify
 NotifyAccess=main
-ExecCondition={PYTHON} -IB -m woltspace.native_service check-mode
-ExecStart={PYTHON} -IB -m woltspace.native_service
+ExecCondition={native_bootstrap.SYSTEM_PYTHON} -IBS {BOOTSTRAP_PATH} check-mode
+ExecStart={native_bootstrap.SYSTEM_PYTHON} -IBS {BOOTSTRAP_PATH} serve
 Restart=on-failure
 RestartSec=4
 KillMode=mixed
@@ -59,7 +59,8 @@ d /etc/woltspace/protected-lodges 0755 root root -
 
 def manifest():
     """Inputs to one supervised Linux install, with every persistent path explicit."""
-    return {USERS_PATH: USERS, DIRS_PATH: DIRS, UNIT_PATH: UNIT}
+    return {BOOTSTRAP_PATH: Path(native_bootstrap.__file__).read_bytes(),
+            USERS_PATH: USERS, DIRS_PATH: DIRS, UNIT_PATH: UNIT}
 
 
 def _matches(path, expected, mode=0o644):
@@ -102,7 +103,7 @@ def install_files():
     """Publish root-controlled unit inputs after the installer has checked the host."""
     if os.geteuid() != 0:
         raise PermissionError("native service setup requires root")
-    broker_startup.protected(PYTHON)
+    native_bootstrap.verify_tree()
     files = manifest()
     for path, content in files.items():
         if not os.path.lexists(path.parent):

@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from woltspace import native_service as service
-from woltspace.supervisor import Supervisor
+from woltspace.layout import RuntimeLayout
+from woltspace.supervisor import NativeStartRefused, Supervisor
 
 
 @pytest.fixture
@@ -79,8 +80,23 @@ def test_systemd_mode_condition_distinguishes_disabled_from_invalid(enrolled, mo
     assert service.mode_condition() == result
 
 
-@pytest.mark.parametrize("occupied", [False, True])
-def test_protected_ready_callback_follows_real_listener_bind(monkeypatch, occupied):
+def test_unprivileged_mode_condition_fails_before_reading_host_policy(monkeypatch):
+    monkeypatch.setattr(service.os, "geteuid", lambda: 900)
+    monkeypatch.setattr(service, "_enabled", lambda: pytest.fail("opened host policy"))
+    assert service.mode_condition() == 255
+
+
+def test_protected_native_serve_refuses_reload_before_adopting_readiness_pipe(tmp_path, monkeypatch):
+    gate = service.native_start_guard
+    monkeypatch.setattr(gate, "requested", lambda _: True)
+    monkeypatch.setattr(gate, "admit", lambda *_, **__: True)
+    monkeypatch.setattr(gate, "readiness_pipe", lambda: pytest.fail("accepted readiness pipe with reload"))
+    with pytest.raises(NativeStartRefused, match="requires the enrolled supervisor"):
+        Supervisor(RuntimeLayout(tmp_path, tmp_path), reload=True).run()
+
+
+@pytest.mark.parametrize("state", ["ready", "occupied", "exiting"])
+def test_protected_ready_callback_follows_real_listener_bind(monkeypatch, state):
     import uvicorn
 
     servers = []
@@ -88,6 +104,7 @@ def test_protected_ready_callback_follows_real_listener_bind(monkeypatch, occupi
 
     def run(candidate):
         servers.append(candidate)
+        candidate.should_exit = state == "exiting"
         candidate.config.load()
         candidate.lifespan = candidate.config.lifespan_class(candidate.config)
 
@@ -109,6 +126,7 @@ def test_protected_ready_callback_follows_real_listener_bind(monkeypatch, occupi
     monkeypatch.setattr(uvicorn.Server, "run", run)
     with socket.socket() as incumbent:
         incumbent.bind(("127.0.0.1", 0))
+        occupied = state == "occupied"
         options = {"host": "127.0.0.1", "port": incumbent.getsockname()[1] if occupied else 0, "lifespan": "off"}
         if occupied:
             incumbent.listen()
@@ -116,4 +134,4 @@ def test_protected_ready_callback_follows_real_listener_bind(monkeypatch, occupi
                 Supervisor._serve_protected(uvicorn, app, options, ready)
         else:
             Supervisor._serve_protected(uvicorn, app, options, ready)
-    assert notifications == ([] if occupied else ["listening"])
+    assert notifications == (["listening"] if state == "ready" else [])

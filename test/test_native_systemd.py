@@ -9,14 +9,15 @@ from woltspace import native_systemd as setup
 def test_unit_and_fixed_accounts_match_managed_service_paths():
     unit = ConfigParser(interpolation=None)
     unit.read_string(setup.UNIT.decode())
-    assert unit["Service"]["ExecStart"] == f"{setup.PYTHON} -IB -m woltspace.native_service"
+    bootstrap = f"{setup.native_bootstrap.SYSTEM_PYTHON} -IBS {setup.BOOTSTRAP_PATH}"
+    assert unit["Service"]["ExecStart"] == f"{bootstrap} serve"
     assert unit["Service"]["Type"] == "notify" and unit["Service"]["NotifyAccess"] == "main"
-    assert unit["Service"]["ExecCondition"] == f"{setup.PYTHON} -IB -m woltspace.native_service check-mode"
+    assert unit["Service"]["ExecCondition"] == f"{bootstrap} check-mode"
     assert unit["Service"]["KillMode"] == "mixed"
     assert unit["Service"]["NoNewPrivileges"] == "yes"
     assert b"woltspace-broker 990" in setup.USERS and b"woltspace-worker 991" in setup.USERS
     assert b"/var/lib/woltspace-workspaces 0700" in setup.DIRS
-    assert set(setup.manifest()) == {setup.UNIT_PATH, setup.USERS_PATH, setup.DIRS_PATH}
+    assert set(setup.manifest()) == {setup.BOOTSTRAP_PATH, setup.UNIT_PATH, setup.USERS_PATH, setup.DIRS_PATH}
 
 
 def test_host_files_publish_once_and_preserve_conflicts(tmp_path, monkeypatch):
@@ -27,6 +28,7 @@ def test_host_files_publish_once_and_preserve_conflicts(tmp_path, monkeypatch):
         isolated.setattr(setup.os, "geteuid", lambda: 0)
         isolated.setattr(setup, "manifest", lambda: inputs)
         isolated.setattr(setup.broker_startup, "protected", lambda _: None)
+        isolated.setattr(setup.native_bootstrap, "verify_tree", lambda: None)
         isolated.setattr(setup, "_matches", lambda path, content, mode=0o644: (
             path.read_bytes() == content and (path.stat().st_mode & 0o777) == mode))
         with pytest.raises(ValueError, match="conflicting native service file"):
@@ -43,7 +45,7 @@ def test_host_files_publish_once_and_preserve_conflicts(tmp_path, monkeypatch):
 
 def test_install_requires_root_before_opening_any_host_file(monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: 1)
-    monkeypatch.setattr(setup.broker_startup, "protected", lambda _: pytest.fail("opened a host file"))
+    monkeypatch.setattr(setup.native_bootstrap, "verify_tree", lambda: pytest.fail("opened installation"))
     with pytest.raises(PermissionError):
         setup.install_files()
 

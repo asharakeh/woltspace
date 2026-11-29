@@ -73,3 +73,30 @@ def test_supervisor_latch_checks_packet_and_kernel_parent(monkeypatch, reason):
         assert gate.from_supervisor() is (reason == "valid")
     assert closed == ([fd] if reason == "valid" else [])
     assert gate.FD_ENV not in os.environ
+
+
+def test_readiness_fd_is_consumed_and_never_inherited(monkeypatch):
+    reader, writer = os.pipe()
+    try:
+        os.set_inheritable(writer, True)
+        monkeypatch.setenv(gate.READY_ENV, str(writer))
+        with gate.readiness_pipe() as stream:
+            assert gate.READY_ENV not in os.environ
+            assert not os.get_inheritable(writer)
+            stream.write(gate.READY_FRAME)
+        assert os.read(reader, 32) == gate.READY_FRAME
+        assert os.read(reader, 1) == b""
+    finally:
+        os.close(reader)
+        if gate.READY_ENV in os.environ:
+            os.close(writer)
+
+
+def test_readiness_requires_pipe_above_standard_streams(monkeypatch, tmp_path):
+    monkeypatch.setenv(gate.READY_ENV, "2")
+    with pytest.raises(ValueError, match="readiness pipe unavailable"):
+        gate.readiness_pipe()
+    with (tmp_path / "plain").open("wb") as stream:
+        monkeypatch.setenv(gate.READY_ENV, str(stream.fileno()))
+        with pytest.raises(ValueError, match="readiness pipe unavailable"):
+            gate.readiness_pipe()

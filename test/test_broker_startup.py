@@ -223,9 +223,14 @@ def test_native_node_spawns_as_the_enrolled_account_with_the_flag(monkeypatch):
         boot._native_node(native, 99)
 
 
-@pytest.mark.parametrize(("frame", "notified"), [(b"listening\n", True), (b"other\n", False), (b"", False)])
-def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path, monkeypatch, frame, notified):
+@pytest.mark.parametrize(("frame", "clean_exit", "notified"), [
+    (b"listening\n", False, True), (b"listening\n", True, True), (b"other\n", False, False), (b"", False, False),
+])
+def test_native_supervisor_notifies_only_after_the_node_readiness_frame(
+    tmp_path, monkeypatch, frame, clean_exit, notified,
+):
     events = []
+    writers = []
 
     class Child:
         returncode = None
@@ -242,19 +247,28 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path
 
     replies = iter([b'{"result":"accepted"}\n', b"accepted\n"])
     read_ready = boot._ready
+    native_child = Child()
 
     def ready(child, stopping, **kwargs):
-        return read_ready(child, stopping, **kwargs) if kwargs else next(replies)
+        if not kwargs:
+            return next(replies)
+        with pytest.raises(OSError):
+            os.fstat(writers[0])
+        return read_ready(child, stopping, **kwargs)
 
     def node(_config, fd):
+        writers.append(fd)
         os.write(fd, frame)
-        return Child()
+        return native_child
 
     def notify():
         events.append("ready")
 
     def stop(_delay):
-        signal.raise_signal(signal.SIGTERM)
+        if clean_exit:
+            native_child.returncode = 0
+        else:
+            signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr(boot, "STORE", tmp_path / "private" / "store")
     monkeypatch.setattr(boot, "fresh_store", lambda: boot.STORE.parent.mkdir())
@@ -267,7 +281,8 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path
     monkeypatch.setattr(boot, "_native_node", node)
     monkeypatch.setattr(boot, "_notify_ready", notify)
     monkeypatch.setattr(boot.time, "sleep", stop)
-    assert boot.supervise([], native=SimpleNamespace(node=SimpleNamespace(uid=980)), admitted=True) == (0 if notified else 1)
+    result = boot.supervise([], native=SimpleNamespace(node=SimpleNamespace(uid=980)), admitted=True)
+    assert result == (0 if notified and not clean_exit else 1)
     assert events == (["ready"] if notified else [])
 
 

@@ -177,3 +177,69 @@ def test_file_reader_short_and_long_reads_both_fail():
     for payload in (CONTENTS[:-1], CONTENTS + b"x"):
         with pytest.raises(ValueError, match="size"):
             validate_workspace_members(headers, rows, (PID,), lambda _: io.BytesIO(payload))
+
+
+def test_absolute_link_is_refused_even_if_the_relative_name_exists():
+    rows = tree() + [file(f"{BASE}/note"), link(f"{BASE}/alias", "/note")]
+    with pytest.raises(ValueError, match="invalid workspace link target"):
+        validate(rows)
+
+
+def test_complete_unknown_workspace_is_refused():
+    rows = [{**row, "path": row["path"].replace(PID, OTHER)} for row in tree()]
+    with pytest.raises(ValueError, match="invalid workspace identity root"):
+        validate(rows)
+
+
+@pytest.mark.parametrize(("entry_index", "changed"), [
+    (0, {"mode": 0o755}), (1, {"mode": 0o755}), (1, {"role": "worker"}),
+])
+def test_service_ancestors_remain_sealed(entry_index, changed):
+    rows = tree()
+    rows[entry_index].update(changed)
+    with pytest.raises(ValueError, match="sealed service directories"):
+        validate(rows)
+
+
+def test_stable_id_wrapper_requires_its_worker_root():
+    with pytest.raises(ValueError, match="stable-ID workspace directory is absent"):
+        validate(tree()[:-1])
+
+
+def test_unrepresented_fields_fail_even_when_headers_and_contents_match():
+    rows = tree() + [file(f"{BASE}/note") | {"uid": 991}]
+    with pytest.raises(ValueError, match="invalid workspace manifest fields"):
+        validate(rows)
+
+
+@pytest.mark.parametrize(("damage", "message"), [
+    ("sparse", "metadata differs or is unsupported"), ("directory-data", "non-file archive member contains data"),
+])
+def test_sparse_and_nonfile_payload_guards(damage, message):
+    rows = tree() + [file(f"{BASE}/note")]
+    headers = []
+    for row in rows:
+        member = tarfile.TarInfo(row["path"])
+        member.mode = row["mode"]
+        member.type = tarfile.DIRTYPE if row["type"] == "directory" else tarfile.REGTYPE
+        if row["type"] == "file":
+            member.size = len(CONTENTS)
+            if damage == "sparse":
+                member.sparse = [(0, len(CONTENTS))]
+        elif row["path"] == BASE and damage == "directory-data":
+            member.size = 1
+        headers.append(member)
+    with pytest.raises(ValueError, match=message):
+        validate_workspace_members(headers, rows, (PID,), lambda _: io.BytesIO(CONTENTS))
+
+
+@pytest.mark.parametrize("hops", [40, 41])
+def test_linux_link_lookup_boundary(hops):
+    rows = tree() + [file(f"{BASE}/end")]
+    rows += [link(f"{BASE}/link{index}", f"link{index + 1}" if index + 1 < hops else "end")
+             for index in range(hops)]
+    if hops == 40:
+        assert len(validate(rows)) == len(rows)
+    else:
+        with pytest.raises(ValueError, match="cycle or excessive indirection"):
+            validate(rows)

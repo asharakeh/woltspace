@@ -5,6 +5,8 @@ set -Eeuo pipefail
 umask 077
 profile=${1:-stock-fixture}
 [[ $profile == stock-fixture || $profile == stock-pilot ]]
+folder_proof=${2:-}
+[[ -z $folder_proof || ( $profile == stock-pilot && $folder_proof == folders ) ]]
 exec 3>&1 >/dev/null 2>&1
 root=$(mktemp -d)
 run_id=${root##*.}
@@ -212,8 +214,9 @@ docker exec -i -u 0 "$container" sh -ec '  # ordinary (unfenced) engines leave a
 printf 'started\n' >.ordinary-engine  # in the cwd: a launch's Wolt dir, never checked for lodge probes
 exit 1
 ENGINE
-ok enroll alpha
-ok enroll beta
+alpha_enrollment=$(admin enroll alpha)
+beta_enrollment=$(admin enroll beta)
+[[ $(field result <<<"$alpha_enrollment") == ok && $(field result <<<"$beta_enrollment") == ok ]]
 ok register telegram.notice
 ok grant alpha telegram.notice
 echo 'PASS boot' >&3
@@ -250,6 +253,10 @@ assert re.fullmatch(r"pilot-marker-[0-9a-f]{16}", marker)
 assert (home / "workspace/marker.txt").read_text() == marker + "\n"
 assert start_time() == start' "$engine_pid" "$engine_start" "$a_state" "$1"
     }
+    if [[ $folder_proof == folders ]]; then
+        source test/private-folder-lodge/rows.sh
+        exit 0
+    fi
     phase=pilot-create
     a=$(post /sessions/new/lodge '{"wolt":"alpha","prompt":"Read the marker."}' | field name)
     a_pane=$(api "/sessions/$a" | field runtime pane_id)

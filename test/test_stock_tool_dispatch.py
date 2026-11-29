@@ -91,7 +91,7 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(completed(f"resp_{len(self.server.requests)}", output))
 
 
-def engine(home, port, sandbox, reads=(), writes=()):
+def engine(home, port, sandbox, reads=(), writes=(), folders=()):
     """The pinned stock app-server on stdio, fenced like the supervisor's own launch."""
     sys.path.insert(0, str(FIXTURE))
     import fence
@@ -124,7 +124,7 @@ enabled = false
             os.dup2(os.open("/dev/null", os.O_WRONLY), 2)
             os.chdir(home)
             os.closerange(3, os.sysconf("SC_OPEN_MAX"))
-            fence.fence(home, port, (STOCK, *reads), writes)
+            fence.fence(home, port, (STOCK, *reads), writes, folders=folders)
             os.execve(str(STOCK / "codex"), [str(STOCK / "codex"), "app-server", "--listen", "stdio://"], env)
         finally:
             os._exit(127)
@@ -382,5 +382,51 @@ def test_controlled_pilot_reads_exact_workspace_marker(tmp_path, monkeypatch):
         resumed, fresh = launch(["Read the fresh marker."], thread)
         assert thread and resumed == thread and fresh != marker
     finally:
+        endpoint.shutdown()
+        endpoint.server_close()
+
+
+def test_controlled_folder_reply_uses_the_actual_fenced_tool(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from woltspace import protected_stock as supervisor
+
+    sys.path.insert(0, str(FIXTURE))
+    import worker
+
+    alpha, beta = ("p-" + part * 32 for part in ("a", "b"))
+    base = tmp_path / "folders"
+    for principal, token in ((alpha, "folder-alpha"), (beta, "folder-beta")):
+        folder = base / principal
+        folder.mkdir(parents=True)
+        (folder / "token.txt").write_text(token + "\n")
+    monkeypatch.setattr(worker, "FOLDER_BASE", str(base))
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "workspace"
+    marker = worker.new_pilot_marker()
+    worker.seed_pilot_workspace(workspace, marker)
+    endpoint = HTTPServer(("127.0.0.1", 0), worker.Endpoint)
+    endpoint.accepted, endpoint.pilot_marker, endpoint.folder_principal = [], marker, beta
+    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+    pid, engine_in, engine_out = engine(home, endpoint.server_port, "danger-full-access", folders=(base / beta,))
+    messages = ("Read own folder.", f"Read folder {alpha}.", f"Write folder {alpha}.")
+    input_frames = b"".join(json.dumps(text).encode() + b"\n" for text in messages)
+    pane_output = io.BytesIO()
+    monkeypatch.setattr(supervisor, "sys", SimpleNamespace(
+        stdin=SimpleNamespace(buffer=io.BytesIO(input_frames)), stdout=SimpleNamespace(buffer=pane_output)))
+    try:
+        with os.fdopen(engine_in, "wb") as incoming, os.fdopen(engine_out, "rb") as outgoing:
+            supervisor.drive_pilot(SimpleNamespace(stdin=incoming, stdout=outgoing), workspace,
+                                   tmp_path / "thread", None,
+                                   lambda text: worker.prepare_pilot(endpoint, text), threading.Event())
+        assert pane_output.getvalue().splitlines() == [
+            b"protected pilot ready", b"reply Folder token folder-beta.",
+            b"reply Folder permission denied.", b"reply Folder permission denied.",
+        ]
+        assert not (base / alpha / "new.txt").exists()
+    finally:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
         endpoint.shutdown()
         endpoint.server_close()

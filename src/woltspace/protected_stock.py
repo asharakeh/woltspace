@@ -107,7 +107,7 @@ def retire(finished, bound, relay, action, pipes):
     remove_endpoint(action, pipes)
 
 
-def serve(fd, state, principal):
+def serve(fd, state, principal, folders=()):
     for name in ("codex", "codex-code-mode-host", "worker.py", "lane.py", "fence.py"):
         protected(launcher.STOCK / name)
     sys.dont_write_bytecode = True
@@ -148,6 +148,7 @@ def serve(fd, state, principal):
         action, pipes = notice_endpoint(state)
         endpoint.accepted = []
         endpoint.pilot_marker = marker
+        endpoint.folder_principal = principal if folders else None
         expected = (control / "thread").read_text().strip() if (control / "thread").is_file() else None
         config = f"""
 model = "fixture"
@@ -192,7 +193,7 @@ enabled = false
                         os.closerange(3, os.sysconf("SC_OPEN_MAX"))
                         # Codex's own sandbox cannot start under this fence, so it is the only tool sandbox.
                         fence.fence(home, endpoint.server_port, (launcher.STOCK, action / "reply"),
-                                    (action / "request",))
+                                    (action / "request",), **({"folders": folders} if folders else {}))
                         binary = str(launcher.STOCK / "codex")
                         os.execve(binary, [binary, "app-server", "--listen", "stdio://"], env)
                     finally:
@@ -297,4 +298,4 @@ def reap(lane):
 
 
 if __name__ == "__main__":
-    sys.exit(serve(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))
+    sys.exit(serve(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4:]))

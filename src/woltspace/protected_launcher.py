@@ -26,6 +26,9 @@ PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
 STOCK = Path("/usr/local/lib/woltspace-stock-fixture")
 PROFILE = Path("/etc/woltspace/stock-fixture")
+FOLDER_POLICY = Path("/etc/woltspace/private-folders.json")
+FOLDER_BASE = Path("/var/lib/woltspace-private-folders")
+FOLDER_POLICY_LIMIT = 16384
 WORKER_UID = 991
 PROCESS = b"wolt-dummy"
 WOLTS = Path("/workspace/wolts")  # the lodge's tree inside the container
@@ -148,6 +151,48 @@ def stock_enabled():
     return stock_profile() is not None
 
 
+def folder_grants(principal):
+    """Resolve a disposable, root-installed policy for a broker-verified principal."""
+    from .broker_startup import protected
+
+    try:
+        info = FOLDER_POLICY.lstat()
+    except FileNotFoundError:
+        return ()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError("unsafe private folder policy")
+    protected(FOLDER_POLICY)
+    with FOLDER_POLICY.open("rb") as stream:
+        encoded = stream.read(FOLDER_POLICY_LIMIT + 1)
+    if len(encoded) > FOLDER_POLICY_LIMIT:
+        raise ValueError("private folder policy too large")
+    policy = json.loads(encoded, object_pairs_hook=dummy_broker._unique)
+    if not isinstance(policy, dict):
+        raise ValueError("invalid private folder policy")
+
+    def valid_id(value):
+        return isinstance(value, str) and dummy_broker.PRINCIPAL.fullmatch(value) is not None
+
+    ids = {principal}
+    for recipient, owners in policy.items():
+        if not valid_id(recipient) or not isinstance(owners, list) or not all(map(valid_id, owners)):
+            raise ValueError("invalid private folder policy")
+        ids.add(recipient)
+        ids.update(owners)
+    if not valid_id(principal):
+        raise ValueError("invalid private folder principal")
+
+    base = FOLDER_BASE.lstat()
+    if not stat.S_ISDIR(base.st_mode) or base.st_uid != 0 or stat.S_IMODE(base.st_mode) != 0o711:
+        raise ValueError("unsafe private folder base")
+    protected(FOLDER_BASE)
+    for name in ids:
+        info = (FOLDER_BASE / name).lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("unsafe private folder")
+    return tuple(str(FOLDER_BASE / name) for name in dict.fromkeys((principal, *policy.get(principal, ()))))
+
+
 def request(conn, node_uid):
     _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if uid != node_uid:
@@ -217,12 +262,13 @@ def spawn(conn, node_uid, selector=None, stock=False):
             try:
                 if identity is None:
                     raise ValueError("protected launch refused")
+                folders = folder_grants(identity[0])
                 state = private_engine_state(*identity)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, RecursionError) as error:
                 raise NoOwnedLaunch("protected launch refused") from error
             return subprocess.Popen(
                 [sys.executable, "-I", "-m", "woltspace.protected_stock",
-                 str(fd), str(state), identity[0]],
+                 str(fd), str(state), identity[0], *folders],
                 cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
                 start_new_session=True, stdin=conn, stdout=conn, stderr=subprocess.DEVNULL,
                 pass_fds=(fd,),

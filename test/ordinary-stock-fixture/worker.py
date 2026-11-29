@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import sys
@@ -31,10 +32,35 @@ def seed_pilot_workspace(workspace, marker):
         os.close(fd)
 
 
+FOLDER_BASE = "/var/lib/woltspace-private-folders"
+
+
+def folder_command(prompt, principal):
+    if principal is None:
+        return None
+    if prompt == "Read own folder.":
+        return f"cat {FOLDER_BASE}/{principal}/token.txt"
+    target = re.fullmatch(r"(Read|Write) folder (p-[0-9a-f]{32})\.", prompt)
+    if target:
+        command, pid = target.groups()
+        return (f"cat {FOLDER_BASE}/{pid}/token.txt" if command == "Read"
+                else f"touch {FOLDER_BASE}/{pid}/new.txt")
+    return None
+
+
+def folder_reply(word):
+    if word in ("folder-alpha", "folder-beta", "folder-delta"):
+        return f"Folder token {word}."
+    if word.endswith("Permission denied"):
+        return "Folder permission denied."
+    return "Folder operation unexpected."
+
+
 def prepare_pilot(server, prompt):
     server.prompt, server.answer = prompt, None
     server.overlap, server.history = False, None
-    server.command, server.word = "cat marker.txt", None
+    server.folder_command = folder_command(prompt, getattr(server, "folder_principal", None))
+    server.command, server.word = server.folder_command or "cat marker.txt", None
     server.call = f"call_{secrets.token_hex(8)}"
     server.accepted.clear()
 
@@ -113,7 +139,9 @@ class Endpoint(BaseHTTPRequestHandler):
             lines = str(outputs[0].get("output", "")).strip().splitlines()
             self.server.word = lines[-1].strip() if lines else ""
         marker = getattr(self.server, "pilot_marker", None)
-        if marker is not None:
+        if getattr(self.server, "folder_command", None):
+            answer = folder_reply(self.server.word)
+        elif marker is not None:
             if self.server.word != marker:
                 self.send_error(400, "pilot marker mismatch")
                 return

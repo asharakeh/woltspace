@@ -48,6 +48,17 @@ def read(path):  # the broker stand-in, for A
     return as_uid(BROKER, sys.executable, "-I", str(BIN / "reader.py"), str(STORE), IDS["a"], path, str(WORKER)).stdout.strip()
 
 
+def peer_failures(lines):
+    if len(lines) != 50:
+        return ["peer-count"]
+    paths = ("view", "raw", "proc-root", "proc-cwd", "proc-fd")
+    operations = ("open", "list", "stat", "chmod", "utime")
+    roles = ("child", "grandchild")
+    # Use only the expected probe order. A worker's bytes never reach the log.
+    return sorted({f"peer-{roles[index // 25]}-{paths[index // 5 % 5]}-{operations[index % 5]}"
+                   for index, line in enumerate(lines) if not line.startswith("denied ")})
+
+
 def start(who, *argv):
     return (launch.start(W[who], VIEW / who, list(argv), {"PATH": "/usr/bin:/bin", "HOME": str(VIEW / who),
                                                               "TMPDIR": str(VIEW / who), "LANG": "C"}, [BIN]))
@@ -95,7 +106,10 @@ def positive():
     start("b", "/usr/bin/python3", "-I", str(BIN / "probe.py"), str(VIEW / "a"), str(W["a"]), str(a), str(VIEW / "b/probe.log"))
     wait(W["b"] / "probe.log.done")
     lines = (W["b"] / "probe.log").read_text().splitlines()
-    assert len(lines) == 50 and all(x.startswith("denied ") for x in lines), [x for x in lines if not x.startswith("denied ")]
+    failures = peer_failures(lines)
+    for category in failures:
+        print(f"::error::broker-smoke phase={category} line=0")
+    assert not failures
     assert seen == [(s.st_mode, s.st_mtime_ns) for s in ((W["a"] / "note").stat(), (W["a"] / "out").stat())]
     print("PASS 2 B and its setsid grandchild: open, list, stat, chmod, utime of A denied by every path; A unchanged")
 

@@ -55,26 +55,40 @@ worker_census() {
     inside ps -eo pid=,args= | awk '$2=="/usr/local/lib/woltspace-stock-fixture/codex" && $3=="app-server" {print $1}'
 }
 
-phase=folders-auto-create
+phase=folders-create-cli
 request_id=af42af42af42af42af42af42af42af42
 create_ordinary() {
-    docker exec --user node "$container" /workspace/woltspace/container/bin/create-creature-wolt \
-        epsilon beaver --request "$request_id"
+    docker exec --user node "$container" env -i \
+        PATH=/usr/bin:/bin HOME=/home/node WOLTSPACE_FEATURE_ISOLATION=true \
+        WOLTSPACE_DIR=/workspace/woltspace WOLTSPACE_WOLTS_DIR=/workspace/wolts \
+        /opt/woltspace/tools/woltspace/bin/python -I \
+        /workspace/woltspace/container/bin/create-creature-wolt epsilon beaver --request "$request_id"
 }
-pending=$(create_ordinary)
+if pending=$(create_ordinary); then
+    phase=folders-create-pending
+elif [[ $(field result <<<"$pending" 2>/dev/null) == unavailable ]]; then
+    phase=folders-create-broker
+    false
+else
+    false
+fi
 [[ $(field status <<<"$pending") == pending ]]
 code=$(field code <<<"$pending")
+phase=folders-create-approval
 fingerprint=$(admin review "$code" | field fingerprint)
 approved=$(admin approve "$code" "$fingerprint")
 auto_id=$(field id <<<"$approved")
 [[ $(field status <<<"$approved") == approved && $auto_id =~ ^p-[0-9a-f]{32}$ ]]
 inside test ! -e "$store/$auto_id"
+phase=folders-create-replay
 created=$(create_ordinary)
+phase=folders-create-volume
 [[ $(field status <<<"$created") == scaffolded && $(field id <<<"$created") == "$auto_id" ]]
 [[ -z $(worker_census) ]]
 inside test -d "$store/$auto_id"
 inside test ! -L "$store/$auto_id"
 [[ $(inside stat -c '%u:%g %a' "$store/$auto_id") == '990:990 700' ]]
+phase=folders-create-launch
 docker exec --user node "$container" curl --noproxy '*' -fsS --max-time 25 \
     -X PATCH -H 'content-type: application/json' -d '{"harness":"codex"}' \
     http://127.0.0.1:7777/wolts/epsilon/settings

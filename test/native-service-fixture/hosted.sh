@@ -239,6 +239,16 @@ if ! host_report=$(run "$python" -IB -m woltspace isolation-host-check --json); 
     false
 fi
 
+legacy_accounts() {
+    local table number
+    for table in passwd group; do
+        for number in 990 991; do
+            getent "$table" "$number" || [[ $? == 2 ]] || return 1
+        done
+    done
+}
+legacy_before=$(legacy_accounts)
+
 phase=install-service
 product setup
 phase=role-enrollment
@@ -261,6 +271,12 @@ for path in ("/var/lib/woltspace-workspaces", "/var/lib/woltspace-secrets", "/va
     info = os.stat(path, follow_symlinks=False)
     assert (info.st_uid, info.st_gid) == (config.service.uid, config.service.gid)
 PY
+legacy_after=$(legacy_accounts)
+if [[ -n $legacy_before ]]; then
+    while IFS= read -r entry; do
+        grep -Fqx -- "$entry" <<<"$legacy_after"
+    done <<<"$legacy_before"
+fi
 echo 'PASS installed service identities match the enrolled local accounts and storage ownership'
 phase=disabled
 control is-enabled --quiet "$unit"

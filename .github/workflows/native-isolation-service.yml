@@ -1,0 +1,16 @@
+name: Native protected service readiness
+on:
+  push:
+    branches: [test/native-isolation-service]
+permissions:
+  contents: read
+jobs:
+  native-isolation-service:
+    if: github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: env -i PATH=/usr/local/bin:/usr/bin:/bin GITHUB_ACTIONS=true bash test/native-service-fixture/hosted.sh

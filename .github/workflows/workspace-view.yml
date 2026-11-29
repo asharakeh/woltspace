@@ -1,0 +1,16 @@
+name: Private workspace view feasibility
+on:
+  push:
+    branches: [test/workspace-view]
+permissions:
+  contents: read
+jobs:
+  workspace-view:
+    if: github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: env -i PATH=/usr/local/bin:/usr/bin:/bin bash test/workspace-view-fixture/hosted.sh

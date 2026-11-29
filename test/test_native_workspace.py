@@ -40,6 +40,107 @@ def test_directory_uses_descriptor_relative_no_follow(tmp_path):
         os.close(parent)
 
 
+@pytest.mark.parametrize("condition", [
+    "unprivileged", "shared-service", "relative-store", "relative-target", "untrusted-target",
+    "not-owned", "already-mounted", "occupied",
+])
+def test_unsafe_target_refuses_before_namespace_creation(monkeypatch, tmp_path, condition):
+    store, target = tmp_path / "store", tmp_path / "target"
+    target.mkdir()
+    if condition == "occupied":
+        (target / "retained").touch()
+    uid = 991 if condition == "not-owned" else 0
+    target_info = SimpleNamespace(st_uid=uid, st_gid=0, st_mode=stat.S_IFDIR | 0o755)
+
+    def trusted(path):
+        if condition == "untrusted-target" and path == target:
+            raise ValueError("untrusted target")
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(workspace.os, "geteuid", lambda: 1 if condition == "unprivileged" else 0)
+        isolated.setattr(workspace.os.path, "ismount", lambda _: condition == "already-mounted")
+        isolated.setattr(Path, "lstat", lambda _: target_info)
+        isolated.setattr(workspace, "protected", trusted)
+        isolated.setattr(workspace, "LinuxMount", lambda: pytest.fail("mount setup was reached"))
+        with pytest.raises(ValueError):
+            workspace.enter(
+                Path("store") if condition == "relative-store" else store, "p-" + "a" * 32,
+                Path("target") if condition == "relative-target" else target,
+                service_uid=991 if condition == "shared-service" else 990, worker_uid=991,
+            )
+
+
+@pytest.mark.parametrize("condition", ["safe", "workspace-owner", "workspace-device", "stable-mode"])
+def test_workspace_fd_chain_checks_device_roles_and_sealed_ancestors(tmp_path, monkeypatch, condition):
+    stable = tmp_path / ("p-" + "a" * 32)
+    native = stable / "w"
+    native.mkdir(parents=True)
+    fingerprints = {path.stat().st_ino: index for index, path in enumerate((tmp_path, stable, native))}
+    real_fstat = os.fstat
+
+    def fake_fstat(fd):
+        index = fingerprints[real_fstat(fd).st_ino]
+        uid = 991 if index == 2 and condition != "workspace-owner" else 990
+        device = 2 if index == 2 and condition == "workspace-device" else 1
+        mode = 0o755 if index == 2 or (index == 1 and condition == "stable-mode") else 0o700
+        return SimpleNamespace(st_uid=uid, st_gid=uid, st_dev=device, st_mode=stat.S_IFDIR | mode)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(workspace.os, "fstat", fake_fstat)
+        if condition == "safe":
+            with workspace._workspace(tmp_path, stable.name, 990, 991) as (fd, info):
+                assert real_fstat(fd).st_ino == native.stat().st_ino and info.st_uid == 991
+        else:
+            with pytest.raises(ValueError), workspace._workspace(tmp_path, stable.name, 990, 991):
+                pytest.fail("unsafe workspace admitted")
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_namespace_is_verified_and_propagation_is_private(monkeypatch, changed):
+    events = []
+    namespaces = iter(("first", "second" if changed else "first"))
+
+    def unshare(flags):
+        events.append(("unshare", flags))
+        return 0
+
+    def mount(*args):
+        events.append(("mount", *args))
+        return 0
+
+    monkeypatch.setattr(workspace.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(unshare=unshare, mount=mount))
+    monkeypatch.setattr(workspace.os, "readlink", lambda _: next(namespaces))
+    kernel = workspace.LinuxMount()
+    if changed:
+        kernel.private_namespace()
+        assert events == [("unshare", workspace.NEWNS),
+                          ("mount", None, b"/", None, workspace.REC | workspace.PRIVATE, None)]
+    else:
+        with pytest.raises(ValueError):
+            kernel.private_namespace()
+        assert events == [("unshare", workspace.NEWNS)]
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_private_proc_requires_a_new_device(monkeypatch, fresh):
+    previous = os.makedev(0, 41)
+    current = os.makedev(0, 42) if fresh else previous
+    devices = iter((previous, current))
+    mounts = []
+    mountinfo = f"4 3 0:{os.minor(current)} / /proc ro,nosuid,nodev,noexec - proc proc rw,hidepid=4\n"
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(workspace.os, "stat", lambda _: SimpleNamespace(st_dev=next(devices)))
+        isolated.setattr(Path, "read_text", lambda _: mountinfo)
+        if fresh:
+            workspace._mount_private_proc(lambda *args: mounts.append(args))
+        else:
+            with pytest.raises(ValueError):
+                workspace._mount_private_proc(lambda *args: mounts.append(args))
+    flags = workspace.RDONLY | workspace.NOSUID | workspace.NODEV | workspace.NOEXEC
+    assert mounts == [(b"proc", b"/proc", flags, b"proc", b"hidepid=ptraceable")]
+
+
 @pytest.mark.parametrize("condition", ["ready", "foreign", "swapped", "post-bind-changed", "proc-error"])
 def test_workspace_admission_stops_at_the_first_refusal(tmp_path, monkeypatch, condition):
     from contextlib import contextmanager

@@ -134,6 +134,25 @@ phase=build-wheel
 files=1
 phase=install-venv
 run install -d -m 0755 -o root -g root "$install_root"
+phase=venv-root-acl
+run /usr/bin/python3 -IBS - <<'PY'
+import os
+import stat
+
+fd = os.open("/opt/woltspace", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+acl_names = {"system.posix_acl_default", "system.posix_acl_access"}
+try:
+    info = os.fstat(fd)
+    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 0, 0o755)
+    assert not os.listdir(fd)
+    for name in acl_names.intersection(os.listxattr(fd)):
+        os.removexattr(fd, name)
+    assert not acl_names.intersection(os.listxattr(fd))
+    assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o755
+finally:
+    os.close(fd)
+PY
+phase=install-venv
 run /usr/bin/python3 -m venv "$install_root"
 phase=install-wheel
 run "$python" -IB -m pip --disable-pip-version-check install --no-index --find-links "$fixture/build/wheels" woltspace
@@ -177,12 +196,10 @@ fi
 run rm -- "$unsafe"
 echo 'PASS group-writable installed Python tree refuses before service setup'
 
-if [[ $scenario == inventory ]]; then
-    phase=installed-tree-inventory
-    /usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py
-    run /usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py installed-tree
-    exit 0
-fi
+phase=installed-tree-inventory
+/usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py
+run /usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py installed-tree
+if [[ $scenario == inventory ]]; then exit 0; fi
 
 phase=bootstrap-check
 mode_status=0

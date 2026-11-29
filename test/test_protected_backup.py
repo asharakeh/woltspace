@@ -649,8 +649,18 @@ def test_format_two_stages_privately_and_refuses_promotion(workspace_source, pai
     empty_targets(p)
 
 
-@pytest.mark.parametrize("damage", ["payload", "format", "implicit-legacy"])
-def test_bad_format_two_pair_leaves_no_private_stage(workspace_source, pair_paths, fake_age, monkeypatch, damage):
+@pytest.mark.usefixtures("fake_age")
+@pytest.mark.parametrize(("damage", "reason"), [
+    ("payload", "workspace archive file size or digest differs"),
+    ("format", "unsupported protected archive format"),
+    ("implicit-legacy", "invalid protected member ownership or layout"),
+    ("retired", "invalid workspace identity root"),
+])
+def test_bad_format_two_pair_leaves_no_private_stage(
+    workspace_source, pair_paths, monkeypatch, tmp_path, damage, reason
+):
+    import hashlib
+
     p = pair_paths
     _, work, write = workspace_source
     (work / "note").write_bytes(b"content")
@@ -658,15 +668,31 @@ def test_bad_format_two_pair_leaves_no_private_stage(workspace_source, pair_path
     archive, _ = write()
     normal = p["output"] / backup.archive_name("workspace", encrypted=True)
     changed = p["output"] / "changed.age"
+    retired_registry = None
     with backup._decrypted(archive, FAKE_KEY) as source, tarfile.open(fileobj=source, mode="r|gz") as old:
         with backup.sealed_file(changed, backup._encryption()) as sink, tarfile.open(fileobj=sink, mode="w|gz") as tar:
             for member in old:
-                payload = old.extractfile(member).read() if member.isfile() else None
+                stream = old.extractfile(member) if member.isfile() else None
+                payload = stream.read() if stream is not None else None
                 if damage == "payload" and member.name.endswith("/w/note"):
                     payload = b"changed"
+                if damage == "retired" and member.name == protected.REGISTRY:
+                    assert payload is not None
+                    database = tmp_path / "retired.db"
+                    database.write_bytes(payload)
+                    with closing(sqlite3.connect(database)) as db:
+                        db.execute("UPDATE principals SET retired = 1, name = NULL WHERE id = ?", (work.parent.name,))
+                        db.commit()
+                    payload = database.read_bytes()
+                    retired_registry = hashlib.sha256(payload).hexdigest()
+                    member.size = len(payload)
                 if member.name == protected.MANIFEST:
+                    assert payload is not None
                     manifest = json.loads(payload)
-                    if damage == "format":
+                    if damage == "retired":
+                        assert retired_registry is not None
+                        manifest["files"][protected.REGISTRY] = retired_registry
+                    elif damage == "format":
                         manifest["format"] = 2.0
                     elif damage == "implicit-legacy":
                         del manifest["format"]
@@ -674,7 +700,8 @@ def test_bad_format_two_pair_leaves_no_private_stage(workspace_source, pair_path
                     member.size = len(payload)
                 tar.addfile(member, io.BytesIO(payload) if payload is not None else None)
     monkeypatch.setattr(protected, "_stage_workspace", lambda *args: pytest.fail("unverified workspace reached staging"))
-    with pytest.raises(ValueError):
-        with stage(p, normal, changed, protected._digest(changed)):
-            pytest.fail("bad archive reached the staged interface")
+    with pytest.raises(ValueError, match=reason):
+        protected.restore_pair(p["data"], p["new-policy"], p["new-folders"], p["new-normal"],
+                               normal, changed, protected._digest(changed), FAKE_KEY,
+                               lambda *args, **kwargs: pytest.fail("unverified archive reached ordinary restore"))
     empty_targets(p)

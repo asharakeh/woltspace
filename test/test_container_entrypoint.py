@@ -354,7 +354,7 @@ class TestPhaseDispatch:
         monkeypatch.setattr(boot.shutil, "which", lambda name, path=None:
                             f"/root-path/{name}" if path == boot.ROOT_PATH else None)
 
-    def test_root_does_the_uid_fixup_then_runs_node_under_the_lease(self, monkeypatch):
+    def test_root_does_the_uid_fixup_then_execs_node_under_the_lease(self, monkeypatch):
         commands, paths = [], set()
         monkeypatch.setattr(boot.os, "getuid", lambda: 0)
 
@@ -366,7 +366,7 @@ class TestPhaseDispatch:
         monkeypatch.setenv("HOST_GID", "20")
         monkeypatch.setenv("PATH", "/node-owned/bin:/usr/bin")
         execs = []
-        monkeypatch.setattr(boot, "_wait_for_node", lambda argv: execs.append(argv) or 0)
+        monkeypatch.setattr(boot.os, "execv", lambda file, argv: execs.append((file, argv)))
 
         boot.main()
 
@@ -377,7 +377,7 @@ class TestPhaseDispatch:
         # ...and the bundle, which boot writes the derived worktui skill into
         assert commands[4][:3] == ["/root-path/chown", "-R", "node:node"]
         assert paths == {boot.ROOT_PATH}
-        assert execs == [["/root-path/gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint"]]
+        assert execs == [("/root-path/gosu", ["gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint"])]
         # the node phase keeps the image's PATH
         assert boot.os.environ["PATH"] == "/node-owned/bin:/usr/bin"
 
@@ -396,7 +396,7 @@ class TestPhaseDispatch:
                             lambda command, **kw: commands.append(list(command)))
         monkeypatch.delenv("HOST_UID", raising=False)
         monkeypatch.delenv("HOST_GID", raising=False)
-        monkeypatch.setattr(boot, "_wait_for_node", lambda _: 0)
+        monkeypatch.setattr(boot.os, "execv", lambda *_: None)
 
         boot.main()
 
@@ -406,7 +406,7 @@ class TestPhaseDispatch:
         """gosu leaves the environment alone; root's HOME is /root."""
         monkeypatch.setattr(boot.os, "getuid", lambda: 0)
         monkeypatch.setattr(boot.subprocess, "run", lambda command, **kw: None)
-        monkeypatch.setattr(boot, "_wait_for_node", lambda _: 0)
+        monkeypatch.setattr(boot.os, "execv", lambda *_: None)
 
         boot.main()
 
@@ -482,28 +482,59 @@ def test_offline_data_lock_excludes_common_entry(tmp_path, monkeypatch, isolatio
     assert boot.main() == 7
 
 
-def test_flag_off_supervisor_forwards_drain_signal(monkeypatch):
+
+@pytest.mark.parametrize("uid", [0, 1000])
+def test_direct_node_and_root_use_the_same_data_lease(tmp_path, monkeypatch, uid):
+    from woltspace.lodge_storage import data_lock
+
+    monkeypatch.setattr(boot.os, "getuid", lambda: uid)
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(tmp_path))
+    monkeypatch.setenv("WOLTS_DIR", str(tmp_path))
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "false")
+    inherited = []
+    real = boot.os.set_inheritable
+
+    def record(fd, setting):
+        inherited.append(setting)
+        real(fd, setting)
+
+    monkeypatch.setattr(boot.os, "set_inheritable", record)
+    monkeypatch.setattr(boot, "run_root_phase", lambda: 7)
+    monkeypatch.setattr(boot, "run_node_phase", lambda: 9)
+    with data_lock(tmp_path, exclusive=True):
+        assert boot.main() == 1
+    assert boot.main() == (7 if uid == 0 else 9)
+    assert inherited == ([True] if uid == 0 else [])
+
+
+def test_flag_off_lease_survives_exec_without_a_signal_proxy(tmp_path):
+    import select
     import signal
+    import subprocess
+    import sys
 
-    sent = []
-    real_handler = signal.getsignal(signal.SIGTERM)
+    from woltspace.lodge_storage import data_lock
 
-    class Child:
-        def poll(self):
-            return None
-
-        def send_signal(self, number):
-            sent.append(number)
-
-        def wait(self):
-            signal.raise_signal(signal.SIGTERM)
-            return 9
-
-    def spawn(argv, *, close_fds):
-        assert argv == ["node"]
-        assert close_fds
-        return Child()
-
-    monkeypatch.setattr(boot.subprocess, "Popen", spawn)
-    assert boot._wait_for_node(["node"]) == 9
-    assert sent == [signal.SIGTERM] and signal.getsignal(signal.SIGTERM) == real_handler
+    code = """
+import os, sys
+from woltspace.lodge_storage import data_lock
+with data_lock(sys.argv[1], exclusive=False) as fd:
+    os.set_inheritable(fd, True)
+    os.execv(sys.executable, [sys.executable, '-u', '-c', 'import sys; print("ready"); sys.stdin.read()'])
+"""
+    child = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert select.select([child.stdout], [], [], 5)[0]
+        assert child.stdout.readline() == b"ready\n"
+        with pytest.raises(BlockingIOError):
+            with data_lock(tmp_path, exclusive=True):
+                pytest.fail("exec dropped the shared lock")
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(5) == -signal.SIGTERM
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)
+    with data_lock(tmp_path, exclusive=True):
+        pass

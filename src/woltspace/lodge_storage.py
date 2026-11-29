@@ -11,6 +11,6 @@ def data_lock(root, *, exclusive):
     try:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         fcntl.flock(fd, mode | fcntl.LOCK_NB)
-        yield
+        yield fd
     finally:
         os.close(fd)

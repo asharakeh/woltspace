@@ -12,12 +12,15 @@ import shutil
 import sqlite3
 import stat
 import tarfile
+import subprocess
+import sys
+import tempfile
 
 from . import backup, broker_startup, dummy_broker
 from .lodge_storage import data_lock
 
 ROOT = (0, 0)
-SERVICE = (990, 990)
+SERVICE = (broker_startup.SERVICE, broker_startup.SERVICE)
 MANIFEST = "protected-manifest.json"
 REGISTRY = "registry.db"
 FOLDERS = "folders"
@@ -283,7 +286,7 @@ def stage_restore(data_root, policy, folders, normal_target, normal, protected, 
                 directory.mkdir(mode=0o700)
                 created.append(directory)
                 _sync_directory(directory.parent)
-            protected_copy = policy_stage / "protected.age"
+            protected_copy = folder_stage / "protected.age"
             normal_copy = data_stage / ("normal.tar.gz.age" if normal.name.endswith(".age") else "normal.tar.gz")
             with _archive_input(protected) as source, protected_copy.open("xb") as copy:
                 shutil.copyfileobj(source, copy)
@@ -338,3 +341,106 @@ def restore_pair(data_root, policy, folders, normal_target, normal, protected,
             shutil.rmtree(policy / STAGE)
             _sync_directory(policy)
         return staged.pair_id
+
+
+def _mount_roots():
+    def unescape(value):
+        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
+
+    with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+        return {Path(unescape(line.split()[4])) for line in stream}
+
+
+def _normal_child(code, arguments, node, identity=None):
+    command = [sys.executable, "-I", "-c", code, *map(str, arguments)]
+    return subprocess.run(command, input=identity, check=True, user=node.pw_uid,
+                          group=node.pw_gid, extra_groups=[], capture_output=True)
+
+
+def _node_backup(data, output, tag, node):
+    with tempfile.TemporaryDirectory(prefix="protected-normal-") as scratch:
+        directory = Path(scratch)
+        os.chown(directory, node.pw_uid, node.pw_gid)
+        result = _normal_child("""
+import sys
+from woltspace.backup import create_backup
+print(create_backup(sys.argv[1], out_dir=sys.argv[2], tag=sys.argv[3]).archive.name)
+""", (data, directory, tag), node)
+        name = backup.archive_name(tag, encrypted=True)
+        if result.stdout.decode().strip() != name:
+            raise ValueError("unexpected normal backup output")
+        archive = output / name
+        if os.path.lexists(archive) or os.path.lexists(archive.with_name(f".{name}.part")):
+            raise FileExistsError("normal backup already exists")
+        with _archive_input(directory / name) as source, backup.sealed_file(archive, None) as sink:
+            shutil.copyfileobj(source, sink)
+        return archive
+
+
+def _node_restore(archive, *, to, identity, rebase_to, node):
+    # This directory contains only the ordinary member. Protected staging stays private.
+    ordinary_stage = to.parent
+    to.mkdir(mode=0o700)
+    os.chown(to, node.pw_uid, node.pw_gid)
+    os.chown(archive, ROOT[0], node.pw_gid)
+    archive.chmod(0o640)
+    os.chown(ordinary_stage, ROOT[0], node.pw_gid)
+    ordinary_stage.chmod(0o710)
+    try:
+        _normal_child("""
+from pathlib import Path
+import sys
+from woltspace.backup import restore_backup
+restore_backup(sys.argv[1], to=sys.argv[2], identity=sys.stdin.buffer.read(), rebase_to=Path(sys.argv[3]))
+""", (archive, to, rebase_to), node, identity)
+    finally:
+        ordinary_stage.chmod(0o700)
+
+
+def main(argv=None):
+    """A root-only entry for the trusted caller's disposable, stopped volumes."""
+    import argparse
+    import pwd
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", required=True, type=Path)
+    parser.add_argument("--policy", required=True, type=Path)
+    parser.add_argument("--folders", required=True, type=Path)
+    commands = parser.add_subparsers(dest="operation", required=True)
+    create = commands.add_parser("backup")
+    create.add_argument("--output", required=True, type=Path)
+    create.add_argument("--pair", required=True)
+    load = commands.add_parser("restore")
+    load.add_argument("--to", required=True, type=Path)
+    load.add_argument("--normal", required=True, type=Path)
+    load.add_argument("--protected", required=True, type=Path)
+    load.add_argument("--sha256", required=True)
+    args = parser.parse_args(argv)
+    try:
+        if os.geteuid() != ROOT[0]:
+            raise PermissionError("protected backup requires root")
+        os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+        mounts = tuple(path.resolve(strict=True) for path in (args.data, args.policy, args.folders))
+        if len(set(mounts)) != 3 or not set(mounts) <= _mount_roots():
+            raise ValueError("three separate destination mounts are required")
+        data, policy, folders = mounts
+        node = pwd.getpwnam("node")
+        if args.operation == "backup":
+            archive, digest = backup_pair(data, policy, folders, args.output.resolve(strict=True),
+                                          args.pair, lambda tag: _node_backup(data, args.output, tag, node))
+            print(json.dumps({"pair": args.pair, "protected": archive.name, "sha256": digest}))
+        else:
+            identity = sys.stdin.buffer.read(65537)
+            if len(identity) > 65536:
+                raise ValueError("age identity exceeds the input bound")
+            pair = restore_pair(data, policy, folders, args.to.absolute(), args.normal, args.protected,
+                                args.sha256, identity, lambda *a, **kw: _node_restore(*a, **kw, node=node))
+            print(json.dumps({"pair": pair}))
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError, tarfile.TarError, EOFError) as error:
+        print(f"Protected recovery refused ({type(error).__name__}).", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

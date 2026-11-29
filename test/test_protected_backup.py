@@ -82,7 +82,7 @@ def test_staged_pair_preserves_registry_and_private_files(pair_paths, fake_age):
         assert result.pair_id == "pair-one"
         assert result.registry.read_bytes() == (p["policy"] / "registry.db").read_bytes()
         assert {entry.name for entry in result.registry.parent.iterdir()} == {
-            "registry.db", "protected.age", protected.MANIFEST,
+            "registry.db", protected.MANIFEST,
         }
         assert (result.folders / "retired/note").read_bytes() == b"synthetic\x00bytes\n"
         assert (result.folders / "retired").stat().st_mode & 0o7777 == 0o700
@@ -382,3 +382,41 @@ def test_promoted_ordinary_inode_stays_locked_until_policy_admission(pair_paths,
     assert observed == [final_root]
     with data_lock(final_root, exclusive=False):
         assert (p["new-policy"] / "registry.db").is_file()
+
+
+def test_executable_declines_nonroot_before_reading_mounts(pair_paths, monkeypatch):
+    p = pair_paths
+    monkeypatch.setattr(protected, "ROOT", (os.geteuid() + 1, os.getegid()))
+    monkeypatch.setattr(protected, "_mount_roots", lambda: pytest.fail("untrusted mount probe"))
+    assert protected.main(["--data", str(p["wolts"]), "--policy", str(p["policy"]),
+                           "--folders", str(p["folders"]), "backup",
+                           "--output", str(p["output"]), "--pair", "one"]) == 1
+
+
+def test_executable_checks_mounts_and_delivers_restore_identity_only_as_input(
+    pair_paths, monkeypatch, capsys
+):
+    import pwd
+
+    p = pair_paths
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    monkeypatch.setattr(pwd, "getpwnam", lambda _: None)
+    monkeypatch.setattr(protected.sys, "stdin", type("Input", (), {"buffer": io.BytesIO(FAKE_KEY)})())
+    received = []
+
+    def install(*args):
+        received.append(args)
+        return "one"
+
+    monkeypatch.setattr(protected, "restore_pair", install)
+    args = ["--data", str(p["data"]), "--policy", str(p["new-policy"]),
+            "--folders", str(p["new-folders"]), "restore", "--to", str(p["new-normal"]),
+            "--normal", str(p["output"] / "normal.age"), "--protected", str(p["output"] / "protected.age"),
+            "--sha256", "0" * 64]
+    monkeypatch.setattr(protected, "_mount_roots", lambda: {p["data"], p["new-policy"]})
+    assert protected.main(args) == 1 and not received
+    monkeypatch.setattr(protected, "_mount_roots", lambda: {p["data"], p["new-policy"], p["new-folders"]})
+    assert protected.main(args) == 0
+    assert received[0][0:4] == (p["data"], p["new-policy"], p["new-folders"], p["new-normal"])
+    assert received[0][-2] == FAKE_KEY
+    assert json.loads(capsys.readouterr().out) == {"pair": "one"}

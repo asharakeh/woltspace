@@ -31,7 +31,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -107,29 +106,8 @@ def run_root_phase() -> int:
     if enabled == "true":
         from .broker_startup import supervise
         return supervise([_root_tool("gosu"), *node[1:]])
-    return _wait_for_node([_root_tool("gosu"), *node[1:]])
-
-
-def _wait_for_node(argv: list[str]) -> int:
-    child = None
-    pending = None
-
-    def forward(signum, _frame):
-        nonlocal pending
-        if child is None:
-            pending = signum
-        elif child.poll() is None:
-            child.send_signal(signum)
-
-    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)}
-    try:
-        child = subprocess.Popen(argv, close_fds=True)
-        if pending is not None:
-            forward(pending, None)
-        return child.wait()
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+    os.execv(_root_tool("gosu"), node)
+    return 1  # unreachable if exec succeeds
 
 
 def _root_tool(name: str) -> str:
@@ -627,17 +605,19 @@ def run_node_phase() -> int:
 
 
 def main() -> int:
-    warn_legacy_once()
-    if os.getuid() == 0:
-        from .lodge_storage import data_lock
+    from .lodge_storage import data_lock
 
-        wolts_dir = _container_data_root()
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(data_lock(wolts_dir, exclusive=False))
-            except BlockingIOError:
-                print("Lodge data is locked for offline recovery.", file=sys.stderr)
-                return 1
-            os.environ.update(export_both({"WOLTSPACE_WOLTS_DIR": str(wolts_dir)}))
-            return run_root_phase()
-    return run_node_phase()
+    warn_legacy_once()
+    wolts_dir = _container_data_root()
+    with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(data_lock(wolts_dir, exclusive=False))
+        except BlockingIOError:
+            print("Lodge data is locked for offline recovery.", file=sys.stderr)
+            return 1
+        os.environ.update(export_both({"WOLTSPACE_WOLTS_DIR": str(wolts_dir)}))
+        if os.getuid() != 0:
+            return run_node_phase()
+        if os.environ.get("WOLTSPACE_FEATURE_ISOLATION", "false") == "false":
+            os.set_inheritable(fd, True)  # the ordinary gosu exec keeps the lease
+        return run_root_phase()

@@ -261,12 +261,12 @@ def test_root_flag_on_and_flag_off_keep_distinct_owners(monkeypatch):
     monkeypatch.setenv("HOME", os.environ["HOME"])  # root phase writes HOME; restore the private test home
     monkeypatch.setattr(entry.subprocess, "run", lambda *a, **k: None)
     monkeypatch.setattr(entry, "_root_tool", lambda name: "/root-bin/" + name)
-    monkeypatch.setattr(entry, "_wait_for_node", lambda *_: events.append("node"))
+    monkeypatch.setattr(entry.os, "execv", lambda *a: events.append("exec"))
     monkeypatch.setattr(boot, "preflight", lambda: events.append("validate"))
     monkeypatch.setattr(boot, "supervise", lambda argv: events.append(argv) or 7)
     monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "false")
     entry.run_root_phase()
-    assert events == ["node"]
+    assert events == ["exec"]
     events.clear()
     monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
     assert entry.run_root_phase() == 7

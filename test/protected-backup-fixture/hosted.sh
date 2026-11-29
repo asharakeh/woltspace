@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# Fork-only proof. Every image, container, volume and age identity here is synthetic.
+set -Eeuo pipefail
+umask 077
+root=$(mktemp -d)
+run_id=${root##*.}
+prefix=protected-pair-${run_id,,}
+base=$prefix:base
+image=$prefix:age
+phase=setup
+line=1
+owned=0
+exec 3>&1 >/dev/null 2>&1
+trap 'line=$LINENO' ERR
+cleanup() {
+    local status=$? failed=0
+    trap - EXIT
+    if (( status )); then printf '::error::protected-pair phase=%s line=%s\n' "$phase" "$line" >&3; fi
+    if (( owned )); then
+        for container in source peer lease flag-on flag-off interrupted restored; do
+            if docker container inspect "$prefix-$container"; then docker rm -f "$prefix-$container" || failed=1; fi
+        done
+        for volume in proof source-data source-policy source-folders cut-data cut-policy cut-folders fresh-data fresh-policy fresh-folders; do
+            if docker volume inspect "$prefix-$volume"; then docker volume rm "$prefix-$volume" || failed=1; fi
+        done
+        for artifact in "$image" "$base"; do
+            if docker image inspect "$artifact"; then docker image rm "$artifact" || failed=1; fi
+        done
+    fi
+    rm -rf -- "$root" || failed=1
+    if (( failed )); then printf '::error::protected-pair phase=cleanup line=%s\n' "$LINENO" >&3; status=1; fi
+    exit "$status"
+}
+trap cleanup EXIT
+for name in source peer lease flag-on flag-off interrupted restored; do
+    if docker container inspect "$prefix-$name"; then exit 1; fi
+done
+for name in proof source-data source-policy source-folders cut-data cut-policy cut-folders fresh-data fresh-policy fresh-folders; do
+    if docker volume inspect "$prefix-$name"; then exit 1; fi
+done
+if docker image inspect "$image" || docker image inspect "$base"; then exit 1; fi
+owned=1
+phase=image
+export HOME="$root/home" WOLTSPACE_WOLTS_DIR="$root/wolts" WOLTSPACE_LOCAL=true WOLTSPACE_NODE_SUDO=false
+mkdir -p "$HOME" "$WOLTSPACE_WOLTS_DIR"
+WOLTSPACE_IMAGE="$base" ./woltspace build --local
+cat >"$root/Dockerfile" <<DOCKER
+FROM $base
+RUN apt-get update && apt-get install -y --no-install-recommends age && rm -rf /var/lib/apt/lists/* \\
+    && install -d -m 0755 /etc/woltspace && printf 'dummy\\n' >/etc/woltspace/broker-dummy
+DOCKER
+docker build --tag "$image" "$root"
+py=/opt/woltspace/tools/woltspace/bin/python
+data=/workspace/wolts
+policy=/var/lib/woltspace-secrets
+folders=/var/lib/woltspace-private-folders
+proof=/pair-proof
+
+volumes() {
+    mounts=(-v "$prefix-$1-data:$data" -v "$prefix-$1-policy:$policy" -v "$prefix-$1-folders:$folders")
+}
+offline() {
+    local target=$1
+    shift
+    volumes "$target"
+    docker run --rm --network none "${mounts[@]}" -v "$prefix-proof:$proof"         --entrypoint /bin/sh "$image" "$@"
+}
+boot() {
+    local label=$1 target=$2 enabled=$3 root_path=${4:-$data}
+    volumes "$target"
+    docker run -d --name "$prefix-$label" --network none --security-opt no-new-privileges         "${mounts[@]}" -e WOLTSPACE_FEATURE_ISOLATION="$enabled" -e WOLTSPACE_WOLTS_DIR="$root_path"         -e WOLTSPACE_PUBLIC_TUNNEL=false -e DEV_MODE=true "$image"
+}
+healthy() {
+    local end=$((SECONDS + 45))
+    until docker exec --user node "$prefix-$1" curl --noproxy '*' -fsS http://127.0.0.1:7777/health; do
+        (( SECONDS < end )) || return 1
+        sleep .25
+    done
+}
+stopped() {
+    python3 test/protected_backup_stop.py "$prefix-$1" "$data" "$policy" "$folders"
+}
+expect_host_refusal() {
+    if stopped "$1"; then return 1; fi
+}
+expect_bad_boot() {
+    [[ $(timeout 30 docker wait "$prefix-$1") == 1 ]]
+}
+
+phase=seed
+for volume in proof source-data source-policy source-folders cut-data cut-policy cut-folders fresh-data fresh-policy fresh-folders; do
+    docker volume create "$prefix-$volume"
+done
+offline source -ec '
+    chmod 0700 /pair-proof /var/lib/woltspace-secrets /var/lib/woltspace-private-folders
+    chown 990:990 /var/lib/woltspace-secrets /var/lib/woltspace-private-folders
+    install -d -o 990 -g 990 -m 0700 /var/lib/woltspace-private-folders/retained
+    printf "synthetic private bytes\n" >/var/lib/woltspace-private-folders/retained/note
+    chown 990:990 /var/lib/woltspace-private-folders/retained/note
+    chmod 0600 /var/lib/woltspace-private-folders/retained/note
+    install -d /workspace/wolts/alpha/wolt
+    printf "%s\n" "{\"name\":\"alpha\",\"type\":\"beaver\",\"harness\":\"codex\"}" >/workspace/wolts/alpha/wolt/wolt.json
+    chown -R node:node /workspace/wolts
+    age-keygen -o /pair-proof/synthetic.agekey
+    "$1" -I -c "
+from contextlib import closing
+import os, sqlite3
+from woltspace.dummy_broker import SCHEMA
+path = \"/var/lib/woltspace-secrets/registry.db\"
+with closing(sqlite3.connect(path)) as db:
+    db.executescript(SCHEMA)
+    principal = \"p-\" + \"a\" * 32
+    db.execute(\"INSERT INTO principals VALUES (?, ?, ?)\", (principal, \"alpha\", 0))
+    db.execute(\"INSERT INTO audit (caller, op, principal, action, result) VALUES (?, ?, ?, ?, ?)\",
+               (\"host-admin\", \"arm-proof\", principal, \"telegram.notice\", \"ok\"))
+    db.commit()
+os.chmod(path, 0o600)
+os.chown(path, 990, 990)
+"
+' sh "$py"
+phase=active
+boot source source true
+healthy source
+expect_host_refusal source
+docker exec -d --user node "$prefix-source" sh -ec '
+    cd /workspace/wolts/alpha/wolt
+    n=0
+    while :; do
+        n=$((n + 1))
+        printf "%s\n" "$n" >stopped-write.next
+        mv -f -- stopped-write.next stopped-write.txt
+        sleep .1
+    done
+'
+deadline=$((SECONDS + 15))
+until docker exec --user node "$prefix-source" test -s /workspace/wolts/alpha/wolt/stopped-write.txt; do
+    (( SECONDS < deadline ))
+    sleep .1
+done
+docker stop -t 15 "$prefix-source"
+stopped source
+volumes source
+docker run -d --name "$prefix-peer" --network none "${mounts[@]}" --entrypoint /bin/sleep "$image" 120
+expect_host_refusal source
+docker stop -t 1 "$prefix-peer"
+stopped source
+
+phase=lease
+volumes source
+docker run -d --name "$prefix-lease" --network none "${mounts[@]}" --entrypoint "$py" "$image" -I -c '
+from pathlib import Path
+import time
+from woltspace.lodge_storage import data_lock
+with data_lock(Path("/workspace/wolts"), exclusive=True):
+    Path("/run/pair-lease-ready").touch()
+    time.sleep(90)
+'
+deadline=$((SECONDS + 15))
+until docker exec "$prefix-lease" test -f /run/pair-lease-ready; do
+    (( SECONDS < deadline ))
+    sleep .1
+done
+boot flag-on source true
+expect_bad_boot flag-on
+boot flag-off source false
+expect_bad_boot flag-off
+for label in flag-on flag-off; do
+    docker logs "$prefix-$label" 2>&1 | grep -Fx 'Lodge data is locked for offline recovery.'
+done
+docker stop -t 1 "$prefix-lease"
+
+phase=encrypt
+stopped source
+receipt=$(offline source -ec '
+    export WOLTSPACE_BACKUP_AGE_RECIPIENT=$(age-keygen -y /pair-proof/synthetic.agekey)
+    exec "$1" -I -m woltspace.protected_backup --data /workspace/wolts         --policy /var/lib/woltspace-secrets --folders /var/lib/woltspace-private-folders         backup --output /pair-proof --pair fixture
+' sh "$py")
+digest=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])' <<<"$receipt")
+[[ $digest =~ ^[a-f0-9]{64}$ ]]
+offline source -ec '
+    test "$(head -n1 /pair-proof/protected-fixture.tar.gz.age)" = age-encryption.org/v1
+    test "$(head -n1 /pair-proof/woltspace-backup-fixture.tar.gz.age)" = age-encryption.org/v1
+    cd /var/lib/woltspace-secrets
+    sha256sum registry.db >/pair-proof/original-registry.sha
+    cd /workspace/wolts
+    sha256sum alpha/wolt/stopped-write.txt >/pair-proof/stopped-write.sha
+'
+
+restore_fixture() {
+    offline "$1" -ec '
+        chmod 0700 /var/lib/woltspace-secrets /var/lib/woltspace-private-folders
+        if [ "$3" = interrupted ]; then
+            exec "$1" -I -c "
+from pathlib import Path
+import os, sys
+from woltspace.protected_backup import main
+rename = Path.rename
+def interrupt(path, target):
+    if str(target) == \"/workspace/wolts/ready\":
+        os._exit(70)
+    return rename(path, target)
+Path.rename = interrupt
+raise SystemExit(main(sys.argv[1:]))
+" --data /workspace/wolts --policy /var/lib/woltspace-secrets --folders /var/lib/woltspace-private-folders \
+        restore --to /workspace/wolts/ready --normal /pair-proof/woltspace-backup-fixture.tar.gz.age \
+        --protected /pair-proof/protected-fixture.tar.gz.age --sha256 "$2" </pair-proof/synthetic.agekey
+        fi
+        exec "$1" -I -m woltspace.protected_backup --data /workspace/wolts \
+        --policy /var/lib/woltspace-secrets --folders /var/lib/woltspace-private-folders \
+        restore --to /workspace/wolts/ready --normal /pair-proof/woltspace-backup-fixture.tar.gz.age \
+        --protected /pair-proof/protected-fixture.tar.gz.age --sha256 "$2" </pair-proof/synthetic.agekey
+    ' sh "$py" "$digest" "$2"
+}
+phase=interrupted
+stopped source
+code=0
+restore_fixture cut interrupted || code=$?
+[[ $code == 70 ]]
+offline cut -ec '
+    test -d /var/lib/woltspace-secrets/.protected-restore
+    test -f /var/lib/woltspace-private-folders/retained/note
+    if gosu node test -r /var/lib/woltspace-secrets/.protected-restore/registry.db; then exit 1; fi
+'
+boot interrupted cut true
+expect_bad_boot interrupted
+docker logs "$prefix-interrupted" 2>&1 | grep -F 'unsafe broker policy volume'
+
+phase=restored
+stopped source
+restore_fixture fresh full
+offline fresh -ec '
+    cd /var/lib/woltspace-secrets
+    sha256sum -c /pair-proof/original-registry.sha
+    test ! -e action.key
+    if gosu node test -r /pair-proof/protected-fixture.tar.gz.age; then exit 1; fi
+    if gosu node test -r /var/lib/woltspace-private-folders/retained/note; then exit 1; fi
+    test "$(cat /var/lib/woltspace-private-folders/retained/note)" = "synthetic private bytes"
+    test "$(stat -c "%u:%g %a" /var/lib/woltspace-private-folders/retained/note)" = "990:990 600"
+    cd /workspace/wolts/ready/wolts
+    sha256sum -c /pair-proof/stopped-write.sha
+'
+boot restored fresh true "$data/ready/wolts"
+healthy restored
+docker exec --user node "$prefix-restored" test -r "$data/ready/wolts/alpha/wolt/wolt.json"
+docker exec --user 0 "$prefix-restored" test -f "$policy/action.key"
+docker stop -t 15 "$prefix-restored"
+stopped restored
+printf 'PASS protected archive, real age, stopped lease and interrupted admission\n' >&3

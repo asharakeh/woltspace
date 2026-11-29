@@ -4,7 +4,7 @@
 # own task-owned temp root, deleted with proof. Failures: the fixed broker-smoke annotation only.
 set -Eeuo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-phase=setup line=1 roots=()
+phase=setup line=1 roots=() downloads=
 trap 'line=$LINENO' ERR
 cleanup() {
     local status=$? root
@@ -13,6 +13,10 @@ cleanup() {
         sudo -n rm -rf -- "$root" || :
         if [[ -e $root ]]; then echo "::error::broker-smoke phase=cleanup line=$LINENO"; exit 1; fi
     done
+    if [[ -n $downloads ]]; then
+        rm -rf -- "$downloads" || :
+        if [[ -e $downloads ]]; then echo "::error::broker-smoke phase=cleanup line=$LINENO"; exit 1; fi
+    fi
     if (( status )); then echo "::error::broker-smoke phase=$phase line=$line"; else echo "PASS cleanup: temp roots gone"; fi
     exit "$status"
 }
@@ -58,3 +62,27 @@ fresh
 run python3 -IB "$here/prove.py" "${roots[-1]}"
 phase=nocap
 run setpriv --bounding-set=-sys_admin --inh-caps=-sys_admin python3 -IB "$here/prove.py" "${roots[-1]}" nocap
+
+phase=stock-download
+downloads=$(mktemp -d /tmp/native-stock-inputs.XXXXXX)
+curl -fsS --max-time 120 --proto '=https' \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz -o "$downloads/release.tgz"
+for file in codex codex-code-mode-host; do
+    tar -xOzf "$downloads/release.tgz" "package/vendor/x86_64-unknown-linux-musl/bin/$file" >"$downloads/$file"
+done
+(
+    cd "$downloads"
+    sha256sum -c <<'HASHES'
+ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d  codex
+1800682c85429ff546b23a1aa96b5c1405fe74ac6743690d89d6dc5cfaf3b4f1  codex-code-mode-host
+HASHES
+)
+phase=stock
+fresh
+assets="${roots[-1]}"
+sudo -n chmod 0755 "$assets"
+sudo -n install -m 0555 "$downloads/codex" "$downloads/codex-code-mode-host" "$assets/"
+sudo -n install -m 0444 "$here/../ordinary-stock-fixture/"{fence,lane,worker}.py "$assets/"
+printf 'stock-fixture\n' | sudo -n tee "$assets/stock-fixture" >/dev/null
+fresh
+run python3 -IB "$here/prove.py" "${roots[-1]}" stock "$assets"

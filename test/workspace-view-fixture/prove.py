@@ -4,6 +4,7 @@
 worker's new namespace; this process's own mounts are compared before and after."""
 import ctypes
 import hashlib
+import importlib
 import os
 import pwd
 import signal
@@ -225,7 +226,15 @@ def main():
         setup()
     before, view_before, failure = snapshot(), host_view(), None
     try:
-        nocap() if MODE == "nocap" else positive()
+        if MODE == "stock":
+            phase = "stock"
+            stock_native = importlib.import_module("stock_native")
+            stock_native.check(ROOT, STORE, IDS, Path(sys.argv[3]), WORKER, BROKER, NODE)
+            print("PASS stock Codex turn and same-thread resume at the enrolled original working path")
+        elif MODE == "nocap":
+            nocap()
+        else:
+            positive()
     except BaseException as exc:  # noqa: BLE001  reported only after the teardown and its checks below
         failure, failed = exc, phase
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # nothing interrupts the teardown itself

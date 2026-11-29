@@ -37,12 +37,13 @@ LAUNCH = "launch.sock"
 EFFECT, TELEGRAM = "effect.sock", "telegram.notice"
 CREATE = "create.sock"  # 0666 beside it: the ordinary create route, nothing else
 ACTION, ADMIN_UID, MAX_REQUEST, CAPACITY, PENDING, GROUP = "dummy.ping", 0, 512, 64, 16, 8
+MAX_REPLY = 8192
 WORKERS, WAITING, PER_WOLT, BINDINGS = 2, 6, 3, 128
 DUMMY_DELAY = 0.5
 ACTIONS = {ACTION: ("secret", "dummy", "ping"), TELEGRAM: ("effect", "telegram", "notice")}  # allowlisted action -> (resource type, resource, operation)
 FIELDS = {"enroll": ("wolt",), "rename": ("wolt", "to"), "retire": ("wolt",), "register": ("action",),
           "arm": ("action",), "grant": ("wolt", "action"), "revoke": ("wolt", "action"), "run": ("wolt", "action"),
-          "provision": ("wolt",), "share": ("wolt", "path", "to"), "unshare": ("wolt", "path", "to")}
+          "folder-status": ("wolt",), "provision": ("wolt",), "share": ("wolt", "path", "to"), "unshare": ("wolt", "path", "to")}
 FOLDER_OPS, SHARES, INCOMING, OUTGOING = {"provision", "share", "unshare"}, 256, 16, 16  # rows: all, per wolt
 PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
 
@@ -542,6 +543,23 @@ def folder_mutation(db, op: str, pid: str, to: str, path: str, store: "FolderSto
     return audit(db, "host-admin", op, pid, "other", "ok")
 
 
+def folder_status(db, pid: str) -> tuple:
+    provisioned = db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone() is not None
+    grants = db.execute(
+        "SELECT shares.path, principals.name FROM shares JOIN principals ON principals.id = shares.recipient "
+        "WHERE shares.source = ? AND principals.name IS NOT NULL ORDER BY shares.path, principals.name LIMIT ?",
+        (pid, OUTGOING + 1),
+    ).fetchall()
+    if len(grants) > OUTGOING or any(
+        not valid_path(path) or not isinstance(name, str) or not NAME.fullmatch(name) for path, name in grants
+    ):
+        return audit(db, "host-admin", "folder-status", pid, "other", "unavailable")
+    reply, _ = audit(db, "host-admin", "folder-status", pid, "other", "ok")
+    return {**reply, "provisioned": provisioned, "grants": [
+        {"path": path, "to": name} for path, name in grants
+    ]}, None
+
+
 def folder_snapshot(db, pid: str) -> tuple:
     """The current policy for exactly this verified launch, read in the writer, never from a cache."""
     own = db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone() is not None
@@ -576,6 +594,8 @@ def mutate(db, op: str, wolt: str, name: str, to: str, path: str = "", store=Non
             return audit(db, "host-admin", op, pid, label, "creating", lambda authz: authz.widen({wolt: pid}))
         db.execute("UPDATE principals SET name = ? WHERE id = ?", (to, pid))
         change = lambda authz: (authz.drop(op, pid, wolt), authz.widen({to: pid}))
+    elif op == "folder-status":
+        return folder_status(db, pid)
     elif op in FOLDER_OPS:
         return folder_mutation(db, op, pid, to, path, store)
     elif op == "retire":  # its folder row and data stay; every share to or from it ends
@@ -671,7 +691,7 @@ def call(request: dict, path: Path | None = None) -> dict:
             client.settimeout(5)
             client.connect(str(path or SOCKET))
             client.sendall(json.dumps(request).encode() + b"\n")
-            reply = json.loads(client.makefile("rb").readline(8192))
+            reply = json.loads(client.makefile("rb").readline(MAX_REPLY))
     except (OSError, ValueError):
         reply = None
     return reply if isinstance(reply, dict) else {"result": "unavailable"}
@@ -1395,13 +1415,15 @@ def serve_effect(broker, server):
 
 
 def admin(argv: list[str], path: Path | None = None) -> int:
-    fields = {**FIELDS, **OWNER}.get(argv[0], ()) if argv else ()
+    verb = argv[0] if argv else ""
+    op = "folder-status" if verb == "folders" else verb
+    fields = {**FIELDS, **OWNER}.get(op, ())
     if not fields or len(argv) != 1 + len(fields):
         print("usage: woltspace secrets enroll|retire WOLT | rename WOLT NEW | register ACTION"
               " | arm ACTION | grant|revoke|run WOLT ACTION | review|reconcile|reject CODE | approve CODE FINGERPRINT"
-              " | provision WOLT | share|unshare WOLT PATH TO", file=sys.stderr)
+              " | folders|provision WOLT | share|unshare WOLT PATH TO", file=sys.stderr)
         return 2
-    request = {"op": argv[0], **dict(zip(fields, argv[1:]))}
+    request = {"op": op, **dict(zip(fields, argv[1:]))}
     reply = call(request, path)
     print(json.dumps(reply))
     return 0 if isinstance(reply, dict) and reply.get("result") == "ok" else 1

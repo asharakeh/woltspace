@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 POLICY_DIR = Path("/var/lib/woltspace-secrets")
 SOCKET = Path("/run/woltspace-broker/admin.sock")  # 0600 in a 0711 directory: only the service and root
@@ -1203,7 +1203,7 @@ class FolderPairing:
     PAIR_TIME, SESSION_TIME = 5 * 60, 30 * 60
     CODE = re.compile(r"[0-9a-f]{32}")
     TOKEN = re.compile(r"[0-9a-f]{64}")
-    OPS = {op: FIELDS[op] for op in ("folder-status", "share", "unshare")}
+    OPS: ClassVar[dict[str, tuple[str, ...]]] = {op: FIELDS[op] for op in ("folder-status", "share", "unshare")}
 
     def __init__(self, owner_uid: int, bridge_uid: int, node_uid: int, *, gated: bool = True):
         # Neither peer can be root, the node, the broker, or a stock worker.
@@ -1281,10 +1281,11 @@ class FolderPairing:
 class Broker:
     def __init__(self, policy_dir: Path, node_uid: int | None = None, effect=False, folders: Path | None = None,
                  *, folder_peers: tuple[int, int] | None = None, folder_gated: bool = True):
-        if folder_peers is not None and (node_uid is None or folders is None):
-            raise ValueError("folder owner pairing requires protected folder storage and a node identity")
-        self.folder_pairing = (FolderPairing(*folder_peers, node_uid, gated=folder_gated)
-                               if folder_peers is not None else None)
+        self.folder_pairing = None
+        if folder_peers is not None:
+            if node_uid is None or folders is None:
+                raise ValueError("folder owner pairing requires protected folder storage and a node identity")
+            self.folder_pairing = FolderPairing(*folder_peers, node_uid, gated=folder_gated)
         self.node_uid = node_uid
         self.folders = FolderStore(folders) if folders else None  # opt-in: only a prepared volume
         self.policy_dir, db = policy_dir, open_registry(policy_dir)
@@ -1524,7 +1525,7 @@ def admin(argv: list[str], path: Path | None = None) -> int:
               " | arm ACTION | grant|revoke|run WOLT ACTION | review|reconcile|reject CODE | approve CODE FINGERPRINT"
               " | folders|provision WOLT | share|unshare WOLT PATH TO", file=sys.stderr)
         return 2
-    request = {"op": op, **dict(zip(fields, argv[1:]))}
+    request = {"op": op, **dict(zip(fields, argv[1:], strict=True))}
     reply = call(request, path)
     print(json.dumps(reply))
     return 0 if isinstance(reply, dict) and reply.get("result") == "ok" else 1
@@ -1549,12 +1550,12 @@ if __name__ == "__main__":
             raise ValueError("unsafe node identity")
         node_uid = int(nodes[0]) if nodes else pwd.getpwnam("node").pw_uid
         effect = "telegram" in options
-        peers = tuple(map(int, owners[0].groups()[3:])) if owners else None
+        owner = owners[0] if owners else None
+        peers = (int(owner[4]), int(owner[5])) if owner else None
         broker = Broker(policy_dir, node_uid, effect, folders[0] if folders else None,
                         folder_peers=peers)  # closed until the supervisor's ready line
-        owned = [(inherited(int(fd)), route) for fd, route in zip(owners[0].groups()[:2], ("owner-pair", "owner"))
-                 ] if owners else []
-        control = socket.socket(fileno=int(owners[0].group(3))) if owners else None
+        owned = [(inherited(int(owner[1])), "owner-pair"), (inherited(int(owner[2])), "owner")] if owner else []
+        control = socket.socket(fileno=int(owner[3])) if owner else None
         if control is not None and (control.family, control.type) != (socket.AF_UNIX, socket.SOCK_STREAM):
             control.detach()
             raise ValueError("not the supervisor's control channel")
@@ -1566,7 +1567,7 @@ if __name__ == "__main__":
         print(json.dumps({"result": "accepted"}), flush=True)
     except (OSError, ValueError):
         sys.exit(1)  # never print the store or exception text
-    if control is not None:
+    if control is not None and broker.folder_pairing is not None:
         threading.Thread(target=broker.folder_pairing.watch, args=(control,), daemon=True).start()
     for owner_server, route in owned:
         threading.Thread(target=serve, args=(broker, owner_server, route), daemon=True).start()

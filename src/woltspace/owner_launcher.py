@@ -78,8 +78,9 @@ def launch(env=None, *, origin=None, request=None, show=dialog, browse=open_brow
     if not private_display(env):
         return _refuse("Folder sharing pairing needs your desktop session; no code was requested.")
     try:
-        if toolkit is None:
-            import tkinter as toolkit  # noqa: F401  the private dialog must be possible before any code exists
+        if toolkit is None:  # the private dialog must be possible before any code exists
+            import tkinter as tk
+            toolkit = tk
     except ImportError:
         return _refuse("Folder sharing pairing needs a desktop dialog; no code was requested.")
     code = (request or owner_startup.request_code)()
@@ -92,7 +93,7 @@ def launch(env=None, *, origin=None, request=None, show=dialog, browse=open_brow
     except Exception:  # noqa: BLE001  a dialog that cannot open shows nothing, and says nothing more
         return _refuse("Folder sharing pairing could not show its dialog.")
     finally:
-        code = None  # noqa: F841  drop this process's reference as soon as the dialog is gone
+        code = None  # drop this process's reference as soon as the dialog is gone
     return 0
 
 

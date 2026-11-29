@@ -170,11 +170,12 @@ def start_bridge(reservation: Reservation, *, drop: bool = True) -> "subprocess.
     fd = reservation.http.fileno()
     code = ("import sys; sys.path.insert(0, sys.argv[1]); from woltspace.owner_bridge import main; "
             "sys.exit(main(sys.argv[2:]))")
-    identity = {"user": reservation.bridge_uid, "group": reservation.bridge_gid, "extra_groups": []} if drop else {}
     bridge = subprocess.Popen(
         [sys.executable, "-I", "-c", code, str(Path(__file__).resolve().parents[1]), str(fd), str(reservation.run / OWNER)],
         env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/", pass_fds=(fd,), close_fds=True,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **identity)
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        user=reservation.bridge_uid if drop else None, group=reservation.bridge_gid if drop else None,
+        extra_groups=[] if drop else None)
     try:
         if _ready_line(bridge.stdout, time.monotonic() + READY_SECONDS) and bridge.poll() is None:
             return bridge

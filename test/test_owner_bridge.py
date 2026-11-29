@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -62,7 +63,7 @@ def lodge(tmp_path, monkeypatch):
                     return
                 with conn:
                     seen.append(conn.recv(4096, socket.MSG_PEEK))
-                    b.answer(Peer(conn, BRIDGE), "owner")
+                    b.answer(cast(socket.socket, Peer(conn, BRIDGE)), "owner")
 
         threading.Thread(target=answer, daemon=True).start()
         listener = socket.create_server(("127.0.0.1", 0))

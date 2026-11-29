@@ -20,7 +20,10 @@ def enrolled():
     return {"origin": lambda: (ME, 80)}
 
 
-def run(env=DESKTOP, *, code=CODE, toolkit=SimpleNamespace(), origin=lambda: (ME, 80), **kw):
+TOOLKIT = SimpleNamespace()  # a dialog toolkit stand-in: the dialog itself is faked or tested apart
+
+
+def run(env=DESKTOP, *, code=CODE, toolkit=TOOLKIT, origin=lambda: (ME, 80), **kw):
     calls = []
 
     def request():
@@ -43,7 +46,7 @@ def test_the_code_reaches_only_the_dialog_and_the_browser_gets_only_the_url(enro
     begun = time.monotonic()
     result, calls = run()
     assert result == 0 and calls[0] == "request"
-    _, shown_code, url, deadline, opened, toolkit = next(c for c in calls if c[0] == "show")
+    _, shown_code, url, deadline, opened, _toolkit = next(c for c in calls if c[0] == "show")
     assert (shown_code, url, opened) == (CODE, "http://127.0.0.1:80/", True)
     assert begun + 299 <= deadline <= time.monotonic() + 300  # bound to the fresh code's five minutes
     browse = next(c for c in calls if c[0] == "browse")

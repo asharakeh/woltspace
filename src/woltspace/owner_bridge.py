@@ -6,10 +6,10 @@ No cookies, no CORS, no logs; every refusal is a fixed JSON result."""
 import json
 import re
 import socket
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import cast
 
 from woltspace import dummy_broker
 
@@ -47,8 +47,12 @@ def project(op, reply):
 class Handler(BaseHTTPRequestHandler):
     server_version, sys_version, protocol_version, timeout = "woltspace-owner", "", "HTTP/1.1", 5
 
-    def log_message(self, *args):  # nothing about owners or requests is written anywhere
+    def log_message(self, *args, **kwargs):  # nothing about owners or requests is written anywhere
         pass
+
+    @property
+    def bridge(self) -> "Bridge":
+        return cast("Bridge", self.server)
 
     def send_error(self, code, message=None, explain=None):  # malformed requests get the fixed shape too
         self.request_version = "HTTP/1.1"  # an unparsed line would otherwise get a bare HTTP/0.9 body
@@ -66,7 +70,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def local(self):  # one exact listener authority; no repeated authority, framing or bearer header at all
         return (all(len(self.headers.get_all(name, [])) <= 1 for name in SINGLE)
-                and self.headers.get("Host") == self.server.authority)
+                and self.headers.get("Host") == self.bridge.authority)
 
     def do_GET(self):
         if not self.local():
@@ -77,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, None, kind + "; charset=utf-8", (PAGE / name).read_bytes())
 
     def do_POST(self):
-        if not self.local() or self.headers.get("Origin") != "http://" + self.server.authority \
+        if not self.local() or self.headers.get("Origin") != "http://" + self.bridge.authority \
                 or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
             return self.reply(403, {"result": "denied"})
         if self.path not in ROUTES:
@@ -103,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
         self.forward(op, request)
 
     def forward(self, op, request):
-        reply = dummy_broker.call(request, self.server.owner_socket)
+        reply = dummy_broker.call(request, self.bridge.owner_socket)
         result = reply.get("result")
         if result == "denied":
             return self.reply(403, {"result": "denied"})

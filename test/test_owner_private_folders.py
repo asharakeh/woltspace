@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import threading
+from typing import Any
 
 import pytest
 
@@ -510,7 +511,8 @@ def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credential
     owner_uid, bridge_uid = 12301, 12302
     now = [1000]
     monkeypatch.setattr(broker, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
-    config = {"node_uid": 12303, "folders": folders, "folder_peers": (owner_uid, bridge_uid), "folder_gated": False}
+    config: dict[str, Any] = {"node_uid": 12303, "folders": folders, "folder_peers": (owner_uid, bridge_uid),
+                              "folder_gated": False}
     b = broker.Broker(store, **config)
     alpha, beta = enrolled(b, "alpha"), enrolled(b, "beta")
     assert admin(b, "provision", "alpha")["result"] == "ok"
@@ -578,7 +580,8 @@ def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credential
     persisted = str(events)
     assert all(secret not in persisted for secret in (first_code, second_code, token, third_code,
                                                       fresh_token, live_code, live_token, pending_code))
-    for clean_config in (config, {"node_uid": 12303, "folders": folders}):
+    plain: dict[str, Any] = {"node_uid": 12303, "folders": folders}
+    for clean_config in (config, plain):
         restarted = broker.Broker(store, **clean_config)
         assert folder_peer(restarted, "owner", {**status, "token": live_token}, bridge_uid) == denied
         assert folder_peer(restarted, "owner", {"op": "pair-redeem", "code": pending_code}, bridge_uid) == denied
@@ -600,14 +603,14 @@ def test_folder_pairing_audit_failure_withholds_authority_and_does_not_undo_sign
     with monkeypatch.context() as fault:
         fault.setattr(b.writer, "commit", fail_commit)
         assert owner_request() == {"result": "storage-error"}
-        assert b.folder_pairing.code is None
+        assert b.folder_pairing is not None and b.folder_pairing.code is None
 
     code = owner_request()["code"]
     redeem = {"op": "pair-redeem", "code": code}
     with monkeypatch.context() as fault:
         fault.setattr(b.writer, "commit", fail_commit)
         assert folder_peer(b, "owner", redeem, bridge_uid) == {"result": "storage-error"}
-        assert b.folder_pairing.session is None
+        assert b.folder_pairing is not None and b.folder_pairing.session is None
 
     token = folder_peer(b, "owner", redeem, bridge_uid)["token"]
     pending_code = owner_request()["code"]

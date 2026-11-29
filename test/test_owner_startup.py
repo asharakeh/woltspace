@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -21,7 +22,7 @@ from woltspace import dummy_broker, owner_bridge, owner_startup
 
 ME = os.getuid()
 OWNER, BRIDGE = 12301, 12302
-OK = {"check": lambda path: None, "denied": lambda port, uid: True}  # root-only facts, tested on their own below
+OK: dict[str, Any] = {"check": lambda path: None, "denied": lambda port, uid: True}  # root-only facts, tested on their own below
 
 
 def free_port():
@@ -101,9 +102,8 @@ def test_a_claimable_or_taken_port_or_leftover_directory_aborts_with_nothing_lef
     with pytest.raises(ValueError):
         owner_startup.reserve(OWNER, BRIDGE, free_port(), run, check=OK["check"], denied=lambda port, uid: False)
     assert not run.exists()
-    with socket.create_server(("127.0.0.1", 0)) as taken:
-        with pytest.raises(OSError):
-            owner_startup.reserve(OWNER, BRIDGE, taken.getsockname()[1], run, **OK)
+    with socket.create_server(("127.0.0.1", 0)) as taken, pytest.raises(OSError):
+        owner_startup.reserve(OWNER, BRIDGE, taken.getsockname()[1], run, **OK)
     assert not run.exists()
     run.mkdir()
     (run / "pair.sock").write_text("left by someone else")
@@ -127,7 +127,7 @@ def ask(b, route, uid, request):
     server, client = socket.socketpair()
     with server, client:
         client.sendall(json.dumps(request).encode() + b"\n")
-        b.answer(Peer(server, uid), route)
+        b.answer(cast(socket.socket, Peer(server, uid)), route)
         return json.loads(client.makefile("rb").readline())
 
 
@@ -136,14 +136,16 @@ def test_pairing_opens_only_on_the_supervisors_word_and_ends_with_its_channel(tm
         (tmp_path / name).mkdir(mode=0o700)
     b = dummy_broker.Broker(tmp_path / "policy", node_uid=12303, folders=tmp_path / "folders",
                             folder_peers=(OWNER, BRIDGE))  # closed by default
+    pairing = b.folder_pairing
+    assert pairing is not None
     issue = {"op": "pair-issue"}
     assert ask(b, "owner-pair", OWNER, issue) == {"result": "denied"}  # no ready bridge yet
     supervisor, broker_end = socket.socketpair()
-    watcher = threading.Thread(target=b.folder_pairing.watch, args=(broker_end,), daemon=True)
+    watcher = threading.Thread(target=pairing.watch, args=(broker_end,), daemon=True)
     watcher.start()
     supervisor.sendall(b"ready\n")
     deadline = time.monotonic() + 5
-    while not b.folder_pairing.ready:
+    while not pairing.ready:
         assert time.monotonic() < deadline
         time.sleep(0.01)
     code = ask(b, "owner-pair", OWNER, issue)["code"]
@@ -152,7 +154,7 @@ def test_pairing_opens_only_on_the_supervisors_word_and_ends_with_its_channel(tm
     assert ask(b, "owner", BRIDGE, status)["result"] == "unknown-wolt"  # authenticated: the broker answered
     supervisor.close()  # the bridge exited, or the supervisor stopped
     watcher.join(5)
-    assert not watcher.is_alive() and not b.folder_pairing.ready
+    assert not watcher.is_alive() and not pairing.ready
     assert ask(b, "owner", BRIDGE, status) == {"result": "denied"}  # the session from this generation is gone
     assert ask(b, "owner", BRIDGE, {"op": "pair-redeem", "code": code}) == {"result": "denied"}
     assert ask(b, "owner-pair", OWNER, issue) == {"result": "denied"}  # and nothing new is issued
@@ -201,9 +203,9 @@ def test_broker_and_bridge_inherit_the_listeners_and_keep_kernel_peer_checks(tmp
             if child is not None:
                 child.terminate()
                 child.wait(timeout=5)
-                child.stdout.close()
-                if child.stderr:
-                    child.stderr.close()
+                for stream in (child.stdout, child.stderr):
+                    if stream:
+                        stream.close()
         for name in ("admin.sock", dummy_broker.CREATE, dummy_broker.LAUNCH):
             (run.parent / name).unlink(missing_ok=True)
         owner_startup.release(held)
@@ -231,7 +233,7 @@ def test_broker_refuses_anything_but_two_inherited_unix_listeners_and_a_channel(
             option = f"owner={first},{second},{channel},12301,12302"
         done = subprocess.run([sys.executable, "-I", "-S", dummy_broker.__file__, str(store), str(policy),
                                str(Path(short) / "admin.sock"), f"folders={folders}", option],
-                              capture_output=True, env={"PATH": "/usr/bin:/bin"}, pass_fds=fds, timeout=10)
+                              capture_output=True, env={"PATH": "/usr/bin:/bin"}, pass_fds=fds, timeout=10, check=False)
         for server in listening:
             server.close()
     assert (done.returncode, done.stdout, done.stderr) == (1, b"", b"")
@@ -304,12 +306,13 @@ def test_the_bridge_runs_as_its_own_identity_with_only_the_loopback_listener(run
                                          ({"result": "ok", "code": "<b>"}, None), (None, None)])
 def test_the_code_request_is_typed_and_writes_nothing(run, capfd, reply, code):
     run.mkdir()
+    server = worker = None
     if reply is not None:
         server = socket.socket(socket.AF_UNIX)
         server.bind(str(run / "pair.sock"))
         server.listen()
 
-        def answer():
+        def answer(server=server):
             conn, _ = server.accept()
             with conn:
                 assert json.loads(conn.makefile("rb").readline()) == {"op": "pair-issue"}
@@ -317,7 +320,7 @@ def test_the_code_request_is_typed_and_writes_nothing(run, capfd, reply, code):
         worker = threading.Thread(target=answer)
         worker.start()
     assert owner_startup.request_code(run) == code
-    if reply is not None:
+    if worker is not None and server is not None:
         worker.join(5)
         server.close()
     assert capfd.readouterr() == ("", "")  # no terminal handoff: only the trusted launcher may show a code
@@ -343,7 +346,9 @@ def test_the_published_origin_is_read_only_from_a_root_owned_exact_file(tmp_path
     if case == "missing":
         origin.unlink()
     monkeypatch.setattr(owner_startup, "ROOT_UID", -1 if case == "not-root" else ME)  # this test's files stand in for root's
-    read = lambda: owner_startup.read_origin(run, check=lambda path: None, threshold=privileged_below)  # noqa: E731
+    def read():
+        return owner_startup.read_origin(run, check=lambda path: None, threshold=privileged_below)
+
     if case == "good":
         assert read() == (12301, 80)
     else:

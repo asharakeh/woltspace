@@ -37,6 +37,20 @@ class Channel:
                 self.broken = True  # a timed-out reply may still arrive: nothing reads this channel again
                 return "unknown"  # the request may have been taken
 
+    def folder(self, args, timeout):
+        """One typed private-folder request on the same bound channel; the broker checks everything."""
+        with self.lock:
+            if self.broken:
+                return {"result": "unavailable"}
+            try:
+                self.channel.settimeout(timeout)
+                self.channel.send(json.dumps({**self.hello, "folder": args}).encode())
+                reply = json.loads(self.channel.recv(dummy_broker.FolderStore.FRAME + 1))
+                return reply if isinstance(reply, dict) else {"result": "unknown"}
+            except (OSError, ValueError, RecursionError):
+                self.broken = True
+                return {"result": "unknown"}
+
     def interrupt(self):
         """At teardown: end any wait on the channel now and admit nothing more (no lock: a wait holds it)."""
         self.broken = True
@@ -63,29 +77,52 @@ def notice_endpoint(state):
                          for name in ("request", "reply"))
 
 
+LINE = dummy_broker.FolderStore.FRAME + 16  # a tag, a space and one bounded folder request
+
+
 def relay_notices(request, reply, channel, stopped):
-    """Each request line is one tag; its answer is that tag and one fixed word. A full reply pipe drops it."""
-    pending = b""
+    """A bare tag asks for the notice and is answered with one fixed word; a tag and a JSON object is
+    one private-folder request, answered with the broker's reply. The supervisor only relays."""
+    pending, discarding = b"", False
     while not stopped.is_set():
         if not select.select([request], [], [], .1)[0]:
             continue
         try:
-            pending += os.read(request, 512)
+            chunk = os.read(request, 65536)
         except BlockingIOError:
             continue
-        *lines, pending = pending.split(b"\n")
-        pending = pending[-9:]  # a line longer than a tag never becomes one
-        for tag in lines:
+        if discarding:  # the rest of an oversized line, up to and including its newline, is dropped
+            dropped, newline, chunk = chunk.partition(b"\n")
+            if not newline:
+                continue
+            discarding = False
+        *lines, pending = (pending + chunk).split(b"\n")
+        if len(pending) > LINE:
+            pending, discarding = b"", True
+        for line in lines:
             if stopped.is_set():
                 return  # stopping: buffered requests are never admitted
-            if not re.fullmatch(rb"[0-9a-f]{8}", tag):
+            notice = re.fullmatch(rb"[0-9a-f]{8}", line) is not None  # only an exact bare tag asks for it
+            tag, body = line[:8], line[9:]
+            if not notice and not (re.fullmatch(rb"[0-9a-f]{8}", tag) and line[8:9] == b" " and body
+                                   and len(line) <= LINE):
                 continue
-            result = channel.ask(dummy_broker.TELEGRAM, 25)  # the broker's own wait for the connector is 20 s
-            word = result if result in NOTICE_WORDS else "refused"
-            try:
-                os.write(reply, tag + b" " + word.encode() + b"\n")
-            except BlockingIOError:
-                pass
+            if not notice:
+                try:
+                    args = json.loads(body)
+                    answer = channel.folder(args, 10) if isinstance(args, dict) else {"result": "invalid"}
+                except (ValueError, RecursionError):
+                    answer = {"result": "invalid"}
+                out = tag + b" " + json.dumps(answer).encode() + b"\n"
+            else:
+                result = channel.ask(dummy_broker.TELEGRAM, 25)  # the broker's own wait for the connector is 20 s
+                out = tag + b" " + (result if result in NOTICE_WORDS else "refused").encode() + b"\n"
+            deadline = time.monotonic() + 5  # a reader that stops reading loses its reply, nothing else
+            while out and select.select([], [reply], [], max(0, deadline - time.monotonic()))[1]:
+                try:
+                    out = out[os.write(reply, out):]
+                except BlockingIOError:
+                    continue
 
 
 def remove_endpoint(action, fds):
@@ -107,7 +144,7 @@ def retire(finished, bound, relay, action, pipes):
     remove_endpoint(action, pipes)
 
 
-def serve(fd, state, principal, folders=()):
+def serve(fd, state, principal):
     for name in ("codex", "codex-code-mode-host", "worker.py", "lane.py", "fence.py"):
         protected(launcher.STOCK / name)
     sys.dont_write_bytecode = True
@@ -148,7 +185,6 @@ def serve(fd, state, principal, folders=()):
         action, pipes = notice_endpoint(state)
         endpoint.accepted = []
         endpoint.pilot_marker = marker
-        endpoint.folder_principal = principal if folders else None
         expected = (control / "thread").read_text().strip() if (control / "thread").is_file() else None
         config = f"""
 model = "fixture"
@@ -193,7 +229,7 @@ enabled = false
                         os.closerange(3, os.sysconf("SC_OPEN_MAX"))
                         # Codex's own sandbox cannot start under this fence, so it is the only tool sandbox.
                         fence.fence(home, endpoint.server_port, (launcher.STOCK, action / "reply"),
-                                    (action / "request",), **({"folders": folders} if folders else {}))
+                                    (action / "request",))
                         binary = str(launcher.STOCK / "codex")
                         os.execve(binary, [binary, "app-server", "--listen", "stdio://"], env)
                     finally:
@@ -298,4 +334,4 @@ def reap(lane):
 
 
 if __name__ == "__main__":
-    sys.exit(serve(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4:]))
+    sys.exit(serve(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))

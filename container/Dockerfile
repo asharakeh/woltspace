@@ -217,6 +217,8 @@ RUN set -eux; \
     chmod +x "$BUNDLE"/container/bin/*; \
     if [ -f "$BUNDLE/container/telegram-notice" ]; then \
       install -o root -g root -m 0755 "$BUNDLE/container/telegram-notice" /usr/bin/telegram-notice; fi; \
+    if [ -f "$BUNDLE/container/wolt-folder" ]; then \
+      install -o root -g root -m 0755 "$BUNDLE/container/wolt-folder" /usr/bin/wolt-folder; fi; \
     /usr/local/bin/woltspace --version | awk '{print $2}' > "$BUNDLE/.version"; \
     gosu node /usr/local/bin/woltspace --version; \
     ln -sf /workspace/woltspace/container/config/tmux.conf /etc/tmux.conf

@@ -346,7 +346,7 @@ def test_an_exact_stage_two_registry_migrates_once_and_keeps_its_rows(tmp_path):
     (v1_store / "registry.db").chmod(0o600)
     b = broker.Broker(v1_store)
     with sqlite3.connect(v1_store / "registry.db") as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
         assert db.execute("SELECT id, name FROM principals").fetchall() == [("p-" + "1" * 32, "wolt-a")]
     assert b.create("worker", {"op": "create-request", "request": RID, "terms": TERMS}) == {"result": "name-held"}
     broker.Broker(v1_store)  # an ordinary restart of the migrated file
@@ -361,7 +361,7 @@ def test_a_stage_three_a_registry_gains_the_session_column_and_keeps_its_creates
     (store / "registry.db").chmod(0o600)
     b = broker.Broker(store)
     with sqlite3.connect(store / "registry.db") as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
         assert db.execute("SELECT request, status, session FROM creates").fetchall() == [(RID, "launched", None)]
     status = b.create("worker", {"op": "create-status", "request": RID})
     assert status["status"] == "launched" and "first_session" not in status  # old linkage: a rejoin gets 409

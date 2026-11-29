@@ -11,6 +11,8 @@ Intake stays the serial admin socket: the writer and the lookup are separate, no
 from array import array
 from collections import deque
 from concurrent.futures import Future
+import base64
+import errno
 import hashlib
 import json
 import os
@@ -39,7 +41,16 @@ WORKERS, WAITING, PER_WOLT, BINDINGS = 2, 6, 3, 128
 DUMMY_DELAY = 0.5
 ACTIONS = {ACTION: ("secret", "dummy", "ping"), TELEGRAM: ("effect", "telegram", "notice")}  # allowlisted action -> (resource type, resource, operation)
 FIELDS = {"enroll": ("wolt",), "rename": ("wolt", "to"), "retire": ("wolt",), "register": ("action",),
-          "arm": ("action",), "grant": ("wolt", "action"), "revoke": ("wolt", "action"), "run": ("wolt", "action")}
+          "arm": ("action",), "grant": ("wolt", "action"), "revoke": ("wolt", "action"), "run": ("wolt", "action"),
+          "provision": ("wolt",), "share": ("wolt", "path", "to"), "unshare": ("wolt", "path", "to")}
+FOLDER_OPS, SHARES, INCOMING, OUTGOING = {"provision", "share", "unshare"}, 256, 16, 16  # rows: all, per wolt
+PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
+
+
+def valid_path(path) -> bool:
+    """A share directory relative to its root: no empty, hidden, '.' or '..' component, bounded."""
+    return (isinstance(path, str) and len(path) <= 128 and 0 < path.count("/") + 1 <= 8
+            and all(PART.fullmatch(part) for part in path.split("/")))
 NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 SESSION = re.compile(r"[a-z][a-z0-9-]{0,127}")
 ATTEMPT = re.compile(r"[0-9a-f]{12}")
@@ -74,7 +85,13 @@ CREATES = """CREATE TABLE creates (request TEXT PRIMARY KEY, code TEXT NOT NULL 
 # v3: the exact first session a successful create launched, recorded with its "launched" transition. The column
 # is added the same way on a fresh and on a migrated volume, so their schemas compare equal.
 SESSION_COLUMN = "ALTER TABLE creates ADD COLUMN session TEXT; ALTER TABLE creates ADD COLUMN conversation TEXT;"
-SCHEMA = f"{TABLES}{CREATES}{SESSION_COLUMN}PRAGMA user_version = 3;\n"
+# v4: one private root per stable id and owner read shares of a directory below it, apart from action grants.
+FOLDERS = """CREATE TABLE folders (principal TEXT PRIMARY KEY REFERENCES principals);
+CREATE TABLE shares (source TEXT NOT NULL REFERENCES folders, path TEXT NOT NULL,
+                     recipient TEXT NOT NULL REFERENCES principals, token TEXT NOT NULL UNIQUE,
+                     PRIMARY KEY (source, path, recipient));
+"""
+SCHEMA = f"{TABLES}{CREATES}{SESSION_COLUMN}{FOLDERS}PRAGMA user_version = 4;\n"
 
 
 def action(store: Path) -> dict:
@@ -151,11 +168,11 @@ def open_registry(policy_dir: Path) -> sqlite3.Connection:
         if empty and names <= {"registry.db"} and db.execute("PRAGMA user_version").fetchone()[0] == 0:
             db.execute("PRAGMA journal_mode = DELETE")
             db.executescript(f"BEGIN IMMEDIATE; {SCHEMA} COMMIT;")  # first start, or one cut short
-        if db.execute("PRAGMA user_version").fetchone()[0] == 1 and contract(db) == contract(EXPECTED_V1):
-            db.executescript(f"BEGIN IMMEDIATE; {CREATES} {SESSION_COLUMN} PRAGMA user_version = 3; COMMIT;")
-        if db.execute("PRAGMA user_version").fetchone()[0] == 2 and contract(db) == contract(EXPECTED_V2):
-            db.executescript(f"BEGIN IMMEDIATE; {SESSION_COLUMN} PRAGMA user_version = 3; COMMIT;")  # rows kept
-        if db.execute("PRAGMA user_version").fetchone()[0] != 3 or contract(db) != contract(EXPECTED):
+        for version, older, steps in ((1, EXPECTED_V1, CREATES + SESSION_COLUMN), (2, EXPECTED_V2, SESSION_COLUMN),
+                                      (3, EXPECTED_V3, "")):  # rows kept; no folders or shares yet
+            if db.execute("PRAGMA user_version").fetchone()[0] == version and contract(db) == contract(older):
+                db.executescript(f"BEGIN IMMEDIATE; {steps} {FOLDERS} PRAGMA user_version = 4; COMMIT;")
+        if db.execute("PRAGMA user_version").fetchone()[0] != 4 or contract(db) != contract(EXPECTED):
             raise ValueError("incompatible broker registry")
         if db.execute("SELECT count(*) FROM principals WHERE name IS NOT NULL").fetchone()[0] > CAPACITY:
             raise ValueError("malformed broker registry")
@@ -169,10 +186,12 @@ def contract(db: sqlite3.Connection) -> list:
     return db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name").fetchall()
 
 
-EXPECTED, EXPECTED_V1, EXPECTED_V2 = (sqlite3.connect(":memory:", check_same_thread=False) for _ in range(3))
+EXPECTED, EXPECTED_V1, EXPECTED_V2, EXPECTED_V3 = (sqlite3.connect(":memory:", check_same_thread=False)
+                                                   for _ in range(4))
 EXPECTED.executescript(SCHEMA)
 EXPECTED_V1.executescript(TABLES)
 EXPECTED_V2.executescript(f"{TABLES}{CREATES}")
+EXPECTED_V3.executescript(f"{TABLES}{CREATES}{SESSION_COLUMN}")
 
 
 class Authz:
@@ -277,7 +296,220 @@ def audit(db, caller: str, op: str, principal, name: str, result: str, change=No
     return {"result": result}, change
 
 
-def mutate(db, op: str, wolt: str, name: str, to: str) -> tuple:
+class FolderStore:
+    """The service-owned private folders: 0700 directories and 0600 files only this uid can traverse.
+
+    Every operation runs in the registry writer, so it sees the current grants and is the only actor
+    on the store. Paths are walked a part at a time without following links; dot names are internal."""
+    FILE, ENTRIES, TREE, FRAME = 32768, 256, 1024, 65536
+    DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def __init__(self, path: Path):
+        self.fd = os.open(path, self.DIR)
+        info = os.fstat(self.fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            os.close(self.fd)
+            raise ValueError("unsafe private folder store")
+        for root, _, files, fd in os.fwalk(dir_fd=self.fd):  # a crash can leave a temporary file
+            for name in files:
+                if name.startswith(".tmp-"):
+                    os.unlink(name, dir_fd=fd)
+
+    def _open(self, pid: str, parts) -> int:
+        fd = os.open(pid, self.DIR, dir_fd=self.fd)
+        try:
+            for part in parts:
+                child = os.open(part, self.DIR, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def provision(self, pid: str) -> None:
+        try:
+            os.mkdir(pid, 0o700, dir_fd=self.fd)
+        except FileExistsError:
+            pass
+        os.close(self._open(pid, ()))
+
+    def is_dir(self, pid: str, path: str) -> bool:
+        try:
+            os.close(self._open(pid, path.split("/")))
+            return True
+        except OSError:
+            return False
+
+    def _count(self, pid: str) -> int:
+        root = self._open(pid, ())
+        try:
+            return sum(len(dirs) + len(files) for _, dirs, files, _ in os.fwalk(dir_fd=root))
+        finally:
+            os.close(root)
+
+    def run(self, db, pid: str, args: dict, snapshot: dict) -> dict:
+        """One typed request for a verified binding: own-root operations, or list/read of a current share."""
+        op, share = args.get("op"), args.get("share")
+        fields = {"shares": set(), "list": {"path"}, "read": {"path"}, "mkdir": {"path"}, "write": {"path", "data"},
+                  "move": {"path", "to"}, "remove": {"path"}}.get(op) if isinstance(op, str) else None
+        if (fields is None or not set(args) - {"op", "share"} <= fields
+                or not fields - ({"path"} if op == "list" else set()) <= set(args)
+                or not all(valid_path(args[k]) for k in ("path", "to") if k in args)):
+            return {"result": "invalid"}  # only a listing may omit its path, meaning the root
+        path = args.get("path", "")
+        current = lambda source, base, token: db.execute(  # this exact grant, again on every request: a revoke
+            "SELECT 1 FROM shares WHERE source = ? AND path = ? AND recipient = ? AND token = ?",  # and re-share
+            (source, base, pid, token)).fetchone()  # is a new grant that only a new launch binds
+        if op == "shares":
+            names = dict(db.execute("SELECT id, name FROM principals"))
+            return {"result": "ok", "shares": [[n, names.get(grant[0]), grant[1]] for n, grant
+                                               in enumerate(snapshot["incoming"], 1) if current(*grant)]}
+        if share is not None:
+            if (op not in ("list", "read") or type(share) is not int or not 0 < share <= len(snapshot["incoming"])):
+                return {"result": "denied" if isinstance(share, int) and op not in ("list", "read") else "invalid"}
+            source, base, token = snapshot["incoming"][share - 1]
+            if not current(source, base, token):
+                return {"result": "denied"}
+            parts = base.split("/") + (path.split("/") if path else [])
+        else:
+            if not snapshot["own"] or not db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone():
+                return {"result": "denied"}
+            source, parts = pid, path.split("/") if path else []
+        try:
+            return self._apply(db, op, source, parts, args)
+        except FileNotFoundError:
+            return {"result": "missing"}
+        except FileExistsError:
+            return {"result": "exists"}
+        except OSError as error:
+            return {"result": "not-empty" if error.errno == errno.ENOTEMPTY else
+                    "invalid" if error.errno in (errno.ENOTDIR, errno.EISDIR, errno.ELOOP, errno.EINVAL)
+                    else "unavailable"}
+
+    def _apply(self, db, op, source, parts, args) -> dict:
+        if op == "list":
+            fd = self._open(source, parts)
+            try:
+                entries, names = [], sorted(n for n in os.listdir(fd) if PART.fullmatch(n))  # addressable only
+                for name in names[:self.ENTRIES]:  # a restored directory may hold more: the reply stays bounded
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode):
+                        entries.append([name, "d" if stat.S_ISDIR(info.st_mode) else "f", info.st_size])
+                return {"result": "ok", "entries": entries, **({"truncated": True} if len(names) > self.ENTRIES else {})}
+            finally:
+                os.close(fd)
+        parent = self._open(source, parts[:-1])
+        name = parts[-1]
+        try:
+            if op == "read":
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+                if not stat.S_ISREG(os.fstat(fd).st_mode):  # checked before wrapping: closed on every refusal
+                    os.close(fd)
+                    return {"result": "invalid"}
+                with os.fdopen(fd, "rb") as stream:
+                    data = stream.read(self.FILE + 1)
+                if len(data) > self.FILE:
+                    return {"result": "too-large"}
+                return {"result": "ok", "data": base64.b64encode(data).decode()}
+            held = [path for (path,) in db.execute("SELECT path FROM shares WHERE source = ?", (source,))]
+            moving = "/".join(parts)
+            if op in ("move", "remove") and any(p == moving or p.startswith(moving + "/") for p in held):
+                return {"result": "shared"}  # a share root and its ancestry stay bound until revoked
+            try:
+                existing = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            if op == "remove":
+                if existing is None:
+                    return {"result": "missing"}
+                (os.rmdir if stat.S_ISDIR(existing.st_mode) else os.unlink)(name, dir_fd=parent)
+                return {"result": "ok"}
+            if op == "move":
+                if existing is None:
+                    return {"result": "missing"}
+                to = args["to"].split("/")
+                target = self._open(source, to[:-1])
+                try:
+                    try:
+                        os.stat(to[-1], dir_fd=target, follow_symlinks=False)
+                        return {"result": "exists"}
+                    except FileNotFoundError:
+                        pass
+                    if len(os.listdir(target)) >= self.ENTRIES:
+                        return {"result": "full"}
+                    os.rename(name, to[-1], src_dir_fd=parent, dst_dir_fd=target)
+                finally:
+                    os.close(target)
+                return {"result": "ok"}
+            if existing is not None and (op == "mkdir" or not stat.S_ISREG(existing.st_mode)):
+                return {"result": "exists"}  # mkdir never reuses a name; a file never replaces a directory
+            if existing is None and (len(os.listdir(parent)) >= self.ENTRIES or self._count(source) >= self.TREE):
+                return {"result": "full"}
+            if op == "mkdir":
+                os.mkdir(name, 0o700, dir_fd=parent)
+                return {"result": "ok"}
+            try:
+                data = base64.b64decode(args["data"], validate=True) if isinstance(args["data"], str) else None
+            except ValueError:
+                data = None
+            if data is None or len(data) > self.FILE:
+                return {"result": "too-large" if data else "invalid"}
+            temporary = ".tmp-" + secrets.token_hex(8)  # whole old or whole new bytes for any reader
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.rename(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            except BaseException:
+                os.unlink(temporary, dir_fd=parent)
+                raise
+            os.fsync(parent)
+            return {"result": "ok"}
+        finally:
+            os.close(parent)
+
+
+def folder_mutation(db, op: str, pid: str, to: str, path: str, store: "FolderStore | None" = None) -> tuple:
+    """Folder policy by stable id; names were resolved now, at administration time."""
+    if store is None:
+        return audit(db, "host-admin", op, pid, "other", "unavailable")  # no private folder volume
+    if op == "provision":
+        store.provision(pid)
+        db.execute("INSERT OR IGNORE INTO folders VALUES (?)", (pid,))
+        reply, _ = audit(db, "host-admin", op, pid, "other", "ok")
+        return {**reply, "id": pid}, None
+    row = db.execute("SELECT id FROM principals WHERE name = ?", (to,)).fetchone()
+    if row is None or row[0] == pid:
+        return audit(db, "host-admin", op, pid, "other", "unknown-wolt" if row is None else "invalid")
+    key = (pid, path, row[0])
+    if op == "share":
+        if not db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone():
+            return audit(db, "host-admin", op, pid, "other", "not-provisioned")
+        counts = db.execute("SELECT count(*), sum(source = ?), sum(recipient = ?) FROM shares", key[::2]).fetchone()
+        if (not db.execute("SELECT 1 FROM shares WHERE source = ? AND path = ? AND recipient = ?", key).fetchone()
+                and (counts[0] >= SHARES or (counts[1] or 0) >= OUTGOING or (counts[2] or 0) >= INCOMING)):
+            return audit(db, "host-admin", op, pid, "other", "full")
+        if not store.is_dir(pid, path):  # checked in the writer, so no move or remove can interleave
+            return audit(db, "host-admin", op, pid, "other", "missing")
+        db.execute("INSERT OR IGNORE INTO shares VALUES (?, ?, ?, ?)", (*key, "g-" + secrets.token_hex(16)))
+        reply, _ = audit(db, "host-admin", op, pid, "other", "ok")
+        return {**reply, "id": pid}, None
+    db.execute("DELETE FROM shares WHERE source = ? AND path = ? AND recipient = ?", key)
+    return audit(db, "host-admin", op, pid, "other", "ok")
+
+
+def folder_snapshot(db, pid: str) -> tuple:
+    """The current policy for exactly this verified launch, read in the writer, never from a cache."""
+    own = db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone() is not None
+    incoming = db.execute("SELECT source, path, token FROM shares WHERE recipient = ? ORDER BY source, path", (pid,))
+    return {"own": own, "incoming": [list(row) for row in incoming]}, None
+
+
+def mutate(db, op: str, wolt: str, name: str, to: str, path: str = "", store=None) -> tuple:
     """One policy mutation and its audit row, validated against the durable registry."""
     row = db.execute("SELECT id FROM principals WHERE name = ?", (wolt,)).fetchone()
     pid, change, label = row[0] if row else None, None, name if "action" in FIELDS[op] else "other"
@@ -304,7 +536,10 @@ def mutate(db, op: str, wolt: str, name: str, to: str) -> tuple:
             return audit(db, "host-admin", op, pid, label, "creating", lambda authz: authz.widen({wolt: pid}))
         db.execute("UPDATE principals SET name = ? WHERE id = ?", (to, pid))
         change = lambda authz: (authz.drop(op, pid, wolt), authz.widen({to: pid}))
-    elif op == "retire":
+    elif op in FOLDER_OPS:
+        return folder_mutation(db, op, pid, to, path, store)
+    elif op == "retire":  # its folder row and data stay; every share to or from it ends
+        db.execute("DELETE FROM shares WHERE source = ? OR recipient = ?", (pid, pid))
         db.execute("DELETE FROM grants WHERE principal = ?", (pid,))
         db.execute("UPDATE principals SET name = NULL, retired = 1 WHERE id = ?", (pid,))
         db.execute("UPDATE creates SET status = 'retired' WHERE principal = ?", (pid,))  # the name is free again
@@ -387,7 +622,7 @@ def call(request: dict, path: Path | None = None) -> dict:
             client.settimeout(5)
             client.connect(str(path or SOCKET))
             client.sendall(json.dumps(request).encode() + b"\n")
-            reply = json.loads(client.makefile("rb").readline(2048))
+            reply = json.loads(client.makefile("rb").readline(8192))
     except (OSError, ValueError):
         reply = None
     return reply if isinstance(reply, dict) else {"result": "unavailable"}
@@ -609,17 +844,22 @@ class Dispatcher:
 class WorkerChannels:
     """A root-authorized launcher transfers one end of an unnamed socketpair."""
 
-    def __init__(self, dispatch: Dispatcher):
-        self.dispatch = dispatch
+    def __init__(self, dispatch: Dispatcher, folders: "FolderStore | None" = None):
+        self.dispatch, self.folders = dispatch, folders
         self.lock = threading.Lock()
         self.channels = {}
         self.inodes = set()
         # Reserve replacement capacity while previously admitted calls finish.
         self.readers = threading.BoundedSemaphore(BINDINGS + WORKERS)
 
-    def decision(self, principal: str | None, result: str, change=None) -> dict:
+    def decision(self, principal: str | None, result: str, change=None, snapshot=None) -> dict:
         def record(db):
             stored = db.execute("SELECT id FROM principals WHERE id = ?", (principal,)).fetchone()
+            if snapshot is not None:  # publishing: the principal must still be live in this same writer step
+                if not db.execute("SELECT 1 FROM principals WHERE id = ? AND name IS NOT NULL AND retired = 0",
+                                  (principal,)).fetchone():
+                    return audit(db, "host-admin", "attach", stored[0] if stored else None, "other", "denied")
+                snapshot.update(folder_snapshot(db, principal)[0])  # the folder policy bound with this launch
             return audit(db, "host-admin", "attach", stored[0] if stored else None, "other", result, change)
 
         return self.dispatch.writer.submit(record)
@@ -650,11 +890,12 @@ class WorkerChannels:
                 # Reserve the reader before writing the success audit. A reader
                 # cannot send a hello until the durable decision is published.
                 gate = threading.Event()
+                snapshot = {}
 
                 def serve_if_committed():
                     gate.wait()
                     if handed_off:
-                        self._serve(channel, binding, inode)
+                        self._serve(channel, binding, inode, snapshot)
 
                 reader = threading.Thread(target=serve_if_committed, daemon=True)
                 try:
@@ -665,7 +906,7 @@ class WorkerChannels:
                     def publish(authz):
                         authz.bindings[session] = binding
 
-                    reply = self.decision(principal, "ok", publish)
+                    reply = self.decision(principal, "ok", publish, snapshot)
                     if reply != {"result": "ok"}:
                         return reply
                     previous = self.channels.get(session)
@@ -690,13 +931,14 @@ class WorkerChannels:
                     os.close(duplicate)
                 self.readers.release()
 
-    def _serve(self, channel: socket.socket, binding: WorkerBinding, inode: int) -> None:
+    def _serve(self, channel: socket.socket, binding: WorkerBinding, inode: int, snapshot: dict) -> None:
         closed = select.poll()
         closed.register(channel, select.POLLHUP | select.POLLRDHUP | select.POLLERR)
         try:
             self._send(channel, {"result": "ok", "principal": binding.principal, "instance": binding.instance})
-            while raw := channel.recv(MAX_REQUEST + 1):
-                self._send(channel, {"result": self._request(binding, raw, lambda: not closed.poll(0))})
+            while raw := channel.recv(FolderStore.FRAME + 1):
+                reply = self._request(binding, raw, lambda: not closed.poll(0), snapshot)
+                self._send(channel, reply if isinstance(reply, dict) else {"result": reply})
         except OSError:
             pass  # clean exit or explicit replacement
         finally:
@@ -712,12 +954,16 @@ class WorkerChannels:
     def _send(channel: socket.socket, reply: dict) -> None:
         channel.send(json.dumps(reply).encode(), socket.MSG_DONTWAIT)
 
-    def _request(self, binding: WorkerBinding, raw: bytes, alive) -> str:
-        if len(raw) > MAX_REQUEST:
+    def _request(self, binding: WorkerBinding, raw: bytes, alive, snapshot=None):
+        if len(raw) > FolderStore.FRAME:
             return "invalid"
         try:
             request = json.loads(raw, object_pairs_hook=_unique)
         except (ValueError, RecursionError):
+            return "invalid"
+        if isinstance(request, dict) and request.keys() == {"principal", "instance", "folder"}:
+            return self._folder(binding, request, snapshot)
+        if len(raw) > MAX_REQUEST:
             return "invalid"
         if (not isinstance(request, dict) or request.keys() != {"principal", "instance", "action"}
                 or not isinstance(request["action"], str)):
@@ -725,6 +971,20 @@ class WorkerChannels:
         if request["principal"] != binding.principal or request["instance"] != binding.instance:
             return "denied"
         return self.dispatch.submit(binding, request["action"], alive).result()
+
+    def _folder(self, binding: WorkerBinding, request: dict, snapshot) -> dict:
+        if request["principal"] != binding.principal or request["instance"] != binding.instance:
+            return {"result": "denied"}
+        if self.folders is None or not snapshot or not isinstance(request["folder"], dict):
+            return {"result": "unavailable" if self.folders is None or not snapshot else "invalid"}
+
+        def work(db):
+            with self.dispatch.ready:  # an ended or replaced binding is refused, as for actions
+                active = self.dispatch.authz.bindings.get(binding.session) == binding
+            if not active:
+                return {"result": "denied"}, None
+            return self.folders.run(db, binding.principal, request["folder"], snapshot), None
+        return self.dispatch.writer.submit(work)
 
 
 def _receive_admin(conn: socket.socket, owner: bool, descriptors: list[int]):
@@ -862,8 +1122,9 @@ class LaunchAttempts:
 
 
 class Broker:
-    def __init__(self, policy_dir: Path, node_uid: int | None = None, effect=False):
+    def __init__(self, policy_dir: Path, node_uid: int | None = None, effect=False, folders: Path | None = None):
         self.node_uid = node_uid
+        self.folders = FolderStore(folders) if folders else None  # opt-in: only a prepared volume
         self.policy_dir, db = policy_dir, open_registry(policy_dir)
         if not (policy_dir / "action.key").exists() and not (policy_dir / "action.key").is_symlink():
             _write_key(policy_dir)
@@ -876,7 +1137,7 @@ class Broker:
         self.authz = Authz(db, policy_dir)
         self.writer = Writer(db, self.authz)
         self.dispatch = Dispatcher(self.authz, self.writer, effect)
-        self.worker_channels = WorkerChannels(self.dispatch)
+        self.worker_channels = WorkerChannels(self.dispatch, self.folders)
         self.denials = DenialBudget()
         self.launch_attempts = LaunchAttempts(self.authz, self.worker_channels, self.denials)
 
@@ -885,7 +1146,9 @@ class Broker:
         if not isinstance(op, str) or op not in FIELDS or set(request) != {"op", *FIELDS[op]}:
             return {"result": "invalid"}
         wolt, to, name = request.get("wolt", "a"), request.get("to", "a"), request.get("action", ACTION)
-        if not all(isinstance(v, str) and NAME.fullmatch(v) for v in (wolt, to)) or not isinstance(name, str):
+        path = request.get("path", "a")
+        if (not all(isinstance(v, str) and NAME.fullmatch(v) for v in (wolt, to)) or not isinstance(name, str)
+                or not valid_path(path)):
             return {"result": "invalid"}
         if name not in ACTIONS:
             return self.record("host-admin", op, "unknown-action")
@@ -897,7 +1160,7 @@ class Broker:
             return self.record("host-admin", op, self.authz.admit(wolt, name), wolt)
         if op in {"revoke", "retire", "rename"}:
             self.authz.narrow(op, wolt, name)  # before it is durable or acknowledged
-        return self.writer.submit(lambda db: mutate(db, op, wolt, name, to))
+        return self.writer.submit(lambda db: mutate(db, op, wolt, name, to, path, self.folders))
 
     def record(self, caller: str, op: str, result: str, wolt: str | None = None) -> dict:
         with self.authz.lock:
@@ -1070,9 +1333,11 @@ def admin(argv: list[str], path: Path | None = None) -> int:
     fields = {**FIELDS, **OWNER}.get(argv[0], ()) if argv else ()
     if not fields or len(argv) != 1 + len(fields):
         print("usage: woltspace secrets enroll|retire WOLT | rename WOLT NEW | register ACTION"
-              " | arm ACTION | grant|revoke|run WOLT ACTION | review|reconcile|reject CODE | approve CODE FINGERPRINT", file=sys.stderr)
+              " | arm ACTION | grant|revoke|run WOLT ACTION | review|reconcile|reject CODE | approve CODE FINGERPRINT"
+              " | provision WOLT | share|unshare WOLT PATH TO", file=sys.stderr)
         return 2
-    reply = call({"op": argv[0], **dict(zip(fields, argv[1:]))}, path)
+    request = {"op": argv[0], **dict(zip(fields, argv[1:]))}
+    reply = call(request, path)
     print(json.dumps(reply))
     return 0 if isinstance(reply, dict) and reply.get("result") == "ok" else 1
 
@@ -1083,8 +1348,12 @@ if __name__ == "__main__":
     store, policy_dir, path = map(Path, sys.argv[1:4])  # fixed by the root startup owner
     try:
         action(store)
-        effect = sys.argv[4:] == ["telegram"]
-        broker = Broker(policy_dir, pwd.getpwnam("node").pw_uid, effect)
+        options = sys.argv[4:]
+        folders = [Path(o[8:]) for o in options if o.startswith("folders=")]
+        if set(options) - {"telegram", *(f"folders={f}" for f in folders)} or len(folders) > 1:
+            raise ValueError("unknown broker option")
+        effect = "telegram" in options
+        broker = Broker(policy_dir, pwd.getpwnam("node").pw_uid, effect, folders[0] if folders else None)
         server, ordinary = listen(path), listen(path.with_name(CREATE), 0o666)
         launch = listen(path.with_name(LAUNCH), 0o666)
         if effect:

@@ -17,6 +17,7 @@ from . import dummy_broker, protected_launcher
 SERVICE = 990
 CONFIG = Path("/etc/woltspace/broker-dummy")
 STORE = Path("/var/lib/woltspace-broker/store")
+FOLDERS = Path("/var/lib/woltspace-private-folders")  # opt-in: present only when its volume is mounted
 SUDO_PATHS = (Path("/usr/bin/sudo"), Path("/etc/sudoers.d/node"))
 READY_SECONDS, DRAIN_SECONDS, BROKER_SECONDS = 5.0, 5.0, 1.0
 
@@ -96,6 +97,23 @@ def prepare_policy() -> None:
     os.chown(run, SERVICE, SERVICE)
 
 
+def prepare_folders() -> list[str]:
+    """The opt-in private folder volume, prepared like the policy volume and handed to the broker only."""
+    protected(FOLDERS.parent)
+    if not os.path.lexists(FOLDERS):
+        return []  # unconfigured: no private storage at all
+    info = FOLDERS.lstat()
+    if not stat.S_ISDIR(info.st_mode) or not os.path.ismount(FOLDERS):
+        raise ValueError("private folder volume missing")
+    if (info.st_uid, info.st_gid) == (0, 0) and not any(FOLDERS.iterdir()):
+        os.chmod(FOLDERS, 0o700)
+        os.chown(FOLDERS, SERVICE, SERVICE)
+    info = FOLDERS.lstat()
+    if (info.st_uid, info.st_gid) != (SERVICE, SERVICE) or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("unsafe private folder volume")
+    return [f"folders={FOLDERS}"]
+
+
 def supervise(node_argv: list[str]) -> int:
     telegram = CONFIG.read_text() == "dummy\ntelegram\n"
     children = []
@@ -111,11 +129,12 @@ def supervise(node_argv: list[str]) -> int:
         fresh_store()
         created = True
         prepare_policy()
+        folders = prepare_folders()
         served = True
 
         broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(STORE),
                                    str(dummy_broker.POLICY_DIR), str(dummy_broker.SOCKET),
-                                   *(["telegram"] if telegram else [])],
+                                   *(["telegram"] if telegram else []), *folders],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/",
             user=SERVICE, group=SERVICE, extra_groups=[],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)

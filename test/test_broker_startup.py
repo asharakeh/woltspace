@@ -162,6 +162,7 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
     monkeypatch.setattr(boot, "protected", lambda path: None)
     monkeypatch.setattr(dummy_broker, "SOCKET", tmp_path / "run" / "admin.sock")
     monkeypatch.setattr(boot, "prepare_policy", lambda: dummy_broker.SOCKET.parent.mkdir() or dummy_broker.SOCKET.touch())
+    monkeypatch.setattr(boot, "prepare_folders", lambda: [])  # no private folder volume in this lodge
     monkeypatch.setattr(boot.subprocess, "Popen", spawn)
     def handler(sig, fn):
         old = handlers.get(sig, signal.SIG_DFL)

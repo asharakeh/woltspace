@@ -1,0 +1,127 @@
+#!/usr/bin/python3 -I
+"""This Wolt's private folder, through its protected supervisor and the broker. No file access of its own.
+
+  wolt-folder ls [PATH]        list a directory: "d NAME" or "f SIZE NAME" per line
+  wolt-folder cat PATH         print a file
+  wolt-folder put PATH         replace or create a file from standard input, atomically
+  wolt-folder mkdir PATH | rm PATH | mv PATH TO
+  wolt-folder shares           the read shares bound to this launch: "@N WOLT PATH" per line
+
+A path is relative to the own private root; "@N/PATH" reads inside share N, read-only.
+On any refusal one word goes to standard error: denied, missing, exists, shared, full, too-large,
+not-empty, invalid, unavailable or unknown.
+"""
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import sys
+import time
+
+EXIT = {"ok": 0, "invalid": 2, "denied": 3, "unavailable": 4, "unknown": 5, "missing": 7, "exists": 8,
+        "too-large": 9, "not-empty": 10, "full": 11, "shared": 12}
+LIMIT, ANSWER_SECONDS = 32768, 30
+
+
+def ask(args):
+    deadline = time.monotonic() + ANSWER_SECONDS
+    action = Path(os.environ.get("HOME", "/nonexistent")).parent / "action"
+    try:  # never blocks: a FIFO with no supervisor reading it refuses the open
+        request = os.open(action / "request", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        reply = os.open(action / "reply", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return {"result": "unavailable"}  # not a protected launch
+    tag = secrets.token_hex(4).encode()
+    try:
+        while True:  # one request in flight per launch, shared with the notice helper
+            try:
+                fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline - ANSWER_SECONDS + 5:
+                    return {"result": "unavailable"}  # another call holds the launch: nothing was asked
+                time.sleep(.05)
+        frame = memoryview(tag + b" " + json.dumps(args).encode() + b"\n")
+        while frame:  # the whole request within the same deadline as the answer
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [request], [], remaining)[1]:
+                return {"result": "unknown"}  # part of a request may be in the pipe: its fate is unknown
+            try:
+                frame = frame[os.write(request, frame):]
+            except BlockingIOError:
+                continue
+        pending = b""
+        while True:
+            *lines, pending = pending.split(b"\n")
+            for line in lines:
+                if line.startswith(tag + b" "):
+                    answer = json.loads(line[len(tag) + 1:])
+                    return answer if isinstance(answer, dict) else {"result": "unknown"}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([reply], [], [], remaining)[0]:
+                return {"result": "unknown"}
+            try:
+                pending += os.read(reply, 65536)
+            except BlockingIOError:
+                continue
+    except (OSError, ValueError):
+        return {"result": "unknown"}
+    finally:
+        os.close(request)
+        os.close(reply)
+
+
+def target(path):
+    if path.startswith("@"):
+        number, _, rest = path[1:].partition("/")
+        if not number.isdigit():
+            return None
+        return {"share": int(number), **({"path": rest} if rest else {})}
+    return {"path": path}
+
+
+def main(argv):
+    command, args = (argv[0], argv[1:]) if argv else ("", [])
+    shapes = {"ls": (0, 1), "cat": (1, 1), "put": (1, 1), "mkdir": (1, 1), "rm": (1, 1), "mv": (2, 2), "shares": (0, 0)}
+    if command not in shapes or not shapes[command][0] <= len(args) <= shapes[command][1]:
+        print(__doc__.strip().splitlines()[2], file=sys.stderr)
+        return 2
+    op = {"ls": "list", "cat": "read", "put": "write", "rm": "remove", "mv": "move"}.get(command, command)
+    request = {"op": op}
+    if args:
+        if target(args[0]) is None:
+            print("invalid", file=sys.stderr)
+            return EXIT["invalid"]
+        request.update(target(args[0]))
+    if command == "mv":
+        request["to"] = args[1]
+    if command == "put":
+        data = sys.stdin.buffer.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            print("too-large", file=sys.stderr)
+            return EXIT["too-large"]
+        request["data"] = base64.b64encode(data).decode()
+    answer = ask(request)
+    result = "unavailable" if answer.get("result") == "busy" else answer.get("result")  # refused, nothing done
+    if result != "ok":
+        word = result if result in EXIT else "unknown"
+        print(word, file=sys.stderr)
+        return EXIT[word]
+    if command == "ls":
+        for name, kind, size in answer.get("entries", ()):
+            print(f"d {name}" if kind == "d" else f"f {size} {name}")
+        if answer.get("truncated"):
+            print("truncated", file=sys.stderr)
+    elif command == "shares":
+        for number, wolt, path in answer.get("shares", ()):
+            print(f"@{number} {wolt} {path}")
+    elif command == "cat":
+        sys.stdout.buffer.write(base64.b64decode(answer.get("data", "")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

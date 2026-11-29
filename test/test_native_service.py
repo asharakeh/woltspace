@@ -1,4 +1,5 @@
 import asyncio
+import fcntl
 import socket
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -93,6 +94,52 @@ def test_protected_native_serve_refuses_reload_before_adopting_readiness_pipe(tm
     monkeypatch.setattr(gate, "readiness_pipe", lambda: pytest.fail("accepted readiness pipe with reload"))
     with pytest.raises(NativeStartRefused, match="requires the enrolled supervisor"):
         Supervisor(RuntimeLayout(tmp_path, tmp_path), reload=True).run()
+
+
+@pytest.mark.parametrize("after_admission", ["committed", "unavailable"])
+def test_native_first_use_is_durable_and_rechecked_before_broker(enrolled, monkeypatch, after_admission):
+    guard = service.import_admission
+    base = guard.RecoveryIdentity(enrolled.lodge_id, 0, "previous", "a" * 64, "b" * 64, ())
+    identity = guard.RecoveryIdentity(enrolled.lodge_id, 1, "import", "c" * 64, "d" * 64, ("aa" * 16,))
+    record = guard.MigrationRecord("committed", identity, base)
+    events = []
+    states = iter([guard.Admission.UNUSED, guard.Admission(after_admission)])
+    monkeypatch.setattr(service.native_start_guard, "required", lambda _: True)
+    monkeypatch.setattr(guard, "_read_record", lambda *_: record)
+    monkeypatch.setattr(service.native_import_storage, "observe", lambda *_: identity)
+    monkeypatch.setattr(service, "_stopped", lambda _config: True)
+
+    def admission(*_, **options):
+        assert options["observe_storage"]() == identity
+        events.append("lifetime-check")
+        return nullcontext(next(states))
+
+    def first_use(_authority, _root, observed, kind, stopped, observe, **options):
+        assert observed == identity and kind == "broker" and stopped() and observe() == identity
+        assert options["isolated"] is True
+        events.append("durable-first-use")
+
+    monkeypatch.setattr(guard, "startup_admission", admission)
+    monkeypatch.setattr(guard, "admit_first_use", first_use)
+    monkeypatch.setattr(service.broker_startup, "supervise", lambda *_, **__: events.append("broker") or 0)
+    result = service._run_enrolled(enrolled)
+    assert result == (0 if after_admission == "committed" else 1)
+    assert events == ["lifetime-check", "durable-first-use", "lifetime-check",
+                      *(["broker"] if after_admission == "committed" else [])]
+
+
+def test_stopped_check_reads_only_and_refuses_active_legacy_control_plane(enrolled, monkeypatch):
+    monkeypatch.setattr(service.broker_startup.dummy_broker, "SOCKET", enrolled.data_root / "absent-broker")
+    monkeypatch.setattr(service.broker_startup.protected_launcher, "PATH", enrolled.data_root / "absent-launcher")
+    assert service._stopped(enrolled)
+    platform = enrolled.managed_prefix / ".space" / "platform"
+    assert not platform.exists()
+    platform.mkdir(parents=True)
+    lock = platform / "control-plane.lock"
+    with lock.open("wb") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        assert not service._stopped(enrolled)
+    assert service._stopped(enrolled)
 
 
 @pytest.mark.parametrize("state", ["ready", "occupied", "exiting"])

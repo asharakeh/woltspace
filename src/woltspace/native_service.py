@@ -1,14 +1,17 @@
 """Root entry point for a supervised native protected lodge."""
 
+import fcntl
 import json
 import os
 import stat
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import (
     broker_startup,
     import_admission,
+    native_import_storage,
     native_service_config,
     native_start_guard,
     native_systemd,
@@ -86,6 +89,69 @@ def _seal_fresh(config):
         native_start_guard.seal(config.managed_prefix)
 
 
+def _stopped(config):
+    """Check the legacy control-plane lock without writing node-owned state."""
+    if any(os.path.lexists(path) for path in (
+        broker_startup.dummy_broker.SOCKET, broker_startup.protected_launcher.PATH,
+    )):
+        return False
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        directory = os.open(config.managed_prefix, flags)
+        stack.callback(os.close, directory)
+        try:
+            for component in (".space", "platform"):
+                directory = os.open(component, flags, dir_fd=directory)
+                stack.callback(os.close, directory)
+            lock = os.open("control-plane.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                           dir_fd=directory)
+            stack.callback(os.close, lock)
+        except FileNotFoundError:
+            return True
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def _run_enrolled(config):
+    if not native_start_guard.required(config.managed_prefix):
+        return 1
+    name = f"{config.lodge_id}.json"
+    with import_admission._host_directory(ADMISSION, exclusive=False) as fd:
+        record = import_admission._read_record(fd, name, config.lodge_id)
+    if record is None or not record.active.migrated:
+        return 1
+    identity = record.active
+
+    def observe():
+        return native_import_storage.observe(ADMISSION, config, identity)
+
+    def admission():
+        return import_admission.startup_admission(
+            ADMISSION, config.data_root, config.lodge_id, enrolled=True, isolated=True,
+            observe_storage=observe, wolts_dir=config.managed_prefix,
+        )
+
+    with admission() as state:
+        if state is import_admission.Admission.COMMITTED:
+            return broker_startup.supervise([], native=config, admitted=True)
+        if state is not import_admission.Admission.UNUSED:
+            return 1
+    import_admission.admit_first_use(
+        ADMISSION, config.data_root, identity, "broker", lambda: _stopped(config), observe,
+        isolated=True, wolts_dir=config.managed_prefix,
+    )
+    with admission() as state:
+        if state is import_admission.Admission.COMMITTED:
+            return broker_startup.supervise([], native=config, admitted=True)
+    return 1
+
+
 def run():
     if os.geteuid() != 0:
         return 1
@@ -97,6 +163,8 @@ def run():
         config = native_service_config.load()
         if not config.data_root.is_dir() or not config.managed_prefix.is_dir():
             return 1
+        if os.path.lexists(ADMISSION / f"{config.lodge_id}.json"):
+            return _run_enrolled(config)
         _seal_fresh(config)
         # Fresh protected lodges are eligible here. Installed migration evidence
         # is required before admitting any recorded migration generation.

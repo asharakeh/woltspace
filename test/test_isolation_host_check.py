@@ -41,7 +41,11 @@ def host_probes(monkeypatch):
     monkeypatch.setattr(host, "_mount_types", lambda: {Path("/"): "ext4"})
     monkeypatch.setattr(host, "_target_available", lambda *args: True)
     monkeypatch.setattr(host, "_install_root_check", lambda: host._check("install-root-trust", True, "fixture"))
+    monkeypatch.setattr(host.native_accounts, "available", lambda role: role not in unavailable)  # tested apart
     return users, groups
+
+
+unavailable = set()
 
 
 def test_install_root_check_refuses_existing_acl_and_reports_host_prerequisite(tmp_path, monkeypatch):
@@ -61,8 +65,8 @@ def test_install_root_check_refuses_existing_acl_and_reports_host_prerequisite(t
 
 def test_cli_checks_supported_host_even_with_feature_off(host_probes, monkeypatch, capsys):
     users, groups = host_probes
-    users.append(user("woltspace-broker", 990, 990))
-    groups.append(group("woltspace-broker", 990))
+    users.append(user("systemd-oom", 990, 990))  # fixed ids taken by others no longer matter
+    groups.append(group("systemd-oom", 990))
     monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "false")
     assert cli.main(["isolation-host-check", "--node-user", "node-test", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -72,9 +76,7 @@ def test_cli_checks_supported_host_even_with_feature_off(host_probes, monkeypatc
 
 
 def test_cli_refuses_incompatible_features_and_id_conflicts(host_probes, monkeypatch, capsys):
-    users, groups = host_probes
-    users.extend([user("woltspace-broker", 990, 990), user("other", 990, 990)])
-    groups.append(group("woltspace-worker", 12308))  # expected name at the wrong gid
+    monkeypatch.setattr(host.native_accounts, "available", lambda role: role not in {"service", "worker"})
     monkeypatch.setattr(host, "_landlock_abi", lambda: 5)
     monkeypatch.setattr(host, "_systemd", lambda: False)
     monkeypatch.setattr(host, "_runtime", lambda: (False, False))
@@ -83,7 +85,7 @@ def test_cli_refuses_incompatible_features_and_id_conflicts(host_probes, monkeyp
     report = json.loads(capsys.readouterr().out)
     assert not report["ok"]
     assert {row["name"] for row in report["checks"] if row["status"] == "fail"} == {
-        "landlock", "systemd", "system-python", "libseccomp", "identity-990", "identity-991", "node-admin-groups",
+        "landlock", "systemd", "system-python", "libseccomp", "account-service", "account-worker", "node-admin-groups",
     }
 
 
@@ -104,19 +106,22 @@ def test_targets_use_safe_existing_ancestor_and_longest_mount(tmp_path, monkeypa
 
     monkeypatch.setattr(host.broker_startup, "protected", verify)
     mounts = {Path("/"): "ext4", tmp_path: "nfs"}
-    assert not host._target_available(tmp_path / "missing" / "target", 0, None, mounts)
+    assert not host._target_available(tmp_path / "missing" / "target", (0, 0), None, mounts)
     assert checked == [tmp_path]
     mounts[tmp_path] = "tmpfs"
-    assert host._target_available(tmp_path / "missing" / "target", 0, None, mounts)
+    assert host._target_available(tmp_path / "missing" / "target", (0, 0), None, mounts)
+    assert host._target_available(tmp_path / "missing" / "target", None, None, mounts)  # absent: no owner yet
     target = tmp_path / "target"
     target.mkdir(mode=0o700)
     st = target.stat()
-    assert host._target_available(target, st.st_uid, 0o700, mounts) == (st.st_uid == st.st_gid)
-    assert not host._target_available(target, st.st_uid, 0o711, mounts)
+    assert host._target_available(target, (st.st_uid, st.st_gid), 0o700, mounts)  # the enrolled owner, own gid
+    assert not host._target_available(target, (st.st_uid, st.st_gid + 1), 0o700, mounts)
+    assert not host._target_available(target, None, 0o700, mounts)  # existing, but nothing is enrolled
+    assert not host._target_available(target, (st.st_uid, st.st_gid), 0o711, mounts)
     alias = tmp_path / "alias"
     alias.symlink_to(tmp_path / "nonexistent")
-    assert not host._target_available(alias, 0, None, mounts)
-    assert not host._target_available(alias / "target", 0, None, mounts)
+    assert not host._target_available(alias, (0, 0), None, mounts)
+    assert not host._target_available(alias / "target", (0, 0), None, mounts)
 
 
 def test_only_trusted_python_is_executed_in_a_clean_environment(tmp_path, monkeypatch):

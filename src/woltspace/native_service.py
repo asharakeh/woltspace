@@ -21,6 +21,9 @@ from . import (
 MODE = Path("/etc/woltspace/isolation-mode")
 ADMISSION = Path("/etc/woltspace/migration")
 ENABLED = b"WOLTSPACE_FEATURE_ISOLATION=true\n"
+# Enrolled service and worker identities have no consumers yet: the broker, launcher and fences still assume
+# the fixed Docker ids. Until they take config.service and config.worker, native startup refuses.
+ROLE_CONSUMERS = False
 DISABLED = b"WOLTSPACE_FEATURE_ISOLATION=false\n"
 
 
@@ -161,6 +164,8 @@ def run():
         for path in (Path(sys.executable), Path(__file__), Path(broker_startup.__file__)):
             broker_startup.protected(path)
         config = native_service_config.load()
+        if not ROLE_CONSUMERS:
+            return 1
         if not config.data_root.is_dir() or not config.managed_prefix.is_dir():
             return 1
         if os.path.lexists(ADMISSION / f"{config.lodge_id}.json"):

@@ -41,8 +41,8 @@ CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETGID 
 WantedBy=multi-user.target
 """.encode()
 
-USERS = b"""u woltspace-broker 990 \"Woltspace policy service\" /nonexistent
-u woltspace-worker 991 \"Woltspace worker\" /nonexistent
+USERS = b"""u woltspace-broker - \"Woltspace policy service\" /nonexistent
+u woltspace-worker - \"Woltspace worker\" /nonexistent
 u woltspace-node - \"Woltspace lodge service\" /var/lib/woltspace-node
 u woltspace-owner-bridge - \"Woltspace owner interface\" /nonexistent
 """
@@ -125,7 +125,12 @@ def _command(executable, *arguments):
 
 def install_native():
     """Install the one native service for an already prepared fresh lodge."""
-    from . import isolation_host_check, native_service, native_service_config
+    from . import (
+        isolation_host_check,
+        native_accounts,
+        native_service,
+        native_service_config,
+    )
 
     if os.geteuid() != 0:
         raise PermissionError("native service setup requires root")
@@ -133,7 +138,9 @@ def install_native():
         raise ValueError("native service host is unavailable")
     native_service_config.read_private_file(native_service_config.CONFIG, native_service_config.MAX_CONFIG)
     install_files()
-    _command(SYSUSERS, USERS_PATH)
+    native_accounts.prepare()  # durable intent while every name is absent, or an exact prior enrollment
+    _command(SYSUSERS, USERS_PATH)  # allocates by name: an existing 990 or 991 elsewhere is no obstacle
+    native_accounts.complete()  # pins exact uid and gid per role before anything is owned by them
     _command(TMPFILES, "--create", DIRS_PATH)
     native_service.enroll_fresh(native_service_config.load())
     _command(SYSTEMCTL, "daemon-reload")

@@ -59,9 +59,9 @@ phase=folders-create-cli
 request_id=af42af42af42af42af42af42af42af42
 create_ordinary() {
     docker exec --user node "$container" env -i \
-        PATH=/usr/bin:/bin HOME=/home/node WOLTSPACE_FEATURE_ISOLATION=true \
+        PATH=/workspace/woltspace/container/bin:/usr/local/bin:/usr/bin:/bin \
+        HOME=/home/node WOLTSPACE_FEATURE_ISOLATION=true \
         WOLTSPACE_DIR=/workspace/woltspace WOLTSPACE_WOLTS_DIR=/workspace/wolts \
-        /opt/woltspace/tools/woltspace/bin/python -I \
         /workspace/woltspace/container/bin/create-creature-wolt epsilon beaver --request "$request_id"
 }
 if pending=$(create_ordinary); then

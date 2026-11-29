@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Folder sharing · Woltspace</title>
+<link rel="stylesheet" href="./sharing.css">
+<script src="./sharing.js" defer></script>
+</head>
+<body>
+<header><div class="bar"><strong class="brand"><i aria-hidden="true"></i>Woltspace</strong><div class="account"><span>Owner settings</span><button id="end" hidden>End session</button></div></div></header>
+<main>
+<div class="heading"><div><h1>Folder sharing</h1><p>Choose which wolts can view your folders.</p></div></div>
+<p role="status" id="notice"></p>
+<section id="pairing" class="panel">
+<h2>Pair this browser</h2><p>Enter the one-time code from the local owner launcher.</p>
+<form id="pairForm" autocomplete="off"><label for="code">Pairing code</label><div class="controls"><input id="code" type="password" required autocomplete="off" spellcheck="false"><button class="primary">Pair browser</button></div></form>
+</section>
+<section class="panel" id="sourcePanel" hidden>
+<form id="sourceForm" autocomplete="off"><label for="source">Source wolt</label><div class="controls"><input id="source" required spellcheck="false" autocapitalize="none"><button>Show folders</button></div></form>
+</section>
+<section class="board" id="board" hidden><div class="boardhead"><div><h2>Shared folders</h2><p id="owner"></p></div><button class="primary" id="newShare">+ Share a folder</button></div><div id="rows"></div></section>
+<dialog id="dialog" aria-labelledby="title"><div class="dialoghead"><h2 id="title"></h2><button id="close" aria-label="Close">×</button></div><p id="context"></p>
+<form id="shareForm" autocomplete="off">
+<div id="pathField"><label for="path">Subfolder path</label><input id="path" required spellcheck="false" autocapitalize="none"><p class="hint">Relative to the source workspace.</p></div>
+<label for="recipient">Add a wolt</label><div class="controls"><input id="recipient" required spellcheck="false" autocapitalize="none" placeholder="Wolt name"><button class="primary">Share</button></div>
+<p class="hint">Read-only access starts at the next start or resume.</p>
+</form>
+<section id="viewers"><h3>Wolts with access</h3><div id="members"></div></section>
+<div id="confirm" hidden><p id="question"></p><div class="actions"><button id="cancelRemove">Cancel</button><button id="remove">Remove access</button></div></div>
+<p id="dialogNotice" role="status"></p>
+</dialog>
+</main></body></html>

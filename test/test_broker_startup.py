@@ -109,7 +109,7 @@ def test_actual_core_action_and_executable(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("mode", ["stop", "interrupt", "lost", "node-exit", "missing-ready", "bad-ready",
-    "startup-stop", "early-loss", "ready-timeout", "kill", "cleanup-failure", "resume", "telegram"])
+    "startup-stop", "early-loss", "ready-timeout", "kill", "cleanup-failure", "resume", "telegram", "owner", "owner-fail"])
 def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mode):
     events, children, handlers = [], [], {}
     if mode == "telegram":
@@ -143,6 +143,8 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
             assert kw["close_fds"] and kw["cwd"] == "/"
             assert kw["user"] == kw["group"] == 990 and kw["extra_groups"] == []
             assert (argv[-1] == "telegram") == (mode == "telegram")
+            owner = mode.startswith("owner")
+            assert (argv[-1] == "owner=5,6,7,12301,12302", kw["pass_fds"]) == ((True, (5, 6, 7)) if owner else (False, ()))
             if mode == "early-loss":
                 child.returncode = 7
         if child.role == "node":
@@ -165,6 +167,21 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
     monkeypatch.setattr(dummy_broker, "SOCKET", tmp_path / "run" / "admin.sock")
     monkeypatch.setattr(boot, "prepare_policy", lambda: dummy_broker.SOCKET.parent.mkdir() or dummy_broker.SOCKET.touch())
     monkeypatch.setattr(boot, "prepare_folders", lambda: [])  # no private folder volume in this lodge
+    owners = SimpleNamespace(broker_fds=lambda: (5, 6, 7), broker_option=lambda: "owner=5,6,7,12301,12302",
+                             control=SimpleNamespace(close=lambda: events.append(("control", "closed"))))
+    owner_mode = mode.startswith("owner")
+    monkeypatch.setattr(boot.owner_startup, "read_config", lambda: (12301, 12302, 8123) if owner_mode else None)
+    monkeypatch.setattr(boot.owner_startup, "reserve", lambda *settings, **kw: events.append(("reserve", len(children), *settings)) or owners)
+    monkeypatch.setattr(boot.owner_startup, "release", lambda reservation: events.append(("release", reservation is owners)))
+    monkeypatch.setattr(boot.owner_startup, "announce", lambda reservation: events.append(("announce", len(children))))
+
+    def bridge(reservation):
+        assert reservation is owners and [c.role for c in children] == ["broker", "launcher"]  # before node
+        if mode == "owner-fail":
+            return None
+        events.append(("bridge", "started"))
+        return Child("bridge")
+    monkeypatch.setattr(boot.owner_startup, "start_bridge", bridge)
     monkeypatch.setattr(boot.subprocess, "Popen", spawn)
     def handler(sig, fn):
         old = handlers.get(sig, signal.SIG_DFL)
@@ -188,8 +205,18 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
             boot.supervise(["dummy-node"])
     else:
         result = boot.supervise(["dummy-node"])
-        assert result == (0 if mode in {"stop", "interrupt", "kill", "resume", "telegram"} else 9 if mode == "node-exit" else 1)
-    assert len(children) == (1 if mode in {"missing-ready", "bad-ready", "startup-stop", "early-loss", "ready-timeout"} else 3)
+        assert result == (0 if mode in {"stop", "interrupt", "kill", "resume", "telegram", "owner"} else 9 if mode == "node-exit" else 1)
+    assert len(children) == (1 if mode in {"missing-ready", "bad-ready", "startup-stop", "early-loss", "ready-timeout"}
+                             else 2 if mode == "owner-fail" else 3)
+    if owner_mode:  # reserved before any child; released after every child ended, also when the bridge fails
+        assert ("reserve", 0, 12301, 12302, 8123) in events and ("release", True) in events
+        assert events.index(("release", True)) > max(i for i, e in enumerate(events) if e[1] in {"wait", "kill"})
+    if owner_mode:  # pairing ends first on any exit, before a child is stopped
+        assert events.index(("control", "closed")) < min(i for i, e in enumerate(events) if e[1] in {"term", "wait", "kill"})
+    assert (("announce", 2) in events) == (mode == "owner")  # only after the bridge reported ready, before node
+    if mode == "owner":
+        assert events.index(("announce", 2)) < events.index(("node", "wait"))
+        assert events.index(("node", "wait")) < events.index(("bridge", "wait")) < events.index(("broker", "wait"))
     assert all(child.returncode is not None for child in children)
     assert ((dummy_broker.SOCKET.with_name(dummy_broker.EFFECT), 990, 1000) in events) == (mode == "telegram")
     if len(children) == 3 and mode != "cleanup-failure":
@@ -223,11 +250,12 @@ def test_native_node_spawns_as_the_enrolled_account_with_the_flag(monkeypatch):
         boot._native_node(native, 99)
 
 
-@pytest.mark.parametrize(("frame", "clean_exit", "notified"), [
-    (b"listening\n", False, True), (b"listening\n", True, True), (b"other\n", False, False), (b"", False, False),
+@pytest.mark.parametrize(("frame", "clean_exit", "notified", "bridge_dead"), [
+    (b"listening\n", False, True, False), (b"listening\n", True, True, False),
+    (b"other\n", False, False, False), (b"", False, False, False), (b"listening\n", False, False, True),
 ])
 def test_native_supervisor_notifies_only_after_the_node_readiness_frame(
-    tmp_path, monkeypatch, frame, clean_exit, notified,
+    tmp_path, monkeypatch, frame, clean_exit, notified, bridge_dead,
 ):
     events = []
     writers = []
@@ -258,8 +286,22 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(
 
     def node(_config, fd):
         writers.append(fd)
+        events.append("node")
         os.write(fd, frame)
         return native_child
+
+    owners = SimpleNamespace(broker_fds=lambda: (5, 6, 7), broker_option=lambda: "owner=5,6,7,1100,1101",
+                             control=SimpleNamespace(close=lambda: events.append("pairing-closed")))
+
+    def reserve(*settings, bridge_gid):
+        events.append(("reserve", *settings, bridge_gid))
+        return owners
+
+    def bridge(reservation):
+        events.append("bridge")
+        child = Child()
+        child.returncode = 1 if bridge_dead else None  # died before the node bound: never READY
+        return child
 
     def notify():
         events.append("ready")
@@ -281,9 +323,15 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(
     monkeypatch.setattr(boot, "_native_node", node)
     monkeypatch.setattr(boot, "_notify_ready", notify)
     monkeypatch.setattr(boot.time, "sleep", stop)
-    result = boot.supervise([], native=SimpleNamespace(node=SimpleNamespace(uid=980)), admitted=True)
-    assert result == (0 if notified and not clean_exit else 1)
-    assert events == (["ready"] if notified else [])
+    monkeypatch.setattr(boot.owner_startup, "reserve", reserve)  # the isolation flag alone brings the owner page
+    monkeypatch.setattr(boot.owner_startup, "start_bridge", bridge)
+    monkeypatch.setattr(boot.owner_startup, "announce", lambda reservation: events.append("pairing-open"))
+    monkeypatch.setattr(boot.owner_startup, "release", lambda reservation: events.append("released"))
+    native = SimpleNamespace(node=SimpleNamespace(uid=980), operator=SimpleNamespace(uid=1100),
+                             bridge=SimpleNamespace(uid=1101, gid=1102), owner_port=882)
+    assert boot.supervise([], native=native, admitted=True) == (0 if notified and not clean_exit else 1)
+    assert events == [("reserve", 1100, 1101, 882, 1102), "bridge", "pairing-open", "node", *(["ready"] if notified else []),
+                      "pairing-closed", "released"]
 
 
 @pytest.mark.parametrize("abstract", [False, True])

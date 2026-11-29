@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import dummy_broker, protected_launcher
+from . import dummy_broker, owner_startup, protected_launcher
 
 SERVICE = 990
 CONFIG = Path("/etc/woltspace/broker-dummy")
@@ -179,6 +179,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
 
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
     created = served = False
+    owners = node = bridge = None
     try:
         fresh_store()
         created = True
@@ -192,14 +193,21 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             folders = prepare_folders(require_mount=False)
             if not folders:
                 return 1
+        # Docker: opt-in by its own file. Native: the enrolled operator, bridge and port, with the isolation flag.
+        settings = (owner_startup.read_config() if native is None
+                    else (native.operator.uid, native.bridge.uid, native.owner_port))
+        if settings is not None:
+            owners = owner_startup.reserve(*settings, bridge_gid=native.bridge.gid if native is not None else None)
+        owner_fds = owners.broker_fds() if owners else ()
 
         broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(STORE),
                                    str(dummy_broker.POLICY_DIR), str(dummy_broker.SOCKET),
                                    *(["telegram"] if telegram else []), *folders,
-                                   *([f"node={native.node.uid}"] if native is not None else [])],
+                                   *([f"node={native.node.uid}"] if native is not None else []),
+                                   *([owners.broker_option()] if owners else [])],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/",
             user=SERVICE, group=SERVICE, extra_groups=[],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, pass_fds=owner_fds)
         children.append(broker)
         ready = _ready(broker, lambda: stopping)
         if not ready or json.loads(ready) != {"result": "accepted"}:
@@ -212,6 +220,12 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
         children.append(launcher)
         if _ready(launcher, lambda: stopping) != b"accepted\n":
             return 1
+        if owners:
+            bridge = owner_startup.start_bridge(owners)  # None unless it reported ready in time
+            if bridge is None:
+                return 1
+            children.append(bridge)
+            owner_startup.announce(owners)  # only now may the broker issue or redeem a code
         node_env = os.environ.copy()
         node_env.pop("WOLTSPACE_BROKER_TELEGRAM", None)
         if telegram:
@@ -231,8 +245,8 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
                     children.append(node)
                 finally:
                     os.close(write_fd)
-                ready = _ready(node, lambda: stopping or broker.poll() is not None or launcher.poll() is not None,
-                               stream=reader, timeout=NATIVE_READY_SECONDS)
+                ready = _ready(node, lambda: stopping or any(child.poll() is not None for child in children[:-1]),
+                               stream=reader, timeout=NATIVE_READY_SECONDS)  # broker, launcher, bridge all alive
             if ready != READY_FRAME:
                 return 0 if stopping else 1
             _notify_ready()
@@ -242,14 +256,16 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             return 0
         return 1 if node.returncode is None or (native is not None and node.returncode == 0) else node.returncode
     finally:
-        # Reverse creation order: preserve node's connector drain before stopping its broker.
         cleanup_failed = False
+        if owners:  # any exit, the bridge's included, ends pairing in the broker before anything else stops
+            owners.control.close()
+        # Reverse creation order: preserve node's connector drain before stopping its broker.
         for child in reversed(children):
             try:
                 if child.poll() is None:
                     child.terminate()
                     try:
-                        child.wait(timeout=DRAIN_SECONDS if child is children[-1] and len(children) == 3 else BROKER_SECONDS)
+                        child.wait(timeout=DRAIN_SECONDS if child is node else BROKER_SECONDS)
                     except subprocess.TimeoutExpired:
                         child.kill()
                 child.wait(timeout=BROKER_SECONDS)
@@ -257,6 +273,11 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
                 cleanup_failed = True  # still attempt the other owned child; never claim successful cleanup
             if child.stdout:
                 child.stdout.close()
+        if owners:
+            try:
+                owner_startup.release(owners)  # its listeners and channel, and only the names it created
+            except OSError:
+                cleanup_failed = True
         if created:
             try:
                 STORE.unlink(missing_ok=True)

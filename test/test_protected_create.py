@@ -580,3 +580,35 @@ def test_named_first_boot_does_not_enroll_or_provision(lodge, monkeypatch, capsy
     with sqlite3.connect(lodge.store / "registry.db") as db:
         assert db.execute("SELECT id FROM principals").fetchall() == []
     assert folder_ids(lodge) == [] and not list(lodge.folders.iterdir())
+
+
+@pytest.mark.parametrize("lodge", [True], indirect=True)
+def test_owner_folder_status_over_admin_socket(lodge, monkeypatch, capsys):
+    alpha = owner(op="enroll", wolt="alpha")["id"]
+    recipient = "b" * 40
+    owner(op="enroll", wolt=recipient)
+    status = {"op": "folder-status", "wolt": "alpha"}
+    assert owner(**{**status, "wolt": "unknown"}) == {"result": "unknown-wolt"}
+    assert owner(**status) == {"result": "ok", "provisioned": False, "grants": []}
+    assert owner(**status, path="notes") == {"result": "invalid"}
+    assert ordinary(**status) == {"result": "denied"}
+    with monkeypatch.context() as non_owner:
+        non_owner.setattr(broker, "ADMIN_UID", os.getuid() + 1)
+        assert owner(**status) == {"result": "denied"}
+
+    assert owner(op="provision", wolt="alpha") == {"result": "ok", "id": alpha}
+    paths = [f"{index:02d}" + "x" * 62 + "/" + "y" * 63 for index in range(broker.OUTGOING + 1)]
+    for path in paths:
+        (lodge.folders / alpha / path).mkdir(parents=True)
+    for path in paths[:-1]:
+        assert owner(op="share", wolt="alpha", path=path, to=recipient)["result"] == "ok"
+    assert owner(op="share", wolt="alpha", path=paths[-1], to=recipient)["result"] == "full"
+    assert broker.admin(["folders", "alpha"]) == 0
+    reply = {"result": "ok", "provisioned": True,
+             "grants": [{"path": path, "to": recipient} for path in paths[:-1]]}
+    raw = capsys.readouterr().out
+    assert json.loads(raw) == reply and len(raw.encode()) < broker.MAX_REPLY
+    assert owner(op="unshare", wolt="alpha", path=paths[0], to=recipient)["result"] == "ok"
+    assert owner(**status) == {**reply, "grants": reply["grants"][1:]}
+    assert owner(op="retire", wolt=recipient)["result"] == "ok"
+    assert owner(**status) == {**reply, "grants": []}

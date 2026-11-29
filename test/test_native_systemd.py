@@ -67,3 +67,11 @@ def test_install_enrolls_before_enabling_and_starts_only_when_chosen(monkeypatch
     assert events == [("files",), (setup.SYSUSERS, setup.USERS_PATH), (setup.TMPFILES, "--create", setup.DIRS_PATH),
                       ("enrolled",), (setup.SYSTEMCTL, "daemon-reload"), (setup.SYSTEMCTL, "enable", setup.UNIT_NAME),
                       *([(setup.SYSTEMCTL, "start", setup.UNIT_NAME)] if enabled else [])]
+
+
+def test_the_start_timeout_covers_every_bounded_startup_step():
+    from woltspace import broker_startup, owner_startup
+
+    timeout = int(next(line for line in setup.UNIT.decode().splitlines() if line.startswith("TimeoutStartSec="))[16:])
+    steps = 2 * broker_startup.READY_SECONDS + owner_startup.READY_SECONDS + broker_startup.NATIVE_READY_SECONDS
+    assert timeout > steps + 10  # broker, launcher, bridge and node readiness, plus room for setup and the bind proof

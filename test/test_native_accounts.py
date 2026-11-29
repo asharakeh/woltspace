@@ -29,6 +29,7 @@ class Host:
         monkeypatch.setattr(accounts, "ENROLLMENT", tmp_path / "accounts.json")
         monkeypatch.setattr(accounts.pwd, "getpwnam", lambda name: self.user(lambda p: p.pw_name == name))
         monkeypatch.setattr(accounts.pwd, "getpwuid", lambda uid: self.user(lambda p: p.pw_uid == uid))
+        self.nss_groups = {}
         monkeypatch.setattr(accounts.grp, "getgrnam", lambda name: self.grp(lambda g: g.gr_name == name))
         monkeypatch.setattr(accounts.grp, "getgrgid", lambda gid: self.grp(lambda g: g.gr_gid == gid))
         monkeypatch.setattr(accounts.os, "getgrouplist", lambda name, gid: [gid, *self.extra_groups.get(name, [])])
@@ -52,7 +53,7 @@ class Host:
         raise KeyError
 
     def grp(self, match):
-        for line in self.group.read_text().splitlines():
+        for line in [*self.nss_groups.values(), *self.group.read_text().splitlines()]:  # NSS overrides win
             name, _, gid, members = line.split(":")
             entry = SimpleNamespace(gr_name=name, gr_gid=int(gid), gr_mem=[m for m in members.split(",") if m])
             if match(entry):
@@ -101,7 +102,7 @@ def test_a_fresh_install_pins_allocated_ids_even_where_990_and_991_are_taken(hos
     accounts.complete()
     assert accounts.ENROLLMENT.read_bytes() == before and accounts.load() == enrolled
     assert all(accounts.available(role) for role in ROLES)
-    assert not accounts.ENROLLMENT.with_name(".accounts.json.tmp").exists()
+    assert sorted(p.name for p in accounts.ENROLLMENT.parent.iterdir() if p.name.startswith(".accounts")) == []
 
 
 @pytest.mark.parametrize("pending", [False, True])
@@ -117,6 +118,7 @@ def test_an_existing_name_is_never_adopted(host, pending):
 
 
 @pytest.mark.parametrize("drift", ["uid", "gid", "shell", "home-nss", "second-name", "supplementary", "group-member",
+                                   "primary-group-user",
                                    "group-gid", "nss-only", "file-only", "shared-role-id", "vanished"])
 def test_any_drift_after_enrollment_refuses_use(host, drift):
     accounts.prepare()
@@ -135,6 +137,8 @@ def test_any_drift_after_enrollment_refuses_use(host, drift):
         host.passwd.write_text(host.passwd.read_text() + "intruder:x:61200:61200::/:/usr/sbin/nologin\n")
     elif drift == "supplementary":
         host.extra_groups[service] = [27]
+    elif drift == "primary-group-user":  # another local login whose primary group is the service group
+        host.passwd.write_text(host.passwd.read_text() + "alice:x:1500:61200::/home/alice:/bin/bash\n")
     elif drift == "group-member":
         host.edit(service, 3, "alice", table="group")
     elif drift == "group-gid":
@@ -176,13 +180,34 @@ def test_completion_needs_its_recorded_intent_and_every_role(host):
     assert not accounts.ENROLLMENT.exists()
 
 
-@pytest.mark.parametrize("source", ["directory-service", "group-only"])
+@pytest.mark.parametrize("source", ["directory-service", "group-only", "directory-group"])
 def test_a_name_known_to_only_one_source_is_not_absent_on_a_fresh_host(host, source):
     service = ROLES["service"]
     if source == "directory-service":
         host.nss_only[service] = f"{service}:x:5000:5000::/:/usr/sbin/nologin"  # e.g. an LDAP account
-    else:
+    elif source == "group-only":
         host.group.write_text(host.group.read_text() + f"{service}:x:5000:\n")
+    else:
+        host.nss_groups[service] = f"{service}:x:5000:"  # a directory-service group with the service name
     with pytest.raises(ValueError):
         accounts.prepare()
     assert not accounts.ENROLLMENT.exists() and not accounts.available("service")
+
+
+def test_an_interrupted_publication_never_blocks_the_retry(host, monkeypatch):
+    accounts.prepare()
+    host.sysusers()
+    real = accounts.os.replace
+
+    def crash(*args):
+        raise KeyboardInterrupt  # the installer dies between writing the new record and publishing it
+
+    monkeypatch.setattr(accounts.os, "replace", crash)
+    with pytest.raises(KeyboardInterrupt):
+        accounts.complete()
+    for stray in (".accounts-stray", ".accounts.json.tmp"):  # what a SIGKILL leaves, under any temporary name
+        (accounts.ENROLLMENT.parent / stray).write_text("left by a hard crash")
+    assert record()["state"] == "pending"
+    monkeypatch.setattr(accounts.os, "replace", real)
+    accounts.complete()  # the retry publishes; strays never block it
+    assert record()["state"] == "enrolled" and accounts.load()["service"] == accounts.Account(61200, 61200)

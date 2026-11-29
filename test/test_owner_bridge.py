@@ -11,6 +11,7 @@ import sqlite3
 import struct
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -199,3 +200,70 @@ def test_connections_are_bounded(lodge):
         for conn in held:
             conn.close()
     assert call(lodge, "GET", "/sharing.css")[0] == 200
+
+
+def raw(lodge, head, body=b""):
+    with socket.create_connection(("127.0.0.1", lodge.port), timeout=10) as conn:
+        conn.sendall(head.format(port=lodge.port).replace("\n", "\r\n").encode("latin-1") + b"\r\n" + body)
+        return conn.makefile("rb").read()
+
+
+START = "POST /pair HTTP/1.1\nHost: 127.0.0.1:{port}\nOrigin: http://127.0.0.1:{port}\nContent-Type: application/json\n"
+
+
+@pytest.mark.parametrize("extra, status", [
+    ("Host: 127.0.0.1:{port}\nContent-Length: 2\n", 403), ("Origin: http://127.0.0.1:{port}\nContent-Length: 2\n", 403),
+    ("Content-Length: 2\nContent-Length: 2\n", 403), ("Content-Type: application/json\nContent-Length: 2\n", 403),
+    ("Authorization: Bearer x\nAuthorization: Bearer y\nContent-Length: 2\n", 403),
+    ("Sec-Fetch-Site: same-origin\nSec-Fetch-Site: same-origin\nContent-Length: 2\n", 403),
+    ("Transfer-Encoding: chunked\nContent-Length: 2\n", 413), ("Transfer-Encoding: identity\nContent-Length: 2\n", 413),
+    ("Content-Length: \u00b2\n", 413), ("Content-Length: +2\n", 413), ("Content-Length: 2 \n", 413),
+    ("Content-Length: 00002\n", 413), ("Content-Length: 99999999999999999999\n", 413)])
+def test_ambiguous_framing_or_authority_is_refused_before_the_broker(lodge, extra, status):
+    reply = raw(lodge, START + extra, b"{}")
+    assert reply.startswith(f"HTTP/1.1 {status}".encode()) and reply.endswith(b"}") and lodge.seen == []
+
+
+def test_every_connection_has_one_request_and_an_absolute_deadline(lodge, monkeypatch):
+    assert b"Connection: close" in raw(lodge, "GET /sharing.css HTTP/1.1\nHost: 127.0.0.1:{port}\n")
+    with socket.create_connection(("127.0.0.1", lodge.port), timeout=10) as conn:  # two pipelined: one answer
+        conn.sendall(f"GET /sharing.css HTTP/1.1\r\nHost: 127.0.0.1:{lodge.port}\r\n\r\n".encode() * 2)
+        assert conn.makefile("rb").read().count(b"HTTP/1.1 200") == 1
+    monkeypatch.setattr(owner_bridge, "DEADLINE", 0.5)
+    started = time.monotonic()
+    with socket.create_connection(("127.0.0.1", lodge.port), timeout=10) as conn:
+        for _ in range(30):  # a byte at a time, each well inside the per-read timeout
+            try:
+                conn.sendall(b"G")
+            except OSError:
+                break
+            time.sleep(0.1)
+        conn.settimeout(10)
+        try:
+            assert conn.recv(64) == b""  # closed by the bridge, with nothing written
+        except ConnectionResetError:
+            pass  # or reset: either way the slot is free
+    assert time.monotonic() - started < 2.5  # cut at the deadline, not after 30 slow bytes
+
+
+GOOD_STATUS = {"result": "ok", "provisioned": True, "grants": [{"path": "notes", "to": "beta"}]}
+
+
+@pytest.mark.parametrize("route, body, reply", [
+    ("/pair", {"code": "c"}, {"result": 5}), ("/pair", {"code": "c"}, {"result": ["denied"]}),
+    ("/pair", {"code": "c"}, {"result": "ok", "token": 5}), ("/pair", {"code": "c"}, {"result": "ok", "token": "<b>"}),
+    ("/folder-status", {"wolt": "alpha"}, {**GOOD_STATUS, "provisioned": "yes"}),
+    ("/folder-status", {"wolt": "alpha"}, {**GOOD_STATUS, "grants": {"path": "notes"}}),
+    ("/folder-status", {"wolt": "alpha"}, {**GOOD_STATUS, "grants": [{"path": "notes", "to": "beta", "id": "p-1"}]}),
+    ("/folder-status", {"wolt": "alpha"}, {**GOOD_STATUS, "grants": [{"path": {"x": 1}, "to": "beta"}]}),
+    ("/folder-status", {"wolt": "alpha"}, {**GOOD_STATUS, "grants": [{"path": "../x", "to": "beta"}]}),
+    ("/folder-status", {"wolt": "alpha"}, {**GOOD_STATUS, "grants": [{"path": "notes", "to": "<img>"}]}),
+    ("/folder-status", {"wolt": "alpha"}, {**GOOD_STATUS, "grants": [{"path": "notes", "to": "beta"}] * 17})])
+def test_malformed_broker_replies_get_the_fixed_unavailable(lodge, monkeypatch, route, body, reply):
+    monkeypatch.setattr(broker, "call", lambda request, path: reply)
+    assert post(lodge, route, body, "a" * 64) == (503, {"result": "unavailable"})
+
+
+def test_a_good_reply_is_rebuilt_field_by_field(lodge, monkeypatch):
+    monkeypatch.setattr(broker, "call", lambda request, path: {**GOOD_STATUS, "id": "p-" + "a" * 32, "extra": [1]})
+    assert post(lodge, "/folder-status", {"wolt": "alpha"}, "a" * 64) == (200, GOOD_STATUS)

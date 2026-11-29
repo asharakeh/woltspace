@@ -19,12 +19,28 @@ GRANT = ("wolt", "path", "to")
 ROUTES = {"/pair": ("pair-redeem", ("code",)), "/folder-status": ("folder-status", ("wolt",)),
           "/share": ("share", GRANT), "/unshare": ("unshare", GRANT), "/pair-end": ("pair-end", ())}
 RESULTS = {"unknown-wolt": 404, "not-provisioned": 409, "missing": 404, "invalid": 400, "full": 409}
-BEARER = re.compile(r"Bearer ([0-9a-f]{64})")
-MAX_BODY, CONNECTIONS = 1024, 8
+BEARER, TOKEN, LENGTH = re.compile(r"Bearer ([0-9a-f]{64})"), re.compile(r"[0-9a-f]{64}"), re.compile(r"[0-9]{1,4}")
+SINGLE = ("Host", "Origin", "Authorization", "Content-Length", "Content-Type", "Sec-Fetch-Site")
+MAX_BODY, CONNECTIONS, DEADLINE = 1024, 8, 10  # DEADLINE: seconds a connection may live, whatever it does
 HEADERS = {"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self';"
                                       " base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'",
            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
            "Cross-Origin-Resource-Policy": "same-origin", "Cross-Origin-Opener-Policy": "same-origin"}
+
+
+def project(op, reply):
+    """A fresh, typed copy of exactly what the page needs, or None: no stable id or other field passes."""
+    if op == "pair-redeem":
+        token = reply.get("token")
+        return {"result": "ok", "token": token} if isinstance(token, str) and TOKEN.fullmatch(token) else None
+    if op != "folder-status":
+        return {"result": "ok"}
+    grants, provisioned = reply.get("grants"), reply.get("provisioned")
+    if (type(provisioned) is not bool or not isinstance(grants, list) or len(grants) > dummy_broker.OUTGOING
+            or not all(isinstance(g, dict) and g.keys() == {"path", "to"} and dummy_broker.valid_path(g["path"])
+                       and isinstance(g["to"], str) and dummy_broker.NAME.fullmatch(g["to"]) for g in grants)):
+        return None
+    return {"result": "ok", "provisioned": provisioned, "grants": [{"path": g["path"], "to": g["to"]} for g in grants]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,14 +58,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         for name, value in {**HEADERS, "Content-Type": kind, "Content-Length": str(len(data))}.items():
             self.send_header(name, value)
-        if status >= 400:
-            self.send_header("Connection", "close")
-            self.close_connection = True
+        self.send_header("Connection", "close")  # one request per connection: finite work for every slot
+        self.close_connection = True
         self.end_headers()
         self.wfile.write(data)
 
-    def local(self):  # the exact listener authority, never a name another process could resolve
-        return self.headers.get("Host") == self.server.authority
+    def local(self):  # one exact listener authority; no repeated authority, framing or bearer header at all
+        return (all(len(self.headers.get_all(name, [])) <= 1 for name in SINGLE)
+                and self.headers.get("Host") == self.server.authority)
 
     def do_GET(self):
         if not self.local():
@@ -67,8 +83,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"result": "invalid"})
         op, fields = ROUTES[self.path]
         length = self.headers.get("Content-Length", "")
-        if not length.isdigit() or int(length) > MAX_BODY:
-            return self.reply(413, {"result": "invalid"})
+        if "Transfer-Encoding" in self.headers or not LENGTH.fullmatch(length) or int(length) > MAX_BODY:
+            return self.reply(413, {"result": "invalid"})  # one bounded ASCII length, never chunked
         try:
             body = json.loads(self.rfile.read(int(length)))
         except ValueError:
@@ -89,12 +105,12 @@ class Handler(BaseHTTPRequestHandler):
         result = reply.get("result")
         if result == "denied":
             return self.reply(403, {"result": "denied"})
-        if result in RESULTS:
+        if isinstance(result, str) and result in RESULTS:
             return self.reply(RESULTS[result], {"result": result})
-        shape = {"pair-redeem": {"result", "token"}, "folder-status": {"result", "provisioned", "grants"}}
-        if result != "ok" or not shape.get(op, {"result"}) <= reply.keys():
+        body = project(op, reply) if result == "ok" else None
+        if body is None:
             return self.reply(503, {"result": "busy" if result == "suppressed" else "unavailable"})
-        self.reply(200, {key: reply[key] for key in shape.get(op, {"result"})})  # e.g. no stable ids
+        self.reply(200, body)
 
     def do_PUT(self):
         self.reply(405, {"result": "invalid"})
@@ -123,10 +139,20 @@ class Bridge(ThreadingHTTPServer):
         super().process_request(request, client_address)
 
     def process_request_thread(self, request, client_address):
+        timer = threading.Timer(DEADLINE, _cut, (request,))  # absolute: slow bytes cannot extend it
+        timer.start()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            timer.cancel()
             self.slots.release()
+
+
+def _cut(connection):
+    try:
+        connection.shutdown(socket.SHUT_RDWR)  # the handler's next read or write ends, and its slot frees
+    except OSError:
+        pass
 
 
 def serve(listener: socket.socket, owner_socket: Path) -> None:

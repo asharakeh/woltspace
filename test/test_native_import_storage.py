@@ -47,6 +47,8 @@ def test_startup_witness_binds_installed_roots_and_allows_in_place_edits(tmp_pat
     storage.commit_installed(authority, config, identity, lambda: True, lambda: identity)
     assert sealed == [prefix]
     (workspace / "edit").write_text("retained local data")
+    workspace.chmod(0o750)
+    prefix.chmod(0o710)
     registry.write_text("ordinary in-place database changes")
     assert storage.observe(authority, config, identity) == identity
     registry.rename(policy / "previous")

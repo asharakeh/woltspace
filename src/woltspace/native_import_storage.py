@@ -27,7 +27,10 @@ def _anchor(path, *, directory=True, owner=None, mode=None):
     if (not kind(info.st_mode) or (not directory and info.st_nlink != 1)
             or (owner is not None and owner != account) or (mode is not None and mode != permissions)):
         raise ValueError("native imported storage is unavailable")
-    return (info.st_dev, info.st_ino, *account, permissions)
+    anchored = (info.st_dev, info.st_ino, *account)
+    if mode is not None or (owner is None and account == (0, 0)):
+        return (*anchored, permissions)
+    return anchored
 
 
 def _witness(config, identity):

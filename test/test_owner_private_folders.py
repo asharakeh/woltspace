@@ -382,7 +382,7 @@ def test_ended_or_foreign_bindings_are_refused(lodge):
 
 
 def test_a_failed_replace_keeps_the_old_bytes_and_no_temporary(lodge, folders, monkeypatch):
-    _, ids, launch = lodge
+    b, ids, launch = lodge
     a = launch("alpha")
     assert a.put("note", b"old\n") == "ok"
     real = os.rename
@@ -398,7 +398,12 @@ def test_a_failed_replace_keeps_the_old_bytes_and_no_temporary(lodge, folders, m
     assert a.cat("note") == b"old\n"
     assert [p.name for p in (folders / ids["alpha"]).iterdir()] == ["note"]
     (folders / ids["alpha"] / ".tmp-deadbeefdeadbeef").write_bytes(b"crash")
-    broker.FolderStore(folders)  # a restart removes crash leftovers
+    foreign = folders / ids["beta"] / ".tmp-deadbeefdeadbeef"
+    foreign.parent.mkdir(mode=0o700)
+    foreign.write_bytes(b"unrelated")
+    restarted = broker.Broker(b.policy_dir, folders=folders)
+    assert admin(restarted, "provision", "beta") == {"result": "unavailable"}
+    assert foreign.read_bytes() == b"unrelated"
     assert [p.name for p in (folders / ids["alpha"]).iterdir()] == ["note"]
 
 

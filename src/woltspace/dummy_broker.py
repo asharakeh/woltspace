@@ -310,10 +310,21 @@ class FolderStore:
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
             os.close(self.fd)
             raise ValueError("unsafe private folder store")
-        for root, _, files, fd in os.fwalk(dir_fd=self.fd):  # a crash can leave a temporary file
-            for name in files:
-                if name.startswith(".tmp-"):
-                    os.unlink(name, dir_fd=fd)
+
+    def clean_temporary(self, pid: str) -> None:
+        try:
+            root = self._open(pid, ())
+        except OSError:
+            return  # readiness claims will refuse missing or unsafe roots
+        try:
+            info = os.fstat(root)
+            if info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
+                for _, _, files, fd in os.fwalk(dir_fd=root):
+                    for name in files:
+                        if name.startswith(".tmp-"):
+                            os.unlink(name, dir_fd=fd)
+        finally:
+            os.close(root)
 
     def _open(self, pid: str, parts) -> int:
         fd = os.open(pid, self.DIR, dir_fd=self.fd)
@@ -327,12 +338,24 @@ class FolderStore:
             raise
         return fd
 
-    def provision(self, pid: str) -> None:
+    def ensure(self, pid: str, has_row: bool) -> None:
+        if not has_row:
+            try:
+                os.mkdir(pid, 0o700, dir_fd=self.fd)
+            except FileExistsError:
+                pass  # a rolled-back transaction may have left an empty directory
+        fd = self._open(pid, ())
         try:
-            os.mkdir(pid, 0o700, dir_fd=self.fd)
-        except FileExistsError:
-            pass
-        os.close(self._open(pid, ()))
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise OSError("unsafe private folder")
+            if not has_row:
+                if os.listdir(fd):
+                    raise OSError("unregistered private folder is occupied")
+                os.fsync(fd)
+                os.fsync(self.fd)
+        finally:
+            os.close(fd)
 
     def is_dir(self, pid: str, path: str) -> bool:
         try:
@@ -473,13 +496,22 @@ class FolderStore:
             os.close(parent)
 
 
+def ensure_folder(db, pid: str, store: FolderStore) -> None:
+    has_row = db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone() is not None
+    store.ensure(pid, has_row)
+    if not has_row:
+        db.execute("INSERT INTO folders VALUES (?)", (pid,))
+
+
 def folder_mutation(db, op: str, pid: str, to: str, path: str, store: "FolderStore | None" = None) -> tuple:
     """Folder policy by stable id; names were resolved now, at administration time."""
     if store is None:
         return audit(db, "host-admin", op, pid, "other", "unavailable")  # no private folder volume
     if op == "provision":
-        store.provision(pid)
-        db.execute("INSERT OR IGNORE INTO folders VALUES (?)", (pid,))
+        try:
+            ensure_folder(db, pid, store)
+        except OSError:
+            return audit(db, "host-admin", op, pid, "other", "unavailable")
         reply, _ = audit(db, "host-admin", op, pid, "other", "ok")
         return {**reply, "id": pid}, None
     row = db.execute("SELECT id FROM principals WHERE name = ?", (to,)).fetchone()
@@ -557,7 +589,7 @@ def mutate(db, op: str, wolt: str, name: str, to: str, path: str = "", store=Non
     return ({**reply, "id": pid} if op == "enroll" else reply), change
 
 
-def lifecycle(db, caller: str, request: dict, denials=None) -> tuple:
+def lifecycle(db, caller: str, request: dict, denials=None, folders: FolderStore | None = None) -> tuple:
     """Create reservation states: pending -> approved (one stable ID) -> scaffolded -> launched or launch-failed."""
     op, column = request["op"], "request" if "request" in request else "code"
     row = db.execute(f"SELECT request, code, terms, status, principal, session, conversation FROM creates WHERE {column} = ?",
@@ -606,6 +638,15 @@ def lifecycle(db, caller: str, request: dict, denials=None) -> tuple:
         op) or (request["stage"], REPORTS[request["stage"]])  # a rejected request frees its name
     if row[3] not in allowed:
         return done("refused")
+    if target in {"scaffolding", "launching"}:
+        if folders is None:
+            if db.execute("SELECT 1 FROM folders LIMIT 1").fetchone():
+                return done("unavailable")  # a previously provisioned lodge needs its volume
+        else:
+            try:
+                ensure_folder(db, row[4], folders)
+            except OSError:
+                return done("unavailable")
     session, conversation = ((request.get("session"), request.get("conversation")) if target == "launched"
                              else row[5:7])
     if target == "launched" and not (session and conversation):
@@ -1130,6 +1171,9 @@ class Broker:
             _write_key(policy_dir)
         _key(policy_dir)  # existing custody must be ours and well formed before readiness
         try:
+            if self.folders is not None:
+                for (pid,) in db.execute("SELECT principal FROM folders"):
+                    self.folders.clean_temporary(pid)
             db.execute("UPDATE audit SET result = 'unknown' WHERE (op = 'dispatch' OR action = 'telegram.notice') AND result = 'pending'")
         except sqlite3.Error as exc:
             db.close()
@@ -1266,7 +1310,7 @@ class Broker:
             fields = (*fields, "session", "conversation")  # immutable conversation id (a name can be reused)
         if request.keys() != {"op", *fields} or not all(valid(f, request[f]) for f in fields):
             return self.record(caller, request["op"], "invalid")
-        return self.writer.submit(lambda db: lifecycle(db, caller, request, self.denials))
+        return self.writer.submit(lambda db: lifecycle(db, caller, request, self.denials, self.folders))
 
     def attach(self, request: dict, descriptors: list[int]) -> dict:
         principal = request.get("principal")

@@ -27,18 +27,21 @@ CONV = "00000000-0000-4000-8000-00000000000a"
 
 
 @pytest.fixture
-def lodge(tmp_path, monkeypatch):
+def lodge(tmp_path, monkeypatch, request):
     monkeypatch.setattr(broker, "ADMIN_UID", os.getuid())
     with tempfile.TemporaryDirectory(prefix="pc-") as run:  # a short Unix socket path
         store = tmp_path / "policy"
         store.mkdir(mode=0o700)
-        b = broker.Broker(store)
+        folders = tmp_path / "folders" if getattr(request, "param", False) else None
+        if folders is not None:
+            folders.mkdir(mode=0o700)
+        b = broker.Broker(store, folders=folders)
         monkeypatch.setattr(broker, "SOCKET", Path(run) / "admin.sock")
         servers = [broker.listen(broker.SOCKET), broker.listen(broker.SOCKET.with_name(broker.CREATE), 0o666)]
         for server, route in zip(servers, ("admin", "create")):
             threading.Thread(target=broker.serve, args=(b, server, route), daemon=True).start()
         (tmp_path / "wolts").mkdir()
-        yield SimpleNamespace(broker=b, store=store, wolts=tmp_path / "wolts")
+        yield SimpleNamespace(broker=b, store=store, folders=folders, wolts=tmp_path / "wolts")
         for server in servers:
             server.close()
 
@@ -154,8 +157,9 @@ def test_partial_scaffold_waits_for_the_owner_and_a_failed_launch_keeps_its_prin
     assert create(OTHER, other)["status"] == "launched"
 
 
+@pytest.mark.parametrize("lodge", [False, True], indirect=True)
 def test_concurrent_retries_launch_once_and_an_uncertain_launch_waits_for_the_owner(lodge):
-    request_and_approve()
+    pid = request_and_approve()["id"]
     entered, release, calls, first = threading.Event(), threading.Event(), [], []
 
     def scaffold(linkage):
@@ -178,6 +182,8 @@ def test_concurrent_retries_launch_once_and_an_uncertain_launch_waits_for_the_ow
     release.set()
     worker.join(5)
     assert first[0]["status"] == "launched" and create()["status"] == "launched" and len(calls) == 2
+    if lodge.folders:
+        assert folder_ids(lodge) == [pid] and list(lodge.folders.iterdir()) == [lodge.folders / pid]
     # A caller that died after claiming its first launch leaves it uncertain: nothing relaunches it silently.
     code = request_and_approve(OTHER, name="wolt-b")["code"]
     for stage in ("scaffolding", "scaffolded", "launching"):
@@ -367,6 +373,7 @@ def test_a_stage_three_a_registry_gains_the_session_column_and_keeps_its_creates
     assert status["status"] == "launched" and "first_session" not in status  # old linkage: a rejoin gets 409
 
 
+@pytest.mark.parametrize("lodge", [False, True], indirect=True)
 def test_api_and_cli_submit_and_resume_only_through_the_approval(lodge, monkeypatch, capsys):
     import harnesses
     from server import app as app_module
@@ -403,8 +410,21 @@ def test_api_and_cli_submit_and_resume_only_through_the_approval(lodge, monkeypa
     monkeypatch.setattr(app_module, "get_default_harness", lambda: "claude")
     fingerprint = owner(op="review", code=pending.json()["code"])["fingerprint"]
     pid = owner(op="approve", code=pending.json()["code"], terms=fingerprint)["id"]
+    if lodge.folders:
+        directory = lodge.folders / pid
+        directory.mkdir(mode=0o700)
+        foreign = directory / "note"
+        foreign.write_bytes(b"unrelated")
+        refused = asyncio.run(post(request_id=RID))
+        assert refused.status_code == 503 and refused.json()["result"] == "unavailable"
+        assert not launched and not any(lodge.wolts.iterdir())
+        assert foreign.read_bytes() == b"unrelated"
+        foreign.unlink()
     done = asyncio.run(post(request_id=RID))
     assert done.status_code == 200 and done.json()["session"]["name"] == "wolt-a-session"
+    if lodge.folders:
+        assert folder_ids(lodge) == [pid] and list(lodge.folders.iterdir()) == [directory]
+        assert owner(op="provision", wolt="wolt-a") == {"result": "ok", "id": pid}
     assert [(k["harness"], k["execution_policy"], k["track_attempt"]) for k in launched] == [
         (terms["harness"], terms["policy"], True)]
     assert (lodge.wolts / "wolt-a" / protected_create.MARKER).read_text() == f"{RID} {pid}\n"
@@ -444,3 +464,119 @@ def test_api_and_cli_submit_and_resume_only_through_the_approval(lodge, monkeypa
     monkeypatch.delenv("WOLTSPACE_FEATURE_ISOLATION")  # flag off: the ordinary path, no broker and no marker
     assert asyncio.run(post(name="wolt-d")).status_code == 200
     assert not (lodge.wolts / "wolt-d" / protected_create.MARKER).exists()
+
+
+def folder_ids(lodge):
+    with sqlite3.connect(lodge.store / "registry.db") as db:
+        return [pid for (pid,) in db.execute("SELECT principal FROM folders")]
+
+
+@pytest.mark.parametrize("lodge", [True], indirect=True)
+@pytest.mark.parametrize("failure", ["fsync", "commit"])
+def test_provision_reuses_empty_directory_after_rollback(lodge, monkeypatch, failure):
+    approved = request_and_approve()
+    pid = approved["id"]
+    directory = lodge.folders / pid
+    stage = {"op": "create-report", "request": RID, "stage": "scaffolding"}
+    sync_order = []
+    fsync = os.fsync
+
+    def record_fsync(fd):
+        inode = os.fstat(fd).st_ino
+        sync_order.append(inode)
+        if failure == "fsync" and len(sync_order) == 2:
+            raise OSError("fixture sync failure")
+        fsync(fd)
+
+    def fail_commit():
+        assert sync_order == [directory.stat().st_ino, lodge.folders.stat().st_ino]
+        raise sqlite3.OperationalError("fixture commit failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fsync", record_fsync)
+        if failure == "commit":
+            fault.setattr(lodge.broker.writer, "commit", fail_commit)
+        assert ordinary(**stage) == {"result": "unavailable" if failure == "fsync" else "storage-error"}
+    inode = directory.stat().st_ino
+    assert sync_order == [inode, lodge.folders.stat().st_ino]
+    assert not list(directory.iterdir()) and folder_ids(lodge) == []
+    assert ordinary(op="create-status", request=RID) == approved
+    if failure == "fsync":
+        assert ("worker", "create-report", pid, "other", "unavailable") in audit(lodge.store)
+    assert ordinary(**stage)["id"] == pid
+    assert folder_ids(lodge) == [pid] and directory.stat().st_ino == inode
+
+    note = directory / "note"
+    note.write_bytes(b"retained")
+    assert owner(op="reconcile", code=approved["code"])["status"] == "approved"
+    assert ordinary(**stage)["status"] == "scaffolding"
+    assert note.read_bytes() == b"retained"
+
+
+@pytest.mark.parametrize("lodge", [True], indirect=True)
+@pytest.mark.parametrize("prior", ["scaffolded", "launch-failed"])
+def test_old_create_provisions_at_launch_claim_and_refuses_lost_storage(lodge, monkeypatch, prior):
+    pid = request_and_approve()["id"]
+    directory = lodge.folders / pid
+    store = lodge.broker.folders
+    with monkeypatch.context() as legacy:
+        legacy.setattr(lodge.broker, "folders", None)
+        stages = ["scaffolding", "scaffolded"]
+        if prior == "launch-failed":
+            stages += ["launching", "launch-failed"]
+        for stage in stages:
+            assert ordinary(op="create-report", request=RID, stage=stage)["status"] == stage
+    assert not directory.exists() and folder_ids(lodge) == []
+
+    stage = {"op": "create-report", "request": RID, "stage": "launching"}
+    assert ordinary(**stage)["status"] == "launching"
+    assert folder_ids(lodge) == [pid] and directory.is_dir()
+    assert ordinary(op="create-report", request=RID, stage="launch-failed")["status"] == "launch-failed"
+    with monkeypatch.context() as lost_volume:
+        lost_volume.setattr(lodge.broker, "folders", None)
+        assert ordinary(**stage) == {"result": "unavailable"}
+        # Losing the volume also blocks a new principal, not just the enrolled one.
+        request_and_approve(OTHER, name="wolt-b")
+        assert ordinary(op="create-report", request=OTHER, stage="scaffolding") == {"result": "unavailable"}
+    assert lodge.broker.folders is store
+    directory.rmdir()
+
+    def unexpected():
+        pytest.fail("a missing registered directory must block the first launch")
+
+    assert protected_create.create(RID, TERMS, lodge.wolts, None, unexpected) == {"result": "unavailable"}
+    assert owner(op="provision", wolt="wolt-a") == {"result": "unavailable"}
+    assert not directory.exists()
+    directory.mkdir(mode=0o750)
+    assert ordinary(**stage) == {"result": "unavailable"}
+    assert ordinary(op="create-status", request=RID)["status"] == "launch-failed"
+    directory.chmod(0o700)
+    (directory / "note").write_bytes(b"restored")
+    assert ordinary(**stage)["status"] == "launching"
+    assert (directory / "note").read_bytes() == b"restored"
+
+
+@pytest.mark.parametrize("lodge", [True], indirect=True)
+def test_named_first_boot_does_not_enroll_or_provision(lodge, monkeypatch, capsys):
+    from woltspace import container_entrypoint as boot
+
+    boot_home = lodge.wolts.parent / "boot-home"
+    monkeypatch.setattr(boot, "HOME", boot_home)
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
+    calls = []
+
+    def record(command, **kwargs):
+        calls.append(command[:2])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(boot.subprocess, "run", record)
+    wolt = boot.scaffold_wolt("wolt-a", lodge.wolts, lodge.wolts.parent)
+    boot.open_tmux_window("wolt-a", wolt, lodge.wolts)
+
+    assert (wolt / "wolt" / "wolt.json").is_file()
+    assert (boot_home / ".claude" / ".first-run").is_file()
+    assert ["tmux", "send-keys"] not in calls
+    assert "automatic wolt launch refused" in capsys.readouterr().out
+    with sqlite3.connect(lodge.store / "registry.db") as db:
+        assert db.execute("SELECT id FROM principals").fetchall() == []
+    assert folder_ids(lodge) == [] and not list(lodge.folders.iterdir())

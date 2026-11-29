@@ -27,7 +27,11 @@ def _report(request_id: str, stage: str, session: str = "", conversation: str = 
 def _claim(request_id: str, stage: str) -> dict | None:
     """None when this caller now owns the step; otherwise the state another caller left."""
     reply = _report(request_id, stage)
-    return None if reply.get("result") == "ok" else _call({"op": "create-status", "request": request_id})
+    if reply.get("result") == "ok":
+        return None
+    if reply.get("result") == "unavailable":
+        return reply
+    return _call({"op": "create-status", "request": request_id})
 
 
 def _nothing_started(wolts_dir: Path, wolt: str) -> bool:

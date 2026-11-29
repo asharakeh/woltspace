@@ -100,7 +100,7 @@ def test_protected_native_serve_refuses_reload_before_adopting_readiness_pipe(tm
 def test_native_first_use_is_durable_and_rechecked_before_broker(enrolled, monkeypatch, after_admission):
     guard = service.import_admission
     base = guard.RecoveryIdentity(enrolled.lodge_id, 0, "previous", "a" * 64, "b" * 64, ())
-    identity = guard.RecoveryIdentity(enrolled.lodge_id, 1, "import", "c" * 64, "d" * 64, ("aa" * 16,))
+    identity = guard.RecoveryIdentity(enrolled.lodge_id, 1, "import", "c" * 64, "d" * 64, ("p-" + "aa" * 16,))
     record = guard.MigrationRecord("committed", identity, base)
     events = []
     states = iter([guard.Admission.UNUSED, guard.Admission(after_admission)])

@@ -14,7 +14,7 @@ def test_startup_witness_binds_installed_roots_and_allows_in_place_edits(tmp_pat
         info = actual_lstat(path)
         return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid, st_gid=uid,
                                st_dev=info.st_dev, st_ino=info.st_ino, st_nlink=info.st_nlink)
-    principal = "a" * 32
+    principal = "p-" + "a" * 32
     identity = RecoveryIdentity("b" * 32, 1, "fixture", "c" * 64, "d" * 64, (principal,))
     authority, data, workspaces, policy = (tmp_path / name for name in ("authority", "data", "store", "policy"))
     prefix, stable = data / "wolts", workspaces / principal

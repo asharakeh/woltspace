@@ -80,9 +80,12 @@ def restore_archive(normal, archive, digest, identity):
     installed = _restore_path(config, verified=True)
     import_admission._separate_authority(ADMISSION, config.data_root)
 
+    def stopped():
+        return not _enabled() and _stopped(config)
+
     def begin():
         with import_admission._host_directory(ADMISSION, exclusive=True) as fd:
-            if (_enabled() or not _stopped(config) or os.path.lexists(installed)
+            if (not stopped() or os.path.lexists(installed)
                     or os.path.lexists(ADMISSION / f"{config.lodge_id}.json")):
                 return False
             receipt = _fresh_record(config)
@@ -108,7 +111,7 @@ def restore_archive(normal, archive, digest, identity):
 
     return native_archive.restore_fresh(
         config, broker_startup.dummy_broker.POLICY_DIR, broker_startup.FOLDERS, normal, archive, digest, identity,
-        begin, finish_install=finish,
+        stopped, begin_install=begin, finish_install=finish,
     )
 
 
@@ -116,12 +119,13 @@ def _fresh_or_restored(config):
     fresh, pending = _fresh_path(config), _restore_path(config)
     installed = _restore_path(config, verified=True)
     receipt = _fresh_record(config)
+    if any(os.path.lexists(root / protected_backup.STAGE) for root in (
+        config.data_root, config.workspaces, broker_startup.dummy_broker.POLICY_DIR, broker_startup.FOLDERS,
+    )):
+        return False
     if not (os.path.lexists(pending) or os.path.lexists(installed)):
         return native_service_config.read_private_file(fresh, len(receipt)) == receipt
-    if (os.path.lexists(fresh) or native_service_config.read_private_file(pending, len(receipt)) != receipt
-            or any(os.path.lexists(root / protected_backup.STAGE) for root in (
-                config.data_root, config.workspaces, broker_startup.dummy_broker.POLICY_DIR, broker_startup.FOLDERS,
-            ))):
+    if os.path.lexists(fresh) or native_service_config.read_private_file(pending, len(receipt)) != receipt:
         return False
     raw = native_service_config.read_private_file(installed, native_import_storage.MAX_WITNESS)
     value = json.loads(raw, object_pairs_hook=broker_startup.dummy_broker._unique)

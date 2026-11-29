@@ -54,7 +54,8 @@ def backup_stopped(config, policy, folders, output, pair_id, workspace_ids, veri
         )
 
 
-def restore_fresh(config, policy, folders, normal, archive, digest, identity, verify_stopped, *, finish_install=None):
+def restore_fresh(config, policy, folders, normal, archive, digest, identity, verify_stopped, *,
+                  begin_install=None, finish_install=None):
     """Materialize a format-3 pair at a stopped fresh destination without admitting startup.
 
     The host caller must keep service startup closed until separate destination
@@ -102,6 +103,8 @@ def restore_fresh(config, policy, folders, normal, archive, digest, identity, ve
             if finish_install is not None:
                 principals = tuple(sorted(entry.name for entry in staged.workspaces.iterdir()))
                 completion = pair, staged.normal_sha256, principals
+            if begin_install is not None and begin_install() is not True:
+                raise ValueError("native restore requires matching enrollment before publication")
             staged.promoting = True
             for source, target in roots:
                 for entry in sorted(source.iterdir()):

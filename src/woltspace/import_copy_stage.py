@@ -72,14 +72,15 @@ def _verify_selected_recovery(archive, identity, rows, selected):
         raise ValueError("pre-import recovery omits selected workspace entries")
 
 
-def _helper_snapshot(folders, registry):
+def _helper_snapshot(folders, registry, service):
     with tarfile.open(fileobj=io.BytesIO(), mode="w") as tar:
         return [(member.name, member.type, member.mode, member.uid, member.gid,
                  protected._digest(path) if member.isfile() else None)
-                for path, member in protected._entries(tar, folders, registry)]
+                for path, member in protected._entries(tar, folders, registry, service=service)]
 
 
-def _validate_pair(stage, normal, archive, digest, identity, rows, selected, registry, live_folders):
+def _validate_pair(stage, normal, archive, digest, identity, rows, selected, registry, live_folders, *, enrollment=None):
+    service = protected._role_owners(enrollment)["service"] if enrollment is not None else None
     for member in (normal, archive):
         protected._directory(member.parent, {protected.ROOT}, 0o700)
         with protected._archive_input(member) as stream:
@@ -92,12 +93,13 @@ def _validate_pair(stage, normal, archive, digest, identity, rows, selected, reg
         data, policy, folders = (Path(scratch) / part for part in ("data", "policy", "folders"))
         for path in (data, policy, folders):
             path.mkdir(mode=0o700)
-        with protected.stage_restore(data, policy, folders, data / "unused", normal, archive, digest, identity) as pair:
-            if (pair.workspaces is not None or _helper_snapshot(pair.folders, pair.registry)
-                    != _helper_snapshot(live_folders, registry)):
+        with protected.stage_restore(data, policy, folders, data / "unused", normal, archive, digest, identity,
+                                     destination_enrollment=enrollment) as pair:
+            if (pair.workspaces is not None or _helper_snapshot(pair.folders, pair.registry, service)
+                    != _helper_snapshot(live_folders, registry, service)):
                 raise ValueError("pre-import policy does not match the stopped lodge")
             _verify_selected_recovery(pair.normal_archive, identity, rows, selected)
-            return pair.pair_id, protected._digest(pair.normal_archive)
+            return pair.pair_id, pair.normal_sha256
 
 
 class _DigestOnly:
@@ -114,16 +116,19 @@ class _DigestOnly:
 
 
 def capture_ordinary_pair_locked(data, policy, folders, active, output, pair_id, normal_backup, *,
-                                 selected, node_owner, identity):
+                                 selected, node_owner, identity, enrollment=None):
     """Capture and verify a new ordinary pair inside the caller's stopped lease."""
     protected._preview_selection(tuple(selected))
-    archive, digest = protected._backup_pair_locked(data, policy, folders, output, pair_id, normal_backup)
+    roles = protected._role_owners(enrollment) if enrollment is not None else None
+    archive, digest = protected._backup_pair_locked(data, policy, folders, output, pair_id, normal_backup,
+                                                   source_enrollment=enrollment)
     normal = output / backup.archive_name(pair_id, encrypted=True)
     rows = protected._write_workspace_members(
-        _DigestOnly(), active, selected.values(), selected=selected, source_owner=node_owner)
+        _DigestOnly(), active, selected.values(), selected=selected, source_owner=node_owner, roles=roles)
     with tempfile.TemporaryDirectory(dir=output, prefix=".ordinary-pair-check-") as check:
         observed_pair, normal_digest = _validate_pair(
-            Path(check), normal, archive, digest, identity, rows, selected, policy / protected.REGISTRY, folders)
+            Path(check), normal, archive, digest, identity, rows, selected, policy / protected.REGISTRY, folders,
+            enrollment=enrollment)
     if observed_pair != pair_id:
         raise ValueError("ordinary capture returned a different recovery pair")
     for member in (normal, archive):
@@ -134,11 +139,13 @@ def capture_ordinary_pair_locked(data, policy, folders, active, output, pair_id,
 
 
 def stage_import(data, policy, folders, active, target, selected, preview_sha256, *,
-                 node_owner, normal, archive, protected_sha256, identity, verify_stopped, mounts):
+                 node_owner, normal, archive, protected_sha256, identity, verify_stopped, mounts, enrollment=None):
     """Return an owned private stage path. A prospective promotion must reverify it under a new lease."""
     if os.environ.get("WOLTSPACE_FEATURE_ISOLATION") != "true":
         raise ValueError("protected import requires isolation")
     selected = dict(selected)
+    roles = protected._role_owners(enrollment) if enrollment is not None else None
+    service = roles["service"] if roles is not None else None
     protected._preview_selection(tuple(selected))
     if not isinstance(preview_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_sha256):
         raise ValueError("invalid preview digest")
@@ -154,7 +161,8 @@ def stage_import(data, policy, folders, active, target, selected, preview_sha256
         protected._directory(target, {protected.ROOT}, 0o700)
         if any(target.iterdir()):
             raise FileExistsError("protected import requires unused private storage")
-        inventory, registry = protected._preview_inventory(policy, folders, active, selected, node_owner[0], mounts)
+        inventory, registry = protected._preview_inventory(policy, folders, active, selected, node_owner[0], mounts,
+                                                           service=service)
         if inventory["sha256"] != preview_sha256:
             raise ValueError("protected import preview changed")
         _check_selection(registry, inventory, selected)
@@ -164,19 +172,21 @@ def stage_import(data, policy, folders, active, target, selected, preview_sha256
             with tempfile.TemporaryFile(dir=stage) as payload:
                 with tarfile.open(fileobj=payload, mode="w") as tar:
                     rows = protected._write_workspace_members(
-                        tar, active, selected.values(), selected=selected, source_owner=node_owner)
-                current, _ = protected._preview_inventory(policy, folders, active, selected, node_owner[0], mounts)
+                        tar, active, selected.values(), selected=selected, source_owner=node_owner, roles=roles)
+                current, _ = protected._preview_inventory(policy, folders, active, selected, node_owner[0], mounts,
+                                                          service=service)
                 if current["sha256"] != preview_sha256:
                     raise ValueError("protected import preview changed")
                 pair, normal_digest = _validate_pair(stage, normal, archive, protected_sha256, identity,
-                                                     rows, selected, registry, folders)
+                                                     rows, selected, registry, folders, enrollment=enrollment)
                 payload.seek(0)
                 with tarfile.open(fileobj=payload, mode="r:") as tar:
                     members = tar.getmembers()
-                    plan = workspace_archive.validate_workspace_members(members, rows, selected.values(), tar.extractfile)
-                    protected._stage_workspace(tar, members, plan, stage / "copy")
+                    plan = workspace_archive.validate_workspace_members(
+                        members, rows, selected.values(), tar.extractfile, source_roles=roles)
+                    protected._stage_workspace(tar, members, plan, stage / "copy", roles=roles)
             workspaces = stage / "copy" / workspace_archive.ROOT
-            if rows != protected._write_workspace_members(_DigestOnly(), workspaces, selected.values()):
+            if rows != protected._write_workspace_members(_DigestOnly(), workspaces, selected.values(), roles=roles):
                 raise ValueError("staged workspace verification failed")
             protected._sync_tree(workspaces)
             receipt = {"preview_sha256": preview_sha256, "pair": pair, "normal_sha256": normal_digest,

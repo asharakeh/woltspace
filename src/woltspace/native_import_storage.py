@@ -70,8 +70,9 @@ def _authorize(config, identity):
 
 
 def _fence(authority, config):
-    if os.path.lexists(authority / f"{config.lodge_id}.fresh"):
-        raise ValueError("fresh native enrollment conflicts with ordinary import")
+    if any(os.path.lexists(authority / f"{config.lodge_id}.{state}")
+           for state in ("fresh", "restore-pending", "restored")):
+        raise ValueError("native enrollment conflicts with ordinary import")
     if not native_start_guard.required(config.managed_prefix):
         native_start_guard.seal(config.managed_prefix)
 

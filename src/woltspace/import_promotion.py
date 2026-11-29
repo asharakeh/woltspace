@@ -10,12 +10,16 @@ import tempfile
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import dummy_broker, workspace_archive
 from . import import_admission as guard
 from . import protected_backup as protected
 from .import_copy_stage import _DigestOnly
 from .lodge_storage import data_lock
+
+if TYPE_CHECKING:
+    from .native_service_config import NativeService
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,12 @@ class PrivatePromotion:
     receipt_sha256: str
     publication_sha256: str
     node_owner: tuple[int, int]
+    enrollment: "NativeService | None" = None
+
+    @property
+    def roles(self):
+        return (protected._role_owners(self.enrollment) if self.enrollment is not None
+                else {"service": protected.SERVICE, "worker": protected.WORKER})
 
 
 def _read(path):
@@ -107,6 +117,12 @@ def _promotion_lease(plan, identity, verify_stopped, state):
             or any(path != path.resolve() for path in (plan.data, plan.active, plan.stage, plan.installed,
                                                         plan.custody, plan.policy, plan.policy_custody))):
         raise ValueError("invalid private promotion custody layout")
+    config = plan.enrollment
+    if config is not None and (config.lodge_id != identity.lodge or config.data_root != plan.data
+                               or config.managed_prefix != plan.active or config.workspaces != plan.installed
+                               or (config.node.uid, config.node.gid) != plan.node_owner
+                               or plan.policy != dummy_broker.POLICY_DIR):
+        raise ValueError("private promotion differs from the native enrollment")
     with guard._stopped_record(plan.authority, plan.data, identity, verify_stopped, plan.active) as (fd, _, record):
         if record is None or record.identity != identity or record.state != state:
             raise ValueError("private promotion requires the matching durable intent")
@@ -125,11 +141,14 @@ def _journal_path(plan, identity):
 
 
 def _journal_header(plan, identity):
-    return {"identity": json.loads(json.dumps(asdict(identity))),
-            "paths": [str(path) for path in (plan.data, plan.active, plan.stage, plan.installed, plan.custody,
-                                              plan.policy, plan.policy_custody)],
-            "receipt": plan.receipt_sha256, "publication": plan.publication_sha256,
-            "catalog_owner": list(plan.node_owner)}
+    header = {"identity": json.loads(json.dumps(asdict(identity))),
+              "paths": [str(path) for path in (plan.data, plan.active, plan.stage, plan.installed, plan.custody,
+                                                plan.policy, plan.policy_custody)],
+              "receipt": plan.receipt_sha256, "publication": plan.publication_sha256,
+              "catalog_owner": list(plan.node_owner)}
+    if plan.enrollment is not None:
+        header["role_owners"] = {role: list(owner) for role, owner in plan.roles.items()}
+    return header
 
 
 def _publication(plan, identity):
@@ -153,11 +172,12 @@ def _publication(plan, identity):
 
 def _stage_registry(plan, policy_custody, selected):
     prior = plan.policy / protected.REGISTRY
+    service_owner = plan.roles["service"]
     if any(os.path.lexists(prior.with_name(prior.name + suffix)) for suffix in ("-journal", "-wal", "-shm")):
         raise ValueError("protected registry has a recovery sidecar")
     with protected._archive_input(prior) as source:
         info = os.fstat(source.fileno())
-        if (protected._owner(info) != protected.SERVICE or info.st_nlink != 1
+        if (protected._owner(info) != service_owner or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o600):
             raise ValueError("unsafe protected registry")
     if protected._registry(prior) != 4:
@@ -182,13 +202,13 @@ def _stage_registry(plan, policy_custody, selected):
                     raise ValueError("workspace registry capacity changed")
                 db.commit()
             protected._registry(temporary)
-            os.fchown(stream.fileno(), *protected.SERVICE)
+            os.fchown(stream.fileno(), *service_owner)
             os.fchmod(stream.fileno(), 0o600)
             os.fsync(stream.fileno())
             if os.path.lexists(destination):
                 with protected._archive_input(destination) as existing:
                     info = os.fstat(existing.fileno())
-                    if (protected._owner(info) != protected.SERVICE or info.st_nlink != 1
+                    if (protected._owner(info) != service_owner or info.st_nlink != 1
                             or stat.S_IMODE(info.st_mode) != 0o600):
                         raise ValueError("unsafe private registry stage")
                 if protected._digest(temporary) != protected._digest(destination):
@@ -270,9 +290,10 @@ def _prepare(plan, identity):
         raise ValueError("private stage does not match the migration intent")
     workspaces = plan.stage / "copy/workspaces"
     expected = receipt["workspaces"]
-    if (protected._write_workspace_members(_DigestOnly(), workspaces, selected.values()) != expected
+    if (protected._write_workspace_members(_DigestOnly(), workspaces, selected.values(), roles=plan.roles) != expected
             or protected._write_workspace_members(_DigestOnly(), plan.active, selected.values(),
-                                                  selected=selected, source_owner=plan.node_owner) != expected):
+                                                  selected=selected, source_owner=plan.node_owner,
+                                                  roles=plan.roles) != expected):
         raise ValueError("staged promotion contents changed")
     publication = _publication(plan, identity)
     if set(publication["withdraw"]) & (set(selected) | set(publication["unchanged"])):
@@ -405,8 +426,10 @@ def finish_private_rollback(plan, identity, verify_stopped, observe_predecessor)
                 return None
             receipt = _read(receipt_path)
             restored = protected._write_workspace_members(
-                _DigestOnly(), plan.active, identity.migrated, selected=receipt["selection"], source_owner=plan.node_owner)
-            retained = protected._write_workspace_members(_DigestOnly(), plan.stage / "copy/workspaces", identity.migrated)
+                _DigestOnly(), plan.active, identity.migrated, selected=receipt["selection"],
+                source_owner=plan.node_owner, roles=plan.roles)
+            retained = protected._write_workspace_members(_DigestOnly(), plan.stage / "copy/workspaces",
+                                                          identity.migrated, roles=plan.roles)
             if restored != receipt["workspaces"] or retained != receipt["workspaces"]:
                 return None
             return observe_predecessor(earlier)
@@ -442,11 +465,11 @@ def _observe_private_commit(plan, identity):
                    for name, digest in record["catalog"].items())
             or any(os.readlink(custody / name) != target for name, target in publication["withdraw"].items())
             or protected._write_workspace_members(_DigestOnly(), custody, identity.migrated,
-                                                  selected=selected, source_owner=plan.node_owner)
+                                                  selected=selected, source_owner=plan.node_owner, roles=plan.roles)
             != receipt["workspaces"]):
         return None
     if (protected._digest(plan.stage / "verified.json") != plan.receipt_sha256
-            or protected._write_workspace_members(_DigestOnly(), plan.installed, identity.migrated)
+            or protected._write_workspace_members(_DigestOnly(), plan.installed, identity.migrated, roles=plan.roles)
             != receipt["workspaces"]):
         return None
     return identity

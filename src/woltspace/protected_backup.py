@@ -799,7 +799,7 @@ def _inventory(active, name, node_uid, mounts, emit):
             "unsupported": unsupported}
 
 
-def _import_identity(db, version, folders, name, mounts):
+def _import_identity(db, version, folders, name, mounts, service):
     row = db.execute("SELECT id FROM principals WHERE name = ? AND retired = 0", (name,)).fetchone()
     principal = row[0] if row else None
     if row and (not isinstance(principal, str) or not dummy_broker.PRINCIPAL.fullmatch(principal)):
@@ -817,7 +817,7 @@ def _import_identity(db, version, folders, name, mounts):
         if os.path.lexists(target):
             info = target.lstat()
             if (target in mounts or info.st_dev != folders.stat().st_dev or not stat.S_ISDIR(info.st_mode)
-                    or _owner(info) != SERVICE or stat.S_IMODE(info.st_mode) != 0o700):
+                    or _owner(info) != service or stat.S_IMODE(info.st_mode) != 0o700):
                 collisions.append("unsafe-target")
             else:
                 with _preview_directory(target) as fd:
@@ -835,12 +835,13 @@ def _preview_selection(names):
         raise ValueError("invalid workspace selection")
 
 
-def _preview_inventory(policy, folders, active, names, node_uid, mounts):
+def _preview_inventory(policy, folders, active, names, node_uid, mounts, *, service=None):
     """Inventory under the caller's already held stopped lease."""
-    _directory(policy, {SERVICE}, 0o700)
-    _directory(folders, {SERVICE}, 0o700)
+    service = SERVICE if service is None else service
+    _directory(policy, {service}, 0o700)
+    _directory(folders, {service}, 0o700)
     with _preview_directory(policy) as fd:
-        registry = _stopped_registry(policy, os.listdir(fd))
+        registry = _stopped_registry(policy, os.listdir(fd), service=service)
     if registry in mounts:
         raise ValueError("protected registry cannot be a separate mount")
     version = _registry(registry)
@@ -854,7 +855,7 @@ def _preview_inventory(policy, folders, active, names, node_uid, mounts):
         remaining = dummy_broker.CAPACITY - db.execute(
             "SELECT count(*) FROM principals WHERE name IS NOT NULL"
         ).fetchone()[0]
-        identities = [_import_identity(db, version, folders, name, mounts) for name in sorted(names)]
+        identities = [_import_identity(db, version, folders, name, mounts, service) for name in sorted(names)]
         capacity = sum(identity["needs_id"] for identity in identities) > remaining
         for identity in identities:
             if capacity and identity["needs_id"]:

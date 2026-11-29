@@ -1572,15 +1572,26 @@ def test_native_archive_caller_locks_stopped_roots_and_publishes_fresh_destinati
     target_roots = (fresh_data, fresh_active, p["new-policy"], p["new-folders"], fresh_store)
     completions = []
 
+    def begin():
+        assert_stopped(*target_roots)
+        assert (fresh_store / protected.STAGE).is_dir()
+        assert not (fresh_active / "alpha").exists()
+        return True
+
     def finish(pair, normal_sha, principals):
         assert_stopped(*target_roots)
         assert not any((root / protected.STAGE).exists() for root in target_roots)
         assert (fresh_store / work.parent.name / "w/note").read_bytes() == b"the protected workspace"
         completions.append((pair, normal_sha, principals))
 
+    with pytest.raises(ValueError, match="digest mismatch"):
+        native_archive.restore_fresh(
+            target, p["new-policy"], p["new-folders"], normal, archive, "0" * 64, FAKE_KEY,
+            lambda: True, begin_install=lambda: pytest.fail("invalid archive consumed enrollment"),
+        )
     assert native_archive.restore_fresh(
         target, p["new-policy"], p["new-folders"], normal, archive, digest, FAKE_KEY,
-        lambda: assert_stopped(*target_roots), finish_install=finish,
+        lambda: assert_stopped(*target_roots), begin_install=begin, finish_install=finish,
     ) == "native-caller"
     assert completions == [("native-caller", protected._digest(normal), (work.parent.name,))]
     assert (fresh_active / "alpha/wolt/wolt.json").is_file()

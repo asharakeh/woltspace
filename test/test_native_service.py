@@ -62,8 +62,8 @@ def test_first_native_boot_refuses_old_files_added_after_setup(enrolled, monkeyp
         service._seal_fresh(enrolled)
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_restore_consumes_fresh_receipt_and_refuses_incomplete_storage(enrolled, monkeypatch, interrupted):
+@pytest.mark.parametrize("state", ["complete", "partial-publication", "invalid-archive"])
+def test_restore_consumes_fresh_receipt_and_refuses_incomplete_storage(enrolled, monkeypatch, state):
     @contextmanager
     def authority_lease(path, *, exclusive):
         assert exclusive and path == service.ADMISSION
@@ -94,26 +94,32 @@ def test_restore_consumes_fresh_receipt_and_refuses_incomplete_storage(enrolled,
     service.enroll_fresh(enrolled)
     original = service._fresh_path(enrolled).read_bytes()
 
-    def materialize(config, _policy, _folders, _normal, _archive, _digest, _identity, begin, *, finish_install):
-        assert config is enrolled and begin()
+    def materialize(config, _policy, _folders, _normal, _archive, _digest, _identity, stopped, *,
+                    begin_install, finish_install):
+        assert config is enrolled and stopped()
+        if state == "invalid-archive":
+            assert service._fresh_path(config).read_bytes() == original
+            raise OSError("invalid archive")
+        assert begin_install()
         assert not service._fresh_path(config).exists()
         assert service._restore_path(config).read_bytes() == original
         assert config.managed_prefix in seal
         (config.workspaces / "restored-member").mkdir()
-        if interrupted:
+        if state == "partial-publication":
             raise OSError("publication interrupted")
         finish_install("pair", "a" * 64, ("p-" + "c" * 32,))
         return "pair"
 
     monkeypatch.setattr(service.native_archive, "restore_fresh", materialize)
-    if interrupted:
-        with pytest.raises(OSError, match="publication interrupted"):
+    if state != "complete":
+        with pytest.raises(OSError, match="publication interrupted|invalid archive"):
             service.restore_archive(None, None, "b" * 64, b"synthetic age identity")
     else:
         assert service.restore_archive(None, None, "b" * 64, b"synthetic age identity") == "pair"
     enabled = True
-    assert service.run() == (1 if interrupted else 0)
-    assert supervisor == ([] if interrupted else [{"native": enrolled, "admitted": True}])
+    allowed = state != "partial-publication"
+    assert service.run() == (0 if allowed else 1)
+    assert supervisor == ([{"native": enrolled, "admitted": True}] if allowed else [])
 
 
 @pytest.mark.parametrize("mode", ["disabled", "missing", "preparing", "fresh", "account-drift"])

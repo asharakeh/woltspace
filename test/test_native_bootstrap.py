@@ -101,6 +101,20 @@ def test_bootstrap_refuses_a_nonroot_owned_file(tmp_path, monkeypatch):
         boot._trusted(path)
 
 
+def test_venv_bin_alias_may_point_to_the_vetted_interpreter(installation):
+    prefix, python = installation
+    (prefix / "bin" / "𝜋thon").symlink_to("python3")
+    assert boot.verify_tree(prefix, python) == prefix / "bin" / "python"
+
+
+def test_venv_alias_outside_bin_may_not_resolve_to_a_system_interpreter(installation):
+    prefix, python = installation
+    (prefix / "lib" / "outside").symlink_to(prefix / "bin" / "python3")
+    with pytest.raises(boot._UnsafeInstallation) as error:
+        boot.verify_tree(prefix, python)
+    assert error.value.category == "link-target"
+
+
 def test_bootstrap_refuses_an_ancestor_symlink(tmp_path, monkeypatch):
     real = tmp_path / "real"
     real.mkdir()

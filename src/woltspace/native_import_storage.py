@@ -12,7 +12,6 @@ from . import (
     native_service_config,
     native_start_guard,
     native_systemd,
-    protected_launcher,
 )
 from .import_admission import RecoveryIdentity, record_transition
 
@@ -36,8 +35,8 @@ def _anchor(path, *, directory=True, owner=None, mode=None):
 def _witness(config, identity):
     if not isinstance(identity, RecoveryIdentity) or identity.lodge != config.lodge_id or not identity.migrated:
         raise ValueError("native import generation is unavailable")
-    service = (broker_startup.SERVICE,) * 2
-    worker = (protected_launcher.WORKER_UID,) * 2
+    service = config.service.uid, config.service.gid
+    worker = config.worker.uid, config.worker.gid
     policy = dummy_broker.POLICY_DIR
     for path in (config.data_root.parent, config.workspaces.parent, policy.parent):
         broker_startup.protected(path)

@@ -25,8 +25,6 @@ def test_startup_witness_binds_installed_roots_and_allows_in_place_edits(tmp_pat
     registry.chmod(0o600)
     monkeypatch.setattr(Path, "lstat", same_service_group)
     monkeypatch.setattr(storage.broker_startup, "protected", lambda _path: None)
-    monkeypatch.setattr(storage.broker_startup, "SERVICE", uid)
-    monkeypatch.setattr(storage.protected_launcher, "WORKER_UID", uid)
     monkeypatch.setattr(storage.dummy_broker, "POLICY_DIR", policy)
     monkeypatch.setattr(storage.os, "geteuid", lambda: 0)
     monkeypatch.setattr(storage.native_service_config, "read_private_file", lambda path, _bound: path.read_bytes())
@@ -40,8 +38,9 @@ def test_startup_witness_binds_installed_roots_and_allows_in_place_edits(tmp_pat
         assert observe_storage() in (None, identity)
 
     monkeypatch.setattr(storage, "record_transition", record)
+    account = SimpleNamespace(uid=uid, gid=uid)
     config = SimpleNamespace(lodge_id=identity.lodge, data_root=data, managed_prefix=prefix,
-                             workspaces=workspaces, node=SimpleNamespace(uid=uid, gid=uid))
+                             workspaces=workspaces, node=account, service=account, worker=account)
     storage.commit_installed(authority, config, identity, lambda: True, lambda: None)
     assert not list(authority.iterdir()) and sealed == []
     storage.commit_installed(authority, config, identity, lambda: True, lambda: identity)

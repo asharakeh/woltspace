@@ -85,12 +85,15 @@ def test_managed_launcher_binds_saved_path_before_starting_stock(monkeypatch):
     from woltspace import native_workspace
 
     prefix = Path("/home/operator/lodge/wolts")
-    native = SimpleNamespace(managed_prefix=prefix, workspaces=Path("/private/workspaces"))
+    native = SimpleNamespace(managed_prefix=prefix, workspaces=Path("/private/workspaces"),
+                             service=SimpleNamespace(uid=1700, gid=1701), worker=SimpleNamespace(uid=1800, gid=1801))
     identity = "p-" + "a" * 32, "11223344-5566-7788-99aa-bbccddeeff00", "alpha"
     selector = {"op": "launch-redeem", "session": "alpha-protected", "attempt": "a" * 12}
     expected = hashlib.sha256(os.fsencode(prefix / "alpha")).hexdigest()
-    state, calls, provisioned = Path("/private/state"), [], []
-    monkeypatch.setattr(launcher, "private_engine_state", lambda principal, conversation: state)
+    state, calls, provisioned, engine_owners = Path("/private/state"), [], [], []
+    monkeypatch.setattr(launcher, "WORKER_UID", -1)
+    monkeypatch.setattr(launcher, "private_engine_state",
+                        lambda principal, conversation, *, worker_owner: engine_owners.append(worker_owner) or state)
     monkeypatch.setattr(native_workspace, "provision", lambda *args, **kwargs: provisioned.append((args, kwargs)))
 
     def spawn(command, **options):
@@ -119,7 +122,10 @@ def test_managed_launcher_binds_saved_path_before_starting_stock(monkeypatch):
                 assert not calls and not provisioned
         with pytest.raises(OSError):
             os.fstat(worker_fd)
-    assert provisioned == [((native.workspaces, identity[0]), {"service_uid": 990, "worker_uid": 991})]
+    assert provisioned == [((native.workspaces, identity[0]), {
+        "service_uid": 1700, "service_gid": 1701, "worker_uid": 1800, "worker_gid": 1801,
+    })]
+    assert engine_owners == [(1800, 1801)]
 
 
 def test_the_dummy_probe_reports_its_own_fence(tmp_path, monkeypatch):

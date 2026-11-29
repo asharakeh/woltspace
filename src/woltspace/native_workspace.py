@@ -92,7 +92,7 @@ def _directory(path, *, owner, parent=None, private=False):
     fd = os.open(path, flags, dir_fd=parent)
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISDIR(info.st_mode) or (info.st_uid, info.st_gid) != (owner, owner)
+        if (not stat.S_ISDIR(info.st_mode) or (info.st_uid, info.st_gid) != owner
                 or (private and stat.S_IMODE(info.st_mode) != 0o700)):
             raise _refusal()
         yield fd, info
@@ -101,19 +101,22 @@ def _directory(path, *, owner, parent=None, private=False):
 
 
 @contextmanager
-def _workspace(store, principal, service_uid, worker_uid):
-    with (_directory(store, owner=service_uid, private=True) as (root, root_info),
-          _directory(principal, owner=service_uid, parent=root, private=True) as (stable, stable_info),
-          _directory("w", owner=worker_uid, parent=stable) as (workspace, info)):
+def _workspace(store, principal, service, worker):
+    with (_directory(store, owner=service, private=True) as (root, root_info),
+          _directory(principal, owner=service, parent=root, private=True) as (stable, stable_info),
+          _directory("w", owner=worker, parent=stable) as (workspace, info)):
         if not root_info.st_dev == stable_info.st_dev == info.st_dev:
             raise _refusal()
         yield workspace, info
 
 
-def provision(store: Path, principal: str, *, service_uid: int, worker_uid: int) -> None:
+def provision(store: Path, principal: str, *, service_uid: int, worker_uid: int,
+              service_gid: int | None = None, worker_gid: int | None = None) -> None:
     """Create a redeemed worker's workspace or verify its existing protected root."""
-    if (sys.platform != "linux" or os.geteuid() != 0 or min(service_uid, worker_uid) <= 0
-            or service_uid == worker_uid or not PRINCIPAL.fullmatch(principal)
+    service = (service_uid, service_uid if service_gid is None else service_gid)
+    worker = (worker_uid, worker_uid if worker_gid is None else worker_gid)
+    if (sys.platform != "linux" or os.geteuid() != 0 or min(*service, *worker) <= 0
+            or service[0] == worker[0] or service[1] == worker[1] or not PRINCIPAL.fullmatch(principal)
             or store.anchor != "/" or ".." in store.parts):
         raise _refusal()
     protected(store.parent)
@@ -121,7 +124,7 @@ def provision(store: Path, principal: str, *, service_uid: int, worker_uid: int)
     root = os.open(store, flags)
     try:
         info = os.fstat(root)
-        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (service_uid, service_uid, 0o700):
+        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (*service, 0o700):
             raise _refusal()
         try:
             os.mkdir(principal, 0o700, dir_fd=root)
@@ -133,10 +136,10 @@ def provision(store: Path, principal: str, *, service_uid: int, worker_uid: int)
             if directory.st_dev != info.st_dev or stat.S_IMODE(directory.st_mode) != 0o700:
                 raise _refusal()
             if (directory.st_uid, directory.st_gid) == (0, 0):
-                _finish_workspace(stable, info.st_dev, service_uid, worker_uid, flags)
-            elif (directory.st_uid, directory.st_gid) != (service_uid, service_uid):
+                _finish_workspace(stable, info.st_dev, service, worker, flags)
+            elif (directory.st_uid, directory.st_gid) != service:
                 raise _refusal()
-            with _directory("w", owner=worker_uid, parent=stable) as (_, workspace):
+            with _directory("w", owner=worker, parent=stable) as (_, workspace):
                 if workspace.st_dev != info.st_dev:
                     raise _refusal()
             os.fsync(stable)
@@ -147,7 +150,7 @@ def provision(store: Path, principal: str, *, service_uid: int, worker_uid: int)
         os.close(root)
 
 
-def _finish_workspace(stable, device, service_uid, worker_uid, flags):
+def _finish_workspace(stable, device, service, worker, flags):
     if set(os.listdir(stable)) - {"w"}:
         raise _refusal()
     try:
@@ -157,15 +160,15 @@ def _finish_workspace(stable, device, service_uid, worker_uid, flags):
     fd = os.open("w", flags, dir_fd=stable)
     try:
         info = os.fstat(fd)
-        if (info.st_dev != device or (info.st_uid, info.st_gid) not in {(0, 0), (worker_uid, worker_uid)}
+        if (info.st_dev != device or (info.st_uid, info.st_gid) not in {(0, 0), worker}
                 or os.listdir(fd)):
             raise _refusal()
         os.fchmod(fd, 0o755)  # The service can traverse; the stable parent stays sealed.
-        os.fchown(fd, worker_uid, worker_uid)
+        os.fchown(fd, *worker)
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.fchown(stable, service_uid, service_uid)  # Publish only after the private worker directory is durable.
+    os.fchown(stable, *service)  # Publish only after the private worker directory is durable.
 
 
 def _empty_target(target):
@@ -247,8 +250,9 @@ def _seal_parent(kernel, cover, target):
         parent /= component
 
 
-def _enter(store, principal, target, service_uid, worker_uid, *, cover=None, shared=None):
-    if (sys.platform != "linux" or os.geteuid() != 0 or min(service_uid, worker_uid) <= 0 or service_uid == worker_uid
+def _enter(store, principal, target, service, worker, *, cover=None, shared=None):
+    if (sys.platform != "linux" or os.geteuid() != 0 or min(*service, *worker) <= 0
+            or service[0] == worker[0] or service[1] == worker[1]
             or not PRINCIPAL.fullmatch(principal) or store.anchor != "/" or target.anchor != "/"
             or {".."} & (set(store.parts) | set(target.parts)) or target == Path("/")):
         raise _refusal()
@@ -265,13 +269,13 @@ def _enter(store, principal, target, service_uid, worker_uid, *, cover=None, sha
         _empty_target(target)
     kernel = LinuxMount()
     shared_pin = _communal_source(shared) if shared is not None else nullcontext()
-    with _workspace(store, principal, service_uid, worker_uid) as (_, original), shared_pin:
+    with _workspace(store, principal, service, worker) as (_, original), shared_pin:
         kernel.private_namespace()
         if shared is not None:
             _bind_communal(kernel, shared)
         if anchor is not None:
             _synthetic_parent(kernel, target, cover, anchor)
-        with _workspace(store, principal, service_uid, worker_uid) as (reopened, current):
+        with _workspace(store, principal, service, worker) as (reopened, current):
             if _identity(current) != _identity(original):
                 raise _refusal()
             target_bytes = os.fsencode(target)
@@ -292,11 +296,12 @@ def enter(store: Path, principal: str, target: Path, *, service_uid: int, worker
     drop all worker capabilities, and create a distinct Landlock domain per
     worker which grants only this new procfs before running worker code.
     """
-    _enter(store, principal, target, service_uid, worker_uid)
+    _enter(store, principal, target, (service_uid, service_uid), (worker_uid, worker_uid))
 
 
 def enter_managed(store: Path, principal: str, prefix: Path, wolt: str, saved_cwd: Path,
-                  *, service_uid: int, worker_uid: int, cover: Path | None = None, shared: CommunalRoot | None = None):
+                  *, service_uid: int, worker_uid: int, service_gid: int | None = None, worker_gid: int | None = None,
+                  cover: Path | None = None, shared: CommunalRoot | None = None):
     """Present the broker-selected workspace at its verified original path."""
     if not NAME.fullmatch(wolt) or prefix.anchor != "/" or prefix == Path("/"):
         raise _refusal()
@@ -313,4 +318,6 @@ def enter_managed(store: Path, principal: str, prefix: Path, wolt: str, saved_cw
         if (source.anchor != "/" or ".." in source.parts or type(shared.read_only) is not bool
                 or any(path.is_relative_to(source) or source.is_relative_to(path) for path in sensitive)):
             raise _refusal()
-    _enter(store, principal, target, service_uid, worker_uid, cover=cover, shared=shared)
+    service = (service_uid, service_uid if service_gid is None else service_gid)
+    worker = (worker_uid, worker_uid if worker_gid is None else worker_gid)
+    _enter(store, principal, target, service, worker, cover=cover, shared=shared)

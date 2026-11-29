@@ -53,54 +53,57 @@ def preflight() -> None:
         raise ValueError("broker startup requires the no-sudo image")
 
 
-def owned(info) -> bool:
-    return (info.st_uid, info.st_gid) in {(0, 0), (SERVICE, SERVICE)}
+def owned(info, service_owner=None) -> bool:
+    return (info.st_uid, info.st_gid) in {(0, 0), service_owner or (SERVICE, SERVICE)}
 
 
-def fresh_store() -> None:
+def fresh_store(*, service_owner=None) -> None:
+    service = service_owner or (SERVICE, SERVICE)
     protected(STORE.parent.parent)
     STORE.parent.mkdir(mode=0o700, exist_ok=True)
     info = STORE.parent.lstat()
-    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or not owned(info):
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or not owned(info, service):
         raise ValueError("unsafe stale dummy directory")
     if {path.name for path in STORE.parent.iterdir()} - {STORE.name}:
         raise ValueError("unexpected dummy directory contents")
     if STORE.exists() or STORE.is_symlink():
         info = STORE.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(info):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(info, service):
             raise ValueError("unsafe stale dummy store")
         STORE.unlink()  # only this validated exact file; never read/adopt the old credential
     fd = os.open(STORE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
     with os.fdopen(fd, "w") as stream:
         os.fchmod(stream.fileno(), 0o400)
         stream.write(secrets.token_hex(16))
-        os.fchown(stream.fileno(), SERVICE, SERVICE)
-    os.chown(STORE.parent, SERVICE, SERVICE)
+        os.fchown(stream.fileno(), *service)
+    os.chown(STORE.parent, *service)
 
 
-def prepare_policy(*, require_mount=True) -> None:
+def prepare_policy(*, require_mount=True, service_owner=None) -> None:
     """The opt-in policy volume: a real mount, root-owned and empty on first use, then service-only."""
     path, run = dummy_broker.POLICY_DIR, dummy_broker.SOCKET.parent
+    service = service_owner or (SERVICE, SERVICE)
     protected(path.parent)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or (require_mount and not os.path.ismount(path)):
         raise ValueError("broker policy volume missing")
     if require_mount and (info.st_uid, info.st_gid) == (0, 0) and not any(path.iterdir()):
         os.chmod(path, 0o700)  # tighten first: an interrupted start stays root's, private and retryable
-        os.chown(path, SERVICE, SERVICE)
+        os.chown(path, *service)
     info = path.lstat()
-    if (info.st_uid, info.st_gid) != (SERVICE, SERVICE) or stat.S_IMODE(info.st_mode) != 0o700:
+    if (info.st_uid, info.st_gid) != service or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError("unsafe broker policy volume")
     protected(run.parent)
     run.mkdir(mode=0o711, exist_ok=True)  # searchable for the ordinary create socket, never listable
     info = run.lstat()
-    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o711 or not owned(info):
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o711 or not owned(info, service):
         raise ValueError("unsafe broker socket directory")
-    os.chown(run, SERVICE, SERVICE)
+    os.chown(run, *service)
 
 
-def prepare_folders(*, require_mount=True) -> list[str]:
+def prepare_folders(*, require_mount=True, service_owner=None) -> list[str]:
     """The opt-in private folder volume, prepared like the policy volume and handed to the broker only."""
+    service = service_owner or (SERVICE, SERVICE)
     protected(FOLDERS.parent)
     if not os.path.lexists(FOLDERS):
         return []  # unconfigured: no private storage at all
@@ -109,9 +112,9 @@ def prepare_folders(*, require_mount=True) -> list[str]:
         raise ValueError("private folder volume missing")
     if require_mount and (info.st_uid, info.st_gid) == (0, 0) and not any(FOLDERS.iterdir()):
         os.chmod(FOLDERS, 0o700)
-        os.chown(FOLDERS, SERVICE, SERVICE)
+        os.chown(FOLDERS, *service)
     info = FOLDERS.lstat()
-    if (info.st_uid, info.st_gid) != (SERVICE, SERVICE) or stat.S_IMODE(info.st_mode) != 0o700:
+    if (info.st_uid, info.st_gid) != service or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError("unsafe private folder volume")
     return [f"folders={FOLDERS}"]
 
@@ -170,6 +173,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
     if native is not None and admitted is not True:
         return 1
     telegram = native is None and CONFIG.read_text() == "dummy\ntelegram\n"
+    service = (SERVICE, SERVICE) if native is None else (native.service.uid, native.service.gid)
     children = []
     stopping = False
 
@@ -181,16 +185,16 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
     created = served = False
     owners = node = bridge = None
     try:
-        fresh_store()
+        fresh_store(service_owner=service)
         created = True
         if native is None:
             prepare_policy()
             served = True
             folders = prepare_folders()
         else:
-            prepare_policy(require_mount=False)
+            prepare_policy(require_mount=False, service_owner=service)
             served = True
-            folders = prepare_folders(require_mount=False)
+            folders = prepare_folders(require_mount=False, service_owner=service)
             if not folders:
                 return 1
         # Docker: opt-in by its own file. Native: the enrolled operator, bridge and port, with the isolation flag.
@@ -200,13 +204,14 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             owners = owner_startup.reserve(*settings, bridge_gid=native.bridge.gid if native is not None else None)
         owner_fds = owners.broker_fds() if owners else ()
 
+        identity_args = [] if native is None else [f"node={native.node.uid}", f"worker={native.worker.uid}"]
         broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(STORE),
                                    str(dummy_broker.POLICY_DIR), str(dummy_broker.SOCKET),
                                    *(["telegram"] if telegram else []), *folders,
-                                   *([f"node={native.node.uid}"] if native is not None else []),
+                                   *identity_args,
                                    *([owners.broker_option()] if owners else [])],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/",
-            user=SERVICE, group=SERVICE, extra_groups=[],
+            user=service[0], group=service[1], extra_groups=[],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, pass_fds=owner_fds)
         children.append(broker)
         ready = _ready(broker, lambda: stopping)

@@ -446,3 +446,123 @@ def test_offline_backup_locks_containing_volume_and_nested_lodge_root(pair_paths
     protected.backup_pair(volume, p["policy"], p["folders"], p["output"], tag, snapshot, wolts_dir=active)
     with data_lock(active, exclusive=False), data_lock(volume, exclusive=False):
         pass
+
+
+@pytest.fixture
+def workspace_source(pair_paths, tmp_path, monkeypatch):
+    p = pair_paths
+    monkeypatch.setattr(protected, "WORKER", (os.geteuid(), os.getegid()))
+    store = tmp_path / "workspace-store"
+    principal = "p-" + "a" * 32
+    work = store / principal / "w"
+    store.mkdir(mode=0o700)
+    work.parent.mkdir(mode=0o700)
+    work.mkdir(mode=0o750)
+
+    def write(*, selected=(principal,), initial_store=store, tag="workspace"):
+        return protected._backup_pair(p["wolts"], p["policy"], p["folders"], p["output"], tag,
+                                      lambda tag: ordinary(p, tag), workspace_store=initial_store,
+                                      workspace_ids=selected)
+
+    return store, work, write
+
+
+def test_internal_writer_emits_format_two_and_existing_writer_stays_legacy(workspace_source, pair_paths, fake_age):
+    from woltspace.workspace_archive import validate_workspace_members
+
+    store, work, write = workspace_source
+    (work / ".git").mkdir(mode=0o700)
+    data = (work / ".git" / "index")
+    data.write_bytes(b"fixture index")
+    data.chmod(0o600)
+    tool = work / "run"
+    tool.write_bytes(b"fixture executable")
+    tool.chmod(0o510)
+    (work / "repository").symlink_to(".git")
+    (work / "selected").symlink_to("repository/index")
+    archive, digest = write()
+    assert protected._digest(archive) == digest
+    with backup._decrypted(archive, FAKE_KEY) as source, tarfile.open(fileobj=source, mode="r|gz") as tar:
+        manifest = None
+        payloads = {}
+        members = []
+        for member in tar:
+            if member.name == protected.MANIFEST:
+                manifest = json.load(tar.extractfile(member))
+            elif member.name.startswith("workspaces"):
+                members.append(member)
+                if member.isfile():
+                    payloads[member.name] = tar.extractfile(member).read()
+    assert manifest["format"] == 2 and manifest["schema"] == 4
+    assert all(not name.startswith("workspaces") for name in manifest["files"])
+    plan = validate_workspace_members(members, manifest["workspaces"], (work.parent.name,),
+                                      lambda member: io.BytesIO(payloads[member.name]))
+    by_name = {entry.path.rsplit("/", 1)[-1]: entry for entry in plan}
+    assert by_name["workspaces"].role == "service" and by_name["w"].mode == 0o750
+    assert by_name["run"].mode == 0o510 and by_name["selected"].value == "repository/index"
+    assert set(payloads.values()) == {b"fixture index", b"fixture executable"}
+    assert not (pair_paths["folders"] / work.parent.name).exists()
+
+    _, legacy, _ = make_pair(pair_paths)
+    with backup._decrypted(legacy, FAKE_KEY) as source, tarfile.open(fileobj=source, mode="r|gz") as tar:
+        for member in tar:
+            assert not member.name.startswith("workspaces")
+            if member.name == protected.MANIFEST:
+                assert set(json.load(tar.extractfile(member))) == {"pair", "schema", "normal_sha256", "files"}
+
+
+@pytest.mark.parametrize("damage", ["link-escape", "hardlink", "fifo", "xattr", "mode", "mount", "owner", "source-change"])
+def test_workspace_writer_refuses_unsupported_or_changed_members(workspace_source, pair_paths, fake_age, monkeypatch, damage):
+    store, work, write = workspace_source
+    payload = work / "plain"
+    payload.write_bytes(b"fixture")
+    if damage == "link-escape":
+        (work / "outside").symlink_to("../plain")
+    elif damage == "hardlink":
+        (work / "linked").hardlink_to(payload)
+    elif damage == "fifo":
+        os.mkfifo(work / "pipe")
+    elif damage == "xattr":
+        os.setxattr(payload, "user.fixture", b"metadata")
+    elif damage == "mode":
+        payload.chmod(0o4700)
+    elif damage == "mount":
+        real = protected._mount_id
+
+        def mount_id(fd):
+            number = real(fd)
+            return number + 1 if os.fstat(fd).st_ino == payload.stat().st_ino else number
+
+        monkeypatch.setattr(protected, "_mount_id", mount_id)
+    elif damage == "owner":
+        monkeypatch.setattr(protected, "WORKER", (os.geteuid() + 1, os.getegid()))
+    elif damage == "source-change":
+        add = tarfile.TarFile.addfile
+
+        def change_after_serialization(tar, member, fileobj=None):
+            add(tar, member, fileobj)
+            if member.name.endswith("/w/plain"):
+                payload.write_bytes(b"changed")
+
+        monkeypatch.setattr(tarfile.TarFile, "addfile", change_after_serialization)
+
+    with pytest.raises(ValueError):
+        write()
+    assert not list(pair_paths["output"].glob("*protected*"))
+
+
+def test_workspace_writer_needs_selected_enrolled_ids_separate_store_and_stopped_lease(
+    workspace_source, pair_paths, fake_age
+):
+    from woltspace.lodge_storage import data_lock
+
+    store, work, write = workspace_source
+    p = pair_paths
+    for selected in ((), ("p-" + "b" * 32,), (work.parent.name,) * 2, ("../w",)):
+        with pytest.raises(ValueError, match="selection"):
+            write(selected=selected)
+    with pytest.raises(ValueError, match="separate"):
+        write(initial_store=p["folders"])
+    with data_lock(p["wolts"], exclusive=False), pytest.raises(BlockingIOError):
+        write()
+    assert not list(p["output"].iterdir())

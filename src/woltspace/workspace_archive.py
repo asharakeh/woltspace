@@ -113,14 +113,8 @@ def _match_member(member, entry):
         raise ValueError("workspace archive link target differs")
 
 
-def validate_workspace_members(members, manifest, principal_ids, open_file):
-    """Return a canonical immutable staging plan after validating headers, bytes and links.
-
-    Manifest is a sequence of typed records so duplicates remain observable.
-    Names are canonical POSIX archive paths. `open_file(TarInfo)` must return a
-    binary archive-member stream at offset zero. Header uid/gid are never used
-    as extraction authority. The caller must apply only validated logical roles.
-    """
+def validate_workspace_manifest(manifest, principal_ids):
+    """Validate immutable metadata and the whole internal link graph."""
     principals = frozenset(principal_ids)
     entries = {}
     for row in manifest:
@@ -141,6 +135,18 @@ def validate_workspace_members(members, manifest, principal_ids, open_file):
         if entry.kind == "link":
             _resolve_link(entries, entry)
 
+    return entries
+
+
+def validate_workspace_members(members, manifest, principal_ids, open_file):
+    """Return a canonical immutable staging plan after validating headers, bytes and links.
+
+    Manifest is a sequence of typed records so duplicates remain observable.
+    Names are canonical POSIX archive paths. `open_file(TarInfo)` must return a
+    binary archive-member stream at offset zero. Header uid/gid are never used
+    as extraction authority. The caller must apply only validated logical roles.
+    """
+    entries = validate_workspace_manifest(manifest, principal_ids)
     seen = set()
     for member in members:
         entry = entries.get(member.name)

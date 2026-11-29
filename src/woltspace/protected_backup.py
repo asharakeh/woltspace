@@ -16,11 +16,12 @@ import subprocess
 import sys
 import tempfile
 
-from . import backup, broker_startup, dummy_broker
+from . import backup, broker_startup, dummy_broker, protected_launcher, workspace_archive
 from .lodge_storage import data_lock
 
 ROOT = (0, 0)
 SERVICE = (broker_startup.SERVICE, broker_startup.SERVICE)
+WORKER = (protected_launcher.WORKER_UID, protected_launcher.WORKER_UID)
 MANIFEST = "protected-manifest.json"
 REGISTRY = "registry.db"
 FOLDERS = "folders"
@@ -141,8 +142,110 @@ class HashingReader:
         return data
 
 
+def _mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    raise ValueError("workspace mount identity is unavailable")
+
+
+def _workspace_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _write_workspace_members(tar, store, principals):
+    """Stream the selected, stopped store into a still-private protected archive."""
+    contents, root = [], workspace_archive.ROOT
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME | os.O_CLOEXEC
+
+    def write(parent, name, path, mount):
+        with ExitStack() as stack:
+            pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            stack.callback(os.close, pin)
+            info = os.fstat(pin)
+            current_mount = _mount_id(pin)
+            if mount is None:
+                mount = current_mount
+            elif current_mount != mount:
+                raise ValueError("workspace crosses a mount")
+            mode = stat.S_IMODE(info.st_mode)
+            service = path.count("/") <= 1
+            owner = SERVICE if service else WORKER
+            if (_owner(info) != owner or mode & 0o7000
+                    or (service and (mode != 0o700 or not stat.S_ISDIR(info.st_mode)))):
+                raise ValueError("unsupported workspace owner or mode")
+            member = tarfile.TarInfo(path)
+            member.mode, member.uid, member.gid, member.mtime = mode, *owner, int(info.st_mtime)
+            row = {"path": path, "mode": mode, "role": "service" if service else "worker"}
+            if stat.S_ISLNK(info.st_mode):
+                if os.listxattr(f"/proc/self/fd/{parent}/{name}", follow_symlinks=False):
+                    raise ValueError("workspace has unsupported extended attributes")
+                member.type, member.linkname = tarfile.SYMTYPE, os.readlink("", dir_fd=pin)
+                row.update(type="link", target=member.linkname)
+                tar.addfile(member)
+            elif stat.S_ISDIR(info.st_mode):
+                fd = os.open(".", flags | os.O_DIRECTORY, dir_fd=pin)
+                stack.callback(os.close, fd)
+                if os.listxattr(fd):
+                    raise ValueError("workspace has unsupported extended attributes")
+                member.type = tarfile.DIRTYPE
+                row["type"] = "directory"
+                tar.addfile(member)
+                names = sorted(os.listdir(fd))
+                if path == root:
+                    names = sorted(principals)
+                elif service and names != ["w"]:
+                    raise ValueError("stable-ID workspace directory must contain only w")
+                for child in names:
+                    write(fd, child, f"{path}/{child}", mount)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                # Open bytes through the previously verified inode, never by an
+                # ordinary writable name that could now point at another type.
+                fd = os.open(f"/proc/self/fd/{pin}", flags & ~os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    if (os.listxattr(fd) or _workspace_identity(os.fstat(fd)) != _workspace_identity(info)):
+                        raise ValueError("workspace inode changed or has unsupported extended attributes")
+                    member.size = info.st_size
+                    reader = HashingReader(stream)
+                    tar.addfile(member, reader)
+                    row.update(type="file", sha256=reader.digest.hexdigest())
+            else:
+                raise ValueError("workspace has an unsupported file type or link count")
+            if _workspace_identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _workspace_identity(info):
+                raise ValueError("workspace changed during archive")
+            contents.append(row)
+
+    parent = os.open(store.parent, flags | os.O_DIRECTORY)
+    try:
+        write(parent, store.name, root, None)
+    finally:
+        os.close(parent)
+    workspace_archive.validate_workspace_manifest(contents, principals)
+    return sorted(contents, key=lambda row: row["path"])
+
+
+def _workspace_principals(registry, requested):
+    ids = tuple(requested)
+    if (not ids or len(ids) != len(set(ids)) or
+            any(not isinstance(pid, str) or not dummy_broker.PRINCIPAL.fullmatch(pid) for pid in ids)):
+        raise ValueError("invalid workspace archive selection")
+    with closing(sqlite3.connect(registry.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        enrolled = {pid for (pid,) in db.execute("SELECT id FROM principals WHERE retired = 0 AND name IS NOT NULL")}
+    if not set(ids) <= enrolled:
+        raise ValueError("workspace archive selection is not enrolled")
+    return ids
+
+
 def backup_pair(data_root, policy, folders, output, pair_id, normal_backup, *, wolts_dir=None):
-    """Snapshot under the shared lease after the owner proves the lodge stopped."""
+    """Write the legacy protected archive through the supported backup interface."""
+    return _backup_pair(data_root, policy, folders, output, pair_id, normal_backup, wolts_dir=wolts_dir)
+
+
+def _backup_pair(data_root, policy, folders, output, pair_id, normal_backup, *, wolts_dir=None,
+                 workspace_store=None, workspace_ids=()):
+    """Internal candidate writer. Workspaces require an explicit trusted call."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pair_id):
         raise ValueError("invalid backup pair ID")
     with offline_lock(data_root, wolts_dir=wolts_dir):
@@ -160,6 +263,19 @@ def backup_pair(data_root, policy, folders, output, pair_id, normal_backup, *, w
         if encryption is None:
             raise ValueError("protected backup needs an age recipient")
         version = _registry(registry)
+        if workspace_store is not None:
+            workspace_store = workspace_store.absolute()
+            candidate = workspace_store.resolve(strict=True)
+            if candidate != workspace_store or any(
+                root == candidate or root in candidate.parents or candidate in root.parents
+                or os.path.samestat(root.stat(), candidate.stat())
+                for root in (data_root.resolve(), policy.resolve(), folders.resolve(), output.resolve())
+            ):
+                raise ValueError("workspace archive requires a separate protected store")
+            _directory(workspace_store, {SERVICE}, 0o700)
+            workspace_ids = _workspace_principals(registry, workspace_ids)
+        elif workspace_ids:
+            raise ValueError("workspace archive selection needs a store")
         archive = output / f"protected-{pair_id}.tar.gz.age"
         if os.path.lexists(archive) or os.path.lexists(archive.with_name(f".{archive.name}.part")):
             raise FileExistsError("protected backup already exists")
@@ -174,6 +290,9 @@ def backup_pair(data_root, policy, folders, output, pair_id, normal_backup, *, w
                     manifest["files"][member.name] = reader.digest.hexdigest()
                 else:
                     tar.addfile(member)
+            if workspace_store is not None:
+                manifest["format"] = 2
+                manifest["workspaces"] = _write_workspace_members(tar, workspace_store, workspace_ids)
             data = json.dumps(manifest).encode()
             meta = tarfile.TarInfo(MANIFEST)
             meta.mode, meta.size = 0o600, len(data)

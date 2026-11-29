@@ -14,6 +14,9 @@ def refuse(reason):
     sys.exit(1)
 
 
+with open("/proc/self/status") as status:  # no capability at all, or no answer
+    if next(x for x in status if x.startswith("CapEff:")).split()[1].strip("0"):
+        refuse("capabilities")
 with open(os.path.join(STORE, "grants")) as grants:  # broker-owned policy: "<principal> <path>" lines
     if f"{PRINCIPAL} {PATH}" not in grants.read().splitlines():
         refuse("no grant")

@@ -1,24 +1,29 @@
 """Two same-uid workers, each in a private view of its own w; root on a plain Linux VM, in an empty ROOT.
-`prove.py ROOT` runs acceptance items 1-5; `prove.py ROOT nocap`, under setpriv without CAP_SYS_ADMIN, item 6.
-Mounts happen only in each worker's new namespace; this process's own mounts are compared before and after."""
+`prove.py ROOT` runs items 1-5; `prove.py ROOT nocap`, under setpriv without CAP_SYS_ADMIN, item 6;
+`prove.py ROOT fail` stops on purpose with both workers alive, to show the teardown. Mounts happen only in each
+worker's new namespace; this process's own mounts are compared before and after."""
+import ctypes
 import hashlib
 import os
+import pwd
+import signal
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script's folder off the path
 import launch  # noqa: E402
 
-ROOT, HERE, NOCAP = Path(sys.argv[1]), Path(__file__).resolve().parent, sys.argv[2:] == ["nocap"]
+ROOT, HERE, MODE = Path(sys.argv[1]), Path(__file__).resolve().parent, (sys.argv[2:] or ["positive"])[0]
 STORE, VIEW, BIN, SEC = ROOT / "store", ROOT / "view", ROOT / "bin", ROOT / "sec"
-WORKER, BROKER, NODE = launch.WORKER, 992, 993
+WORKER, BROKER, NODE = launch.WORKER, 61992, 61993  # synthetic uids
 IDS = {"a": "p-" + "a" * 32, "b": "p-" + "b" * 32}
 W = {who: STORE / pid / "w" for who, pid in IDS.items()}
 sha = lambda data: hashlib.sha256(data).hexdigest()  # noqa: E731
-phase, pids = "setup", []
+phase = "setup"
 
 
 def make(path, uid, mode):
@@ -44,9 +49,8 @@ def read(path):  # the broker stand-in, for A
 
 
 def start(who, *argv):
-    pids.append(launch.start(W[who], VIEW / who, list(argv), {"PATH": "/usr/bin:/bin", "HOME": str(VIEW / who),
+    return (launch.start(W[who], VIEW / who, list(argv), {"PATH": "/usr/bin:/bin", "HOME": str(VIEW / who),
                                                               "TMPDIR": str(VIEW / who), "LANG": "C"}, [BIN]))
-    return pids[-1]
 
 
 def snapshot():  # every name under the store with owner, mode, mtime and identity; and our own mounts
@@ -79,6 +83,9 @@ def positive():
 
     phase = "peer"
     seen = [(s.st_mode, s.st_mtime_ns) for s in ((W["a"] / "note").stat(), (W["a"] / "out").stat())]
+    if MODE == "fail":
+        phase = "forced"  # A waits for its go and B is probing: both must be gone after the teardown
+        raise AssertionError
     start("b", "/usr/bin/python3", "-I", str(BIN / "probe.py"), str(VIEW / "a"), str(W["a"]), str(a), str(VIEW / "b/probe.log"))
     wait(W["b"] / "probe.log.done")
     lines = (W["b"] / "probe.log").read_text().splitlines()
@@ -124,24 +131,69 @@ def nocap():
     print("PASS 6 root without CAP_SYS_ADMIN: exit 127, no worker")
 
 
-try:
-    if not NOCAP:
+
+def users(uid):  # processes of a uid, by their real uid
+    found = []
+    for proc in Path("/proc").iterdir():
+        try:
+            if proc.name.isdigit() and int((proc / "status").read_text().split("Uid:")[1].split()[0]) == uid:
+                found.append(int(proc.name))
+        except (OSError, IndexError):
+            pass  # gone meanwhile
+    return found
+
+
+def teardown():
+    """Kill and reap every child of this process by exact pid. As a subreaper it also gets the orphaned
+    grandchildren; nothing is ever selected by uid."""
+    for _ in range(100):
+        kids = []
+        for proc in Path("/proc").iterdir():
+            try:
+                if proc.name.isdigit() and (proc / "stat").read_text().rsplit(")", 1)[1].split()[1] == str(os.getpid()):
+                    kids.append(int(proc.name))
+            except OSError:
+                pass
+        if not kids:
+            return
+        for pid in kids:
+            os.kill(pid, signal.SIGKILL)  # still unreaped children of ours: the pid cannot be reused
+            os.waitpid(pid, 0)
+    raise AssertionError
+
+
+def main():
+    global phase
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # a cancelled run still tears down
+        signal.signal(number, lambda *_: sys.exit(1))
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    for uid in (WORKER, BROKER, NODE):  # refuse synthetic uids the host already uses
+        try:
+            pwd.getpwuid(uid)
+            raise AssertionError
+        except KeyError:
+            assert not users(uid)
+    if MODE != "nocap":
         setup()
     before = snapshot()
-    nocap() if NOCAP else positive()
+    try:
+        nocap() if MODE == "nocap" else positive()
+    finally:
+        saved, phase = phase, "teardown"
+        teardown()
+        phase = saved
     phase = "cleanup"
-    for pid in pids:  # our own children, by exact pid; then no process of the worker uid may remain
-        os.kill(pid, 9)
-        os.waitpid(pid, 0)
-    deadline = time.monotonic() + 5
-    while subprocess.run(["pgrep", "-u", str(WORKER)], capture_output=True).stdout:
-        assert time.monotonic() < deadline, "a worker process outlived the run"
-        time.sleep(0.1)
+    assert not users(WORKER)
     after = snapshot()
-    assert after[1] == before[1], "this namespace's mounts changed"
-    assert (after[0] == before[0]) if NOCAP else [x[4] for x in after[0] if x[0].endswith("/w")] == [
-        x[4] for x in before[0] if x[0].endswith("/w")], "the store changed"
+    assert after[1] == before[1]  # this namespace's mounts
+    assert (after[0] == before[0]) if MODE == "nocap" else [x[4] for x in after[0] if x[0].endswith("/w")] == [
+        x[4] for x in before[0] if x[0].endswith("/w")]  # the store untouched, or at least every w the same inode
     print("PASS host mounts unchanged, w identity kept, store untouched where nothing ran; no worker left")
-except BaseException as exc:  # noqa: BLE001
-    print(f"::error::workspace-view phase={phase} {type(exc).__name__}: {exc}"[:400])
+
+
+try:
+    main()
+except BaseException as exc:  # noqa: BLE001  only the fixed annotation shape: a phase and a line of this file
+    frames = [f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename == __file__]
+    print(f"::error::broker-smoke phase={phase} line={frames[-1] if frames else 0}")
     sys.exit(1)

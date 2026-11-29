@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ordinary-stock-fixture"))
 import fence as F  # noqa: E402  the shipped fixture fence: same Landlock structures and seccomp table
 
-WORKER = 991
+WORKER = 61991  # synthetic for the proof (the product worker is 991); refused if the host uses it
 NEWNS, REC, PRIVATE, BIND, REMOUNT, NOSUID, NODEV = 0x20000, 0x4000, 1 << 18, 0x1000, 0x20, 2, 4
 F.LIB.mount.argtypes = [C.c_char_p, C.c_char_p, C.c_char_p, C.c_ulong, C.c_void_p]
 
@@ -55,7 +55,10 @@ def start(w, work, argv, env, reads=()) -> int:
         want = os.fstat(fd)
         if want.st_uid != WORKER:
             raise OSError("w is not the worker's own directory")
+        host = os.readlink("/proc/self/ns/mnt")
         F.checked(F.LIB.unshare(NEWNS))
+        if os.readlink("/proc/self/ns/mnt") == host:
+            raise OSError("still in the parent's mount namespace")
         _mount(None, b"/", REC | PRIVATE)  # nothing below propagates back to the host
         _mount(f"/proc/self/fd/{fd}".encode(), str(work).encode(), BIND)
         _mount(None, str(work).encode(), REMOUNT | BIND | NOSUID | NODEV)

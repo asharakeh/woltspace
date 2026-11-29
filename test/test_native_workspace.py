@@ -266,14 +266,15 @@ def test_managed_target_is_fixed_to_the_broker_name_under_the_installed_prefix(m
     store = Path("/var/lib/workspaces")
     principal = "p-" + "a" * 32
 
-    def enter(store, principal, target, service_uid, worker_uid, *, cover, shared):
+    def enter(store, principal, target, service, worker, *, cover, shared):
         assert shared is None
-        calls.append((store, principal, target, service_uid, worker_uid, cover))
+        calls.append((store, principal, target, service, worker, cover))
 
     monkeypatch.setattr(workspace, "_enter", enter)
     if case in {"safe", "home"}:
-        workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991, cover=anchor)
-        assert calls == [(store, principal, prefix / "alpha", 990, 991, anchor)]
+        workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991,
+                                service_gid=890, worker_gid=891, cover=anchor)
+        assert calls == [(store, principal, prefix / "alpha", (990, 890), (991, 891), anchor)]
     else:
         with pytest.raises(ValueError, match="native workspace view unavailable"):
             workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991, cover=anchor)

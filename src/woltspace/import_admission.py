@@ -220,7 +220,8 @@ def _stopped_record(parent, data_root, identity, verify_stopped, wolts_dir):
         yield fd, name, _read_record(fd, name, identity.lodge)
 
 
-def record_ordinary_successor(parent, data_root, lodge, migrated, verify_stopped, capture_predecessor, *, wolts_dir=None):
+def record_ordinary_successor(parent, data_root, lodge, migrated, verify_stopped, capture_predecessor, *,
+                              wolts_dir=None, before_intent=None):
     """Capture current ordinary storage and bind a fresh pair to the next attempt.
 
     The trusted callback captures and verifies both archive members under this
@@ -237,6 +238,8 @@ def record_ordinary_successor(parent, data_root, lodge, migrated, verify_stopped
             history = _read_record(fd, _outcome_name(previous.identity, previous.identity.generation - 1), lodge)
             if (history is not None and history.identity.generation + 1 == previous.identity.generation
                     and _ordinary_terminal(fd, history)):
+                if before_intent is not None:
+                    before_intent()
                 os.fsync(fd)
                 return previous.identity
         if previous is None or not _ordinary_terminal(fd, previous):
@@ -252,6 +255,8 @@ def record_ordinary_successor(parent, data_root, lodge, migrated, verify_stopped
             _publish(parent, fd, history_name, previous)
         elif history != previous:
             raise ValueError("ordinary recovery history differs")
+        if before_intent is not None:
+            before_intent()
         _publish(parent, fd, name, MigrationRecord("preparing", identity, earlier))
         return identity
 
@@ -267,12 +272,14 @@ def _ordinary_terminal(fd, record):
 
 
 def record_transition(parent, data_root, identity, state, verify_stopped, *, wolts_dir=None, earlier=None,
-                      observe_storage=None):
+                      observe_storage=None, before_intent=None):
     """Record intent or commit in its own offline lease; do not nest it in another lease."""
     if not isinstance(identity, RecoveryIdentity) or not identity.migrated or state not in ("preparing", "committed"):
         raise ValueError("invalid protected migration transition")
     if earlier is not None and (state != "preparing" or not isinstance(earlier, RecoveryIdentity)):
         raise ValueError("invalid earlier migration identity")
+    if before_intent is not None and state != "preparing":
+        raise ValueError("start fence requires a migration intent")
     with _stopped_record(parent, data_root, identity, verify_stopped, wolts_dir) as (fd, name, previous):
         if state == "committed":
             if previous is None or previous.state not in ("preparing", "committed") or previous.identity != identity:
@@ -291,6 +298,8 @@ def record_transition(parent, data_root, identity, state, verify_stopped, *, wol
         if previous is not None and previous.state == state and previous.identity == identity:
             if earlier is not None and earlier != previous.earlier:
                 raise ValueError("conflicting earlier migration identity")
+            if before_intent is not None:
+                before_intent()
             os.fsync(fd)
             return
         if state == "preparing":
@@ -313,6 +322,8 @@ def record_transition(parent, data_root, identity, state, verify_stopped, *, wol
                 next_record = MigrationRecord(state, identity, previous.active)
         else:
             next_record = replace(previous, state=state)
+        if before_intent is not None:
+            before_intent()
         _publish(parent, fd, name, next_record)
 
 

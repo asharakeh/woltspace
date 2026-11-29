@@ -67,6 +67,22 @@ def seal(root):
     _publish(_marker(root), MARKER)
 
 
+def unseal(root):
+    """Remove a verified start fence while the caller holds the stopped lease."""
+    if os.geteuid() != 0:
+        raise PermissionError("native enrollment requires root")
+    if required(root):
+        _marker(root).unlink()
+    try:
+        fd = os.open(ENROLLED, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def from_supervisor():
     """Consume one inherited packet from the actual privileged parent."""
     token = os.environ.pop(FD_ENV, "")

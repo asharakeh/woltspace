@@ -1,0 +1,45 @@
+import os
+from configparser import ConfigParser
+
+import pytest
+
+from woltspace import native_systemd as setup
+
+
+def test_unit_and_fixed_accounts_match_managed_service_paths():
+    unit = ConfigParser(interpolation=None)
+    unit.read_string(setup.UNIT.decode())
+    assert unit["Service"]["ExecStart"] == f"{setup.PYTHON} -IB -m woltspace.native_service"
+    assert unit["Service"]["KillMode"] == "mixed"
+    assert unit["Service"]["NoNewPrivileges"] == "yes"
+    assert b"woltspace-broker 990" in setup.USERS and b"woltspace-worker 991" in setup.USERS
+    assert b"/var/lib/woltspace-workspaces 0700" in setup.DIRS
+    assert set(setup.manifest()) == {setup.UNIT_PATH, setup.USERS_PATH, setup.DIRS_PATH}
+
+
+def test_host_files_publish_once_and_preserve_conflicts(tmp_path, monkeypatch):
+    first, second = tmp_path / "unit", tmp_path / "users"
+    inputs = {first: b"known unit\n", second: b"known users\n"}
+    second.write_text("administrator content\n")
+    with monkeypatch.context() as isolated:
+        isolated.setattr(setup.os, "geteuid", lambda: 0)
+        isolated.setattr(setup, "manifest", lambda: inputs)
+        isolated.setattr(setup.broker_startup, "protected", lambda _: None)
+        isolated.setattr(setup, "_matches", lambda path, content: path.read_bytes() == content)
+        with pytest.raises(ValueError, match="conflicting native service file"):
+            setup.install_files()
+        assert not first.exists() and second.read_text() == "administrator content\n"
+        second.unlink()
+        setup.install_files()
+        inodes = [path.stat().st_ino for path in inputs]
+        setup.install_files()
+    assert set(tmp_path.iterdir()) == set(inputs)
+    assert [path.stat().st_ino for path in inputs] == inodes
+    assert all(path.read_bytes() == data and path.stat().st_mode & 0o777 == 0o644 for path, data in inputs.items())
+
+
+def test_install_requires_root_before_opening_any_host_file(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 1)
+    monkeypatch.setattr(setup.broker_startup, "protected", lambda _: pytest.fail("opened a host file"))
+    with pytest.raises(PermissionError):
+        setup.install_files()

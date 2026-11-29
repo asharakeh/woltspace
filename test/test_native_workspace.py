@@ -141,7 +141,7 @@ def test_private_proc_requires_a_new_device(monkeypatch, fresh):
     assert mounts == [(b"proc", b"/proc", flags, b"proc", b"hidepid=ptraceable")]
 
 
-@pytest.mark.parametrize("condition", ["ready", "foreign", "swapped", "post-bind-changed", "proc-error"])
+@pytest.mark.parametrize("condition", ["ready", "restricted-source", "foreign", "swapped", "post-bind-changed", "proc-error"])
 def test_workspace_admission_stops_at_the_first_refusal(tmp_path, monkeypatch, condition):
     from contextlib import contextmanager
 
@@ -152,6 +152,10 @@ def test_workspace_admission_stops_at_the_first_refusal(tmp_path, monkeypatch, c
     calls = []
     mount = workspace.BIND
     remount = workspace.REMOUNT | workspace.BIND | workspace.NOSUID | workspace.NODEV
+    bound_flags = 0
+    if condition == "restricted-source":
+        remount |= workspace.RDONLY | workspace.NOEXEC
+        bound_flags = os.ST_RDONLY | os.ST_NOEXEC
 
     def identity(inode, uid):
         return SimpleNamespace(st_dev=1, st_ino=inode, st_uid=uid, st_gid=uid, st_mode=stat.S_IFDIR | 0o755)
@@ -190,13 +194,64 @@ def test_workspace_admission_stops_at_the_first_refusal(tmp_path, monkeypatch, c
         isolated.setattr(workspace, "LinuxMount", Kernel)
         isolated.setattr(workspace, "_mount_private_proc", private_proc)
         isolated.setattr(workspace.os.path, "ismount", lambda _path: False)
+        isolated.setattr(workspace.os, "statvfs", lambda _path: SimpleNamespace(f_flag=bound_flags))
         isolated.setattr(Path, "lstat", lambda path: next(targets) if path == target else pytest.fail("unexpected path"))
         claimed = "outside" if condition == "foreign" else principal
-        if condition == "ready":
+        if condition in {"ready", "restricted-source"}:
             workspace.enter(store, claimed, target, service_uid=service, worker_uid=worker)
         else:
             with pytest.raises(ValueError, match="native workspace view unavailable"):
                 workspace.enter(store, claimed, target, service_uid=service, worker_uid=worker)
 
-    stops = {"foreign": 0, "swapped": 3, "post-bind-changed": 5, "proc-error": 6, "ready": 6}
+    stops = {"foreign": 0, "swapped": 3, "post-bind-changed": 5, "proc-error": 6, "ready": 6, "restricted-source": 6}
     assert calls == expected[:stops[condition]]
+
+
+@pytest.mark.parametrize("case", ["safe", "name", "cwd", "prefix"])
+def test_managed_target_is_fixed_to_the_broker_name_under_the_installed_prefix(monkeypatch, case):
+    prefix = Path("/lodge/wolts") if case != "prefix" else Path("/")
+    wolt = "alpha" if case != "name" else "../alpha"
+    expected = prefix / ("beta" if case == "cwd" else wolt)
+    calls = []
+    store = Path("/var/lib/workspaces")
+    principal = "p-" + "a" * 32
+
+    def enter(store, principal, target, service_uid, worker_uid, *, managed):
+        calls.append((store, principal, target, service_uid, worker_uid, managed))
+
+    monkeypatch.setattr(workspace, "_enter", enter)
+    if case == "safe":
+        workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991)
+        assert calls == [(store, principal, prefix / "alpha", 990, 991, True)]
+    else:
+        with pytest.raises(ValueError, match="native workspace view unavailable"):
+            workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991)
+        assert not calls
+
+
+@pytest.mark.parametrize("case", ["safe", "changed-anchor", "unchanged-mount"])
+def test_synthetic_parent_verifies_anchor_and_created_mount(monkeypatch, tmp_path, case):
+    parent = tmp_path / "managed"
+    parent.mkdir()
+    target = parent / "alpha"
+    anchor = SimpleNamespace(st_dev=1, st_ino=2, st_uid=230, st_gid=230)
+    current = anchor if case != "changed-anchor" else SimpleNamespace(st_dev=1, st_ino=3, st_uid=230, st_gid=230)
+    mounted = SimpleNamespace(st_dev=1 if case == "unchanged-mount" else 2)
+    calls = []
+    kernel = SimpleNamespace(mount=lambda *args: calls.append(args))
+    actual_lstat = Path.lstat
+    actual_stat = Path.stat
+    with monkeypatch.context() as isolated:
+        isolated.setattr(Path, "lstat", lambda path: current if path == parent else actual_lstat(path))
+        isolated.setattr(Path, "stat", lambda path: mounted if path == parent else actual_stat(path))
+        isolated.setattr(workspace, "_empty_target", lambda child: calls.append(("verify", child)))
+        if case == "safe":
+            workspace._synthetic_parent(kernel, target, anchor)
+        else:
+            with pytest.raises(ValueError):
+                workspace._synthetic_parent(kernel, target, anchor)
+    tmpfs = (b"tmpfs", os.fsencode(parent), workspace.PARENT_FLAGS, b"tmpfs", b"mode=0755,size=64k,nr_inodes=8")
+    if case == "safe":
+        assert calls == [tmpfs, ("verify", target)] and target.is_dir()
+    else:
+        assert calls == ([tmpfs] if case == "unchanged-mount" else []) and not target.exists()

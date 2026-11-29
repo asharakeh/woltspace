@@ -8,10 +8,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .broker_startup import protected
-from .dummy_broker import PRINCIPAL
+from .dummy_broker import NAME, PRINCIPAL
 
 NEWNS, REC, PRIVATE = 0x20000, 0x4000, 1 << 18
 BIND, REMOUNT, RDONLY, NOSUID, NODEV, NOEXEC = 0x1000, 0x20, 1, 2, 4, 8
+PARENT_FLAGS = NOSUID | NODEV | NOEXEC
 
 
 def _refusal():
@@ -93,34 +94,85 @@ def _workspace(store, principal, service_uid, worker_uid):
         yield workspace, info
 
 
+def _empty_target(target):
+    info = target.lstat()
+    if ((info.st_uid, info.st_gid) != (0, 0) or not stat.S_ISDIR(info.st_mode)
+            or os.path.ismount(target) or any(target.iterdir())):
+        raise _refusal()
+
+
+def _synthetic_parent(kernel, target, anchor):
+    parent = target.parent
+    if _identity(parent.lstat()) != _identity(anchor):
+        raise _refusal()
+    kernel.mount(b"tmpfs", os.fsencode(parent), PARENT_FLAGS, b"tmpfs", b"mode=0755,size=64k,nr_inodes=8")
+    if parent.stat().st_dev == anchor.st_dev:
+        raise _refusal()
+    target.mkdir(mode=0o755)
+    _empty_target(target)
+
+
+def _enter(store, principal, target, service_uid, worker_uid, *, managed=False):
+    if (sys.platform != "linux" or os.geteuid() != 0 or min(service_uid, worker_uid) <= 0 or service_uid == worker_uid
+            or not PRINCIPAL.fullmatch(principal) or not store.is_absolute() or not target.is_absolute()
+            or {".."} & (set(store.parts) | set(target.parts)) or target == Path("/")):
+        raise _refusal()
+    protected(store.parent)
+    anchor = None
+    if managed:
+        parent = target.parent
+        protected(parent.parent)
+        anchor = parent.lstat()
+        if parent == Path("/") or parent.resolve(strict=True) != parent or not stat.S_ISDIR(anchor.st_mode):
+            raise _refusal()
+        os.chdir("/")  # The child must not retain a cwd under the covered host tree.
+    else:
+        protected(target)
+        _empty_target(target)
+    kernel = LinuxMount()
+    with _workspace(store, principal, service_uid, worker_uid) as (_, original):
+        kernel.private_namespace()
+        if anchor is not None:
+            _synthetic_parent(kernel, target, anchor)
+        with _workspace(store, principal, service_uid, worker_uid) as (reopened, current):
+            if _identity(current) != _identity(original):
+                raise _refusal()
+            target_bytes = os.fsencode(target)
+            kernel.mount(f"/proc/self/fd/{reopened}".encode(), target_bytes, BIND)
+        bound_flags = os.statvfs(target).f_flag
+        flags = REMOUNT | BIND | NOSUID | NODEV
+        if bound_flags & os.ST_RDONLY:
+            flags |= RDONLY
+        if bound_flags & os.ST_NOEXEC:
+            flags |= NOEXEC
+        kernel.mount(None, target_bytes, flags)
+        if anchor is not None:
+            parent = os.fsencode(target.parent)
+            kernel.mount(None, parent, REMOUNT | RDONLY | PARENT_FLAGS)
+            if os.listdir(parent) != [os.fsencode(target.name)] or not os.statvfs(parent).f_flag & os.ST_RDONLY:
+                raise _refusal()
+        if _identity(target.lstat()) != _identity(original):
+            raise _refusal()
+    _mount_private_proc(kernel.mount)
+
+
 def enter(store: Path, principal: str, target: Path, *, service_uid: int, worker_uid: int):
-    """Bind the verified source and private procfs in this single privileged child.
+    """Bind a private workspace and procfs in this single privileged child.
 
     The installer supplies the store and root-owned empty mountpoint. The broker
     supplies the stable ID. The caller must abandon the child on any failure,
     drop all worker capabilities, and create a distinct Landlock domain per
     worker which grants only this new procfs before running worker code.
     """
-    if (sys.platform != "linux" or os.geteuid() != 0 or min(service_uid, worker_uid) <= 0 or service_uid == worker_uid
-            or not PRINCIPAL.fullmatch(principal) or not store.is_absolute() or not target.is_absolute()
-            or {".."} & (set(store.parts) | set(target.parts)) or target == Path("/")):
+    _enter(store, principal, target, service_uid, worker_uid)
+
+
+def enter_managed(store: Path, principal: str, prefix: Path, wolt: str, saved_cwd: Path,
+                  *, service_uid: int, worker_uid: int):
+    """Present the broker-selected workspace at its verified original path."""
+    if not NAME.fullmatch(wolt) or not prefix.is_absolute() or prefix == Path("/"):
         raise _refusal()
-    protected(store.parent)
-    protected(target)
-    # The mount target has no data to obscure, and it can never be selected by a worker.
-    target_info = target.lstat()
-    if ((target_info.st_uid, target_info.st_gid) != (0, 0) or not stat.S_ISDIR(target_info.st_mode)
-            or os.path.ismount(target) or any(target.iterdir())):
+    target = prefix / wolt
+    if saved_cwd != target:
         raise _refusal()
-    kernel = LinuxMount()
-    with _workspace(store, principal, service_uid, worker_uid) as (_, original):
-        kernel.private_namespace()
-        with _workspace(store, principal, service_uid, worker_uid) as (reopened, current):
-            if _identity(current) != _identity(original):
-                raise _refusal()
-            target_bytes = os.fsencode(target)
-            kernel.mount(f"/proc/self/fd/{reopened}".encode(), target_bytes, BIND)
-        kernel.mount(None, target_bytes, REMOUNT | BIND | NOSUID | NODEV)
-        if _identity(target.lstat()) != _identity(original):
-            raise _refusal()
-    _mount_private_proc(kernel.mount)
+    _enter(store, principal, target, service_uid, worker_uid, managed=True)

@@ -75,7 +75,7 @@ def fence(own, port, reads=(), writes=(), folders=(), *, writable=()):
         grants += [(Path(p), READ) for p in reads]
         grants += [(Path(p), FOLDER) for p in folders]
         grants += [(Path(p), WRITE) for p in writes]  # files only: the launch's own notice request pipe
-        grants += [(Path(p), rights) for p in writable]
+        grants += [(Path(p), rights & ~(1 << 15)) for p in writable]  # omit device ioctls
         for path, access in grants:
             if not path.is_dir():
                 access &= FILE_ONLY

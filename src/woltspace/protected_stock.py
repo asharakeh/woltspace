@@ -206,8 +206,10 @@ def serve(fd, state, principal, *, native=None):
     managed_view = None
     if native is not None:
         host, wolt, cwd_digest = native
+        if pilot or host.communal_read_only is not True:
+            return 1
         workdir = launcher.managed_cwd(host.managed_prefix, wolt, cwd_digest)
-        communal = native_workspace.CommunalRoot(host.communal, host.communal_identity, host.communal_read_only)
+        communal = native_workspace.CommunalRoot(host.communal, host.communal_identity, True)
         managed_view = host, wolt, communal
     worker.ROOT, worker.WORKDIR = control, workdir
     marker = worker.new_pilot_marker() if pilot else None
@@ -277,14 +279,11 @@ enabled = false
                         if managed_view is None:
                             fence.fence(home, endpoint.server_port, reads, writes)
                         else:
-                            communal = managed_view[2]
-                            shared_read = (native_workspace.SHARED_VIEW,) if communal.read_only else ()
-                            shared_write = () if communal.read_only else (native_workspace.SHARED_VIEW,)
                             os.chdir(workdir)
                             if Path.cwd() != workdir:
                                 raise ValueError("protected launch refused")
-                            fence.fence(home, endpoint.server_port, (*reads, *shared_read), writes,
-                                        writable=(workdir, *shared_write))
+                            fence.fence(home, endpoint.server_port, reads, writes,
+                                        folders=(native_workspace.SHARED_VIEW,), writable=(workdir,))
                         binary = str(launcher.STOCK / "codex")
                         os.execve(binary, [binary, "app-server", "--listen", "stdio://"], env)
                     finally:

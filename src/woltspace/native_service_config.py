@@ -86,7 +86,7 @@ def _decode(data):
     read_only = value["communal_read_only"]
     if (not isinstance(identity, list) or len(identity) != 4
             or any(type(part) is not int or part < 0 for part in identity) or not identity[1]
-            or type(read_only) is not bool):
+            or read_only is not True):
         raise _refusal()
     node, bridge, human = _account(NODE, supervised=True), _account(BRIDGE, supervised=True), _account(operator)
     if len({node.uid, bridge.uid, human.uid}) != 3 or len({node.gid, bridge.gid, human.gid}) != 3:

@@ -24,7 +24,7 @@ def record(monkeypatch):
         "schema": 1, "operator": "operator", "data_root": "/home/operator/lodge",
         "managed_prefix": "/home/operator/lodge/wolts", "cover": "/home/operator",
         "workspaces": "/var/lib/woltspace-workspaces", "communal": "/home/operator/lodge/shared",
-        "communal_identity": [12, 42, 991, 991], "communal_read_only": False, "owner_port": 881,
+        "communal_identity": [12, 42, 991, 991], "communal_read_only": True, "owner_port": 881,
     }
 
 
@@ -34,6 +34,7 @@ def record(monkeypatch):
     ("managed_prefix", "/home/operator/lodge/../lodge/wolts"),
     ("workspaces", "/home/operator/private"), ("communal", "/srv/shared"),
     ("communal", "/home/operator/lodge/wolts/alpha"), ("communal_read_only", 1),
+    ("communal_read_only", False),
     ("communal_identity", [12, True, 1, 1]), ("operator", config.NODE),
     ("operator", "missing"), ("unexpected", "value"),
 ])

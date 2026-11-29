@@ -70,6 +70,20 @@ def _doctor(args) -> int:
     return 0 if doctor_ok(checks) else 1
 
 
+def _isolation_host_check(args) -> int:
+    from .doctor import doctor_ok
+    from .isolation_host_check import run_host_check
+
+    checks = run_host_check(args.node_user)
+    ok = doctor_ok(checks)
+    if args.json:
+        print(json.dumps({"ok": ok, "checks": [check.to_record() for check in checks]}, indent=2))
+    else:
+        for check in checks:
+            print(f"{check.status} {check.name}: {check.detail}")
+    return 0 if ok else 1
+
+
 def serve(
     *, host: str = "", port: int = 0, isolation: str = "", reload: bool = False,
     no_doctor: bool = False, log_level: str = "info", instance_id: str = "",
@@ -1537,6 +1551,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--isolation", choices=("host", "external"), default="host")
     doctor.add_argument("--no-port", action="store_true", help=argparse.SUPPRESS)
     doctor.set_defaults(func=_doctor)
+
+    host_check = sub.add_parser("isolation-host-check", help="read-only native Linux isolation prerequisites")
+    host_check.add_argument("--node-user", help="candidate unprivileged service account to inspect")
+    host_check.add_argument("--json", action="store_true")
+    host_check.set_defaults(func=_isolation_host_check)
 
     serve = sub.add_parser("serve", help="run the control plane in the foreground")
     serve.add_argument("--host", default="")

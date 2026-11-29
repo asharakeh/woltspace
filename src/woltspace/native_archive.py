@@ -36,7 +36,7 @@ def _leases(config, policy, folders, *external):
     for path in (config.data_root, active, config.workspaces, policy, folders):
         broker_startup.protected(path.parent)
     protected_backup._directory(active, {_node(config)}, 0o700)
-    with ExitStack() as stack:
+    with protected_backup.offline_lock(config.data_root, wolts_dir=active), ExitStack() as stack:
         for root in (policy, folders, config.workspaces):
             stack.enter_context(data_lock(root, exclusive=True))
         yield
@@ -44,9 +44,7 @@ def _leases(config, policy, folders, *external):
 
 def backup_stopped(config, policy, folders, output, pair_id, workspace_ids, verify_stopped):
     """Write a format-3 pair using the already verified native enrollment."""
-    with _leases(config, policy, folders, output), protected_backup.offline_lock(
-        config.data_root, wolts_dir=config.managed_prefix
-    ):
+    with _leases(config, policy, folders, output):
         if verify_stopped() is not True:
             raise ValueError("native backup requires stopped storage")
         return protected_backup._backup_pair_locked(
@@ -65,7 +63,7 @@ def restore_fresh(config, policy, folders, normal, archive, digest, identity, ve
     node = _node(config)
     service = protected_backup._role_owners(config)["service"]
     active, workspaces = config.managed_prefix, config.workspaces
-    with _leases(config, policy, folders, normal, archive), data_lock(active, exclusive=True):
+    with _leases(config, policy, folders, normal, archive):
         for member in (normal, archive):
             protected_backup._directory(member.parent, {protected_backup.ROOT}, 0o700)
             with protected_backup._archive_input(member) as stream:
@@ -75,15 +73,13 @@ def restore_fresh(config, policy, folders, normal, archive, digest, identity, ve
                     raise ValueError("native restore requires privately held archives")
         protected_backup._directory(workspaces, {protected_backup.ROOT, service}, 0o700)
 
-        def fresh():
-            if verify_stopped() is not True or any(active.iterdir()) or any(workspaces.iterdir()):
-                raise ValueError("native restore requires fresh stopped storage")
-            return True
+        if verify_stopped() is not True or any(active.iterdir()) or any(workspaces.iterdir()):
+            raise ValueError("native restore requires fresh stopped storage")
 
-        with protected_backup.stage_restore(
+        with protected_backup._stage_restore_locked(
             config.data_root, policy, folders, config.data_root / ".native-restore-check",
             normal, archive, digest, identity, destination_enrollment=config,
-            workspace_stage=workspaces / protected_backup.STAGE, verify_stopped=fresh,
+            workspace_stage=workspaces / protected_backup.STAGE,
         ) as staged:
             if staged.workspaces is None:
                 raise ValueError("native workspace restore needs protected workspaces")

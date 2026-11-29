@@ -18,7 +18,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'line=$LINENO; exit 1' INT TERM
-fresh() { roots+=("$(sudo -n mktemp -d /tmp/workspace-view.XXXXXX)"); }
+fresh() { roots+=("$(sudo -n mktemp -d /var/lib/workspace-view.XXXXXX)"); }
 run() { sudo -n env -i PATH=/usr/bin:/bin "$@"; }
 
 diagnose_forced() {
@@ -31,7 +31,7 @@ diagnose_forced() {
             esac
         elif [[ $entry =~ ^launch\ refused\ step=([a-z]+)$ ]]; then
             case ${BASH_REMATCH[1]} in
-                open|unshare|private|bind|remount|identity|proc|uid|fence|exec) launch_phase=launch-${BASH_REMATCH[1]} ;;
+                view|uid|fence|exec) launch_phase=launch-${BASH_REMATCH[1]} ;;
             esac
         fi
     done

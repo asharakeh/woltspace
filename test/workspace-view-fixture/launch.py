@@ -1,5 +1,5 @@
-"""Root launcher for one worker view: a private mount namespace with w bound on the working path, then
-uid 991, the fence (w as its own directory, with execute) and exec. Any failure before exec ends the
+"""Root launcher for one worker view: bind a private working path using the product mount module,
+then enter the shared worker UID and a separate fence before exec. Any failure before exec ends the
 child with 127: no worker process, never a fallback to another directory."""
 import ctypes as C
 import os
@@ -7,13 +7,15 @@ import stat
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ordinary-stock-fixture"))
+FIXTURE = Path(__file__).resolve().parent
+sys.path.insert(0, str(FIXTURE.parent.parent / "src"))
+sys.path.insert(0, str(FIXTURE.parent / "ordinary-stock-fixture"))
 import fence as F  # noqa: E402  the shipped fixture fence: same Landlock structures and seccomp table
 
+from woltspace.native_workspace import enter  # noqa: E402
+
 WORKER = 61991  # synthetic for the proof (the product worker is 991); refused if the host uses it
-NEWNS, REC, PRIVATE, BIND, REMOUNT, NOSUID, NODEV = 0x20000, 0x4000, 1 << 18, 0x1000, 0x20, 2, 4
-READONLY, NOEXEC = 1, 8
-F.LIB.mount.argtypes = [C.c_char_p, C.c_char_p, C.c_char_p, C.c_ulong, C.c_void_p]
+SERVICE = 61992
 
 
 def own_fence(own, reads=()):
@@ -42,71 +44,15 @@ def own_fence(own, reads=()):
     F.checked(F.LIB.prctl(22, 2, C.byref(F.Program(len(F.SECCOMP), table)), 0, 0))
 
 
-def _mount(source, target, flags, filesystem=None, options=None):
-    data = None if options is None else C.c_char_p(options)
-    F.checked(F.LIB.mount(source, target, filesystem, flags, data))
-
-
-def proc_restricted(mountinfo, device):
-    device_field = f"{os.major(device)}:{os.minor(device)}"
-    for line in mountinfo.splitlines():
-        entry, _, filesystem = line.partition(" - ")
-        fields, fs_fields = entry.split(), filesystem.split()
-        if len(fields) < 6 or fields[2:5] != [device_field, "/", "/proc"] or len(fs_fields) < 3:
-            continue
-        flags, options = set(fields[5].split(",")), set(fs_fields[2].split(","))
-        if (fs_fields[0] == "proc" and {"ro", "nosuid", "nodev", "noexec"} <= flags
-                and {"hidepid=ptraceable", "hidepid=4"} & options):
-            return True
-    return False
-
-
-def mount_private_proc():
-    inherited_device = os.stat("/proc").st_dev
-    _mount(b"proc", b"/proc", READONLY | NOSUID | NODEV | NOEXEC, b"proc", b"hidepid=ptraceable")
-    device = os.stat("/proc").st_dev
-    if device == inherited_device or not proc_restricted(Path("/proc/self/mountinfo").read_text(), device):
-        raise OSError("private proc mount could not be verified")
-
-
 def start(w, work, argv, env, reads=()) -> int:
     """Fork one worker on its own view of w; the parent gets the pid."""
     pid = os.fork()
     if pid:
         return pid
-    step = "open"
+    step = "view"
     try:
-        fd = os.open(w, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        want = os.fstat(fd)
-        if want.st_uid != WORKER:
-            raise OSError("w is not the worker's own directory")
-        step, host = "unshare", os.readlink("/proc/self/ns/mnt")
-        F.checked(F.LIB.unshare(NEWNS))
-        if os.readlink("/proc/self/ns/mnt") == host:
-            raise OSError("still in the parent's mount namespace")
-        step = "bind"
-        # A bind source must belong to the new mount namespace. Reopen it there
-        # and compare it to the pinned original before using the new descriptor.
-        source = os.open(w, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            current = os.fstat(source)
-            if (current.st_dev, current.st_ino, current.st_uid) != (want.st_dev, want.st_ino, WORKER):
-                raise OSError("workspace changed during namespace setup")
-            step = "private"
-            _mount(None, b"/", REC | PRIVATE)  # nothing below propagates back to the host
-            step = "bind"
-            _mount(f"/proc/self/fd/{source}".encode(), str(work).encode(), BIND)
-        finally:
-            os.close(source)
-            os.close(fd)
-        step = "remount"
-        _mount(None, str(work).encode(), REMOUNT | BIND | NOSUID | NODEV)
-        step = "identity"
-        got = os.stat(work, follow_symlinks=False)
-        if (got.st_dev, got.st_ino, got.st_uid) != (want.st_dev, want.st_ino, WORKER):
-            raise OSError("the working path is not w")
-        step = "proc"
-        mount_private_proc()  # Give each worker's Landlock domain only its new proc instance.
+        workspace = Path(w)
+        enter(workspace.parent.parent, workspace.parent.name, Path(work), service_uid=SERVICE, worker_uid=WORKER)
         step = "uid"
         os.setgroups([])
         os.setgid(WORKER)

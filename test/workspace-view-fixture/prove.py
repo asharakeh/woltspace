@@ -19,7 +19,7 @@ import launch  # noqa: E402
 
 ROOT, HERE, MODE = Path(sys.argv[1]), Path(__file__).resolve().parent, (sys.argv[2:] or ["positive"])[0]
 STORE, VIEW, BIN, SEC = ROOT / "store", ROOT / "view", ROOT / "bin", ROOT / "sec"
-WORKER, BROKER, NODE = launch.WORKER, 61992, 61993  # synthetic uids
+WORKER, BROKER, NODE = launch.WORKER, launch.SERVICE, 61993  # synthetic uids
 IDS = {"a": "p-" + "a" * 32, "b": "p-" + "b" * 32}
 W = {who: STORE / pid / "w" for who, pid in IDS.items()}
 sha = lambda data: hashlib.sha256(data).hexdigest()  # noqa: E731

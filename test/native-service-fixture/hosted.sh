@@ -18,7 +18,9 @@ config=/etc/woltspace
 install_root=/opt/woltspace
 python=$install_root/bin/python
 bootstrap=$config/native-bootstrap.py
-phase=preflight line=0 files=0 fixture= occupant= opt_original= opt_device= opt_inode=
+phase=preflight line=0 files=0 service_attempted=0 fixture= occupant= opt_original= opt_device= opt_inode=
+scenario=${1:-lifecycle}
+[[ $# -le 1 && ( $scenario == lifecycle || $scenario == inventory ) ]] || preflight_refused "$LINENO"
 run() { sudo -n env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c 'umask 022; exec "$@"' sh "$@"; }
 control() { run /usr/bin/systemctl "$@"; }
 product() { run /usr/bin/python3 -IBS "$bootstrap" "$@"; }
@@ -66,19 +68,23 @@ cleanup() {
         wait "$occupant" 2>/dev/null
     fi
     if (( files )); then
-        control stop "$unit" >/dev/null 2>&1
-        if control is-active --quiet "$unit"; then
-            printf '::error::broker-smoke phase=cleanup-active line=%s\n' "$LINENO"
-            exit 1
+        if (( service_attempted )); then
+            control stop "$unit" >/dev/null 2>&1
+            if control is-active --quiet "$unit"; then
+                printf '::error::broker-smoke phase=cleanup-active line=%s\n' "$LINENO"
+                exit 1
+            fi
+            control disable "$unit" >/dev/null 2>&1
         fi
-        control disable "$unit" >/dev/null 2>&1
         run rm -f -- "${owned_files[@]}"
         run rm -rf -- "${owned_roots[@]}"
-        control daemon-reload
+        if (( service_attempted )); then control daemon-reload; fi
         for name in woltspace-node woltspace-broker woltspace-worker woltspace-owner-bridge; do
-            if getent passwd "$name" >/dev/null; then run userdel "$name"; fi
-            if getent group "$name" >/dev/null; then run groupdel "$name"; fi
-            if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then status=1; fi
+            if (( service_attempted )); then
+                if getent passwd "$name" >/dev/null; then run userdel "$name"; fi
+                if getent group "$name" >/dev/null; then run groupdel "$name"; fi
+            fi
+            if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then status=1; removed=0; fi
         done
         for path in "${owned_roots[@]}" "${owned_files[@]}"; do
             if [[ -e $path || -L $path ]]; then status=1; removed=0; fi
@@ -159,10 +165,24 @@ PY
 phase=unsafe-package
 unsafe=$install_root/lib/writable-fixture.pth
 run install -m 0664 /dev/null "$unsafe"
-if product setup; then false; fi
+if [[ $scenario == inventory ]]; then
+    result=0
+    product check-mode || result=$?
+    [[ $result == 255 ]]
+else
+    service_attempted=1
+    if product setup; then false; fi
+fi
 [[ ! -e /etc/systemd/system/$unit && ! -e /run/woltspace-launch.sock ]]
 run rm -- "$unsafe"
 echo 'PASS group-writable installed Python tree refuses before service setup'
+
+if [[ $scenario == inventory ]]; then
+    phase=installed-tree-inventory
+    /usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py
+    run /usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py installed-tree
+    exit 0
+fi
 
 phase=bootstrap-check
 mode_status=0

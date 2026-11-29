@@ -11,7 +11,7 @@ import re
 import stat
 import subprocess
 
-from . import broker_startup, dummy_broker, protected_launcher
+from . import broker_startup, dummy_broker, native_bootstrap, protected_launcher
 from .doctor import DoctorCheck
 
 IDENTITIES = {broker_startup.SERVICE: "woltspace-broker", protected_launcher.WORKER_UID: "woltspace-worker"}
@@ -136,6 +136,20 @@ def _node_checks(name):
             DoctorCheck("node-sudo-policy", "warn", "Passwordless sudo policy is unverified without privileged inspection")]
 
 
+def _install_root_check():
+    root = native_bootstrap.INSTALL_ROOT
+    try:
+        if os.path.lexists(root):
+            native_bootstrap.verify_tree(root)
+            trusted = True
+        else:
+            trusted = stat.S_ISDIR(native_bootstrap._trusted_path(root.parent).st_mode)
+    except (OSError, ValueError, RuntimeError):
+        trusted = False
+    return _check("install-root-trust", trusted,
+                  "The Python install tree and its parents require root ownership, no group or world write, and no POSIX ACLs")
+
+
 def run_host_check(node_user=None):
     if platform.system() != "Linux":
         return [_check("platform", False, "Native isolation requires Linux")]
@@ -156,6 +170,7 @@ def run_host_check(node_user=None):
         _check("landlock", abi >= 6, f"Landlock ABI {max(abi, 0)} detected, ABI 6 required"),
         _check("systemd", systemd, "systemd as PID 1"),
         _check("system-python", python, "Protected system Python 3.11+ with tar extraction filters"),
+        _install_root_check(),
         _check("libseccomp", seccomp, "libseccomp.so.2 loads in a clean system Python"),
         *(_check(f"identity-{number}", _identity_available(number, name, users, groups), f"UID and GID {number} for {name}")
           for number, name in IDENTITIES.items()),

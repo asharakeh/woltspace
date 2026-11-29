@@ -40,7 +40,23 @@ def host_probes(monkeypatch):
     monkeypatch.setattr(host, "_runtime", lambda: (True, True))
     monkeypatch.setattr(host, "_mount_types", lambda: {Path("/"): "ext4"})
     monkeypatch.setattr(host, "_target_available", lambda *args: True)
+    monkeypatch.setattr(host, "_install_root_check", lambda: host._check("install-root-trust", True, "fixture"))
     return users, groups
+
+
+def test_install_root_check_refuses_existing_acl_and_reports_host_prerequisite(tmp_path, monkeypatch):
+    installed = tmp_path / "python"
+    installed.mkdir()
+
+    def reject(root):
+        assert root == installed
+        raise host.native_bootstrap._UnsafeInstallation("tree-acl")
+
+    monkeypatch.setattr(host.native_bootstrap, "INSTALL_ROOT", installed)
+    monkeypatch.setattr(host.native_bootstrap, "verify_tree", reject)
+    check = host._install_root_check()
+    assert check.name == "install-root-trust" and check.status == "fail"
+    assert "no POSIX ACLs" in check.detail
 
 
 def test_cli_checks_supported_host_even_with_feature_off(host_probes, monkeypatch, capsys):

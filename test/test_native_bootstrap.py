@@ -30,8 +30,25 @@ def installation(tmp_path, monkeypatch):
         return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=0)
 
     monkeypatch.setattr(Path, "lstat", root_stat)
+    monkeypatch.setattr(os, "listxattr", lambda *_, **__: [], raising=False)
     monkeypatch.setattr(boot, "_trusted_path", lambda path: boot._trusted(path))
     return prefix, python
+
+
+@pytest.mark.parametrize(("entry", "attribute"), [
+    (".", "system.posix_acl_default"), ("lib/configured.pth", "system.posix_acl_access"),
+])
+def test_bootstrap_refuses_posix_acl_even_with_safe_mode_bits(installation, monkeypatch, entry, attribute):
+    prefix, python = installation
+
+    def attributes(path, *, follow_symlinks):
+        assert not follow_symlinks
+        return [attribute] if path == prefix / entry else []
+
+    monkeypatch.setattr(os, "listxattr", attributes)
+    with pytest.raises(boot._UnsafeInstallation) as error:
+        boot.verify_tree(prefix, python)
+    assert error.value.category == "tree-acl"
 
 
 @pytest.mark.parametrize("defect", [
@@ -101,6 +118,21 @@ def test_invalid_installation_never_executes_installed_code(monkeypatch, capsys)
     monkeypatch.setattr(os, "execve", lambda *_: pytest.fail("unvalidated packages loaded"))
     assert boot.main(["serve"]) == 255
     assert capsys.readouterr().err == "Native Python installation is unavailable\n"
+
+
+@pytest.mark.parametrize(("action", "diagnostics", "suffix"), [
+    ("check-mode", "1", " (tree-mode)"), ("check-mode", "", ""), ("serve", "1", ""),
+])
+def test_validation_diagnostics_are_fixed_and_fixture_only(monkeypatch, capsys, action, diagnostics, suffix):
+    def bad_tree():
+        raise boot._UnsafeInstallation("tree-mode")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot, "_trusted_path", lambda _: SimpleNamespace(st_mode=0o100644))
+    monkeypatch.setattr(boot, "verify_tree", bad_tree)
+    monkeypatch.setenv("WOLTSPACE_NATIVE_FIXTURE_DIAGNOSTICS", diagnostics)
+    assert boot.main([action]) == 255
+    assert capsys.readouterr().err == f"Native Python installation is unavailable{suffix}\n"
 
 
 def test_bootstrap_refuses_before_import_when_its_own_file_is_not_regular(monkeypatch):

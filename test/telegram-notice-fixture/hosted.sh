@@ -14,6 +14,7 @@ name=telegram-notice-${run_id,,}
 base=$name:base
 image=$name:fixture
 volume=$name-secrets
+folder_volume=$name-folders  # only with the folder proof: the broker's own private folder volume
 pid= container= owned= phase=setup line=1 also=  # also: one more fixed phase reported with the primary one
 trap 'line=$LINENO' ERR
 cleanup() {  # the failed phase and line first, as they were; a teardown failure separately, never in their place
@@ -28,6 +29,9 @@ cleanup() {  # the failed phase and line first, as they were; a teardown failure
     if [[ $owned ]]; then
         if docker container inspect "$name"; then docker rm -f "$name" || { failed=${failed:-container} at=${at:-$LINENO}; }; fi
         if docker volume inspect "$volume"; then docker volume rm "$volume" || { failed=${failed:-volume} at=${at:-$LINENO}; }; fi
+        if [[ ${folder_volume:-} ]] && docker volume inspect "$folder_volume"; then
+            docker volume rm "$folder_volume" || { failed=${failed:-volume} at=${at:-$LINENO}; }
+        fi
         for target in "$image" "$base"; do
             if docker image inspect "$target"; then docker image rm "$target" || { failed=${failed:-image} at=${at:-$LINENO}; }; fi
         done
@@ -39,7 +43,7 @@ cleanup() {  # the failed phase and line first, as they were; a teardown failure
 }
 trap cleanup EXIT
 trap 'line=$LINENO; exit 1' INT TERM
-if docker container inspect "$name" || docker volume inspect "$volume" ||
+if docker container inspect "$name" || docker volume inspect "$volume" || docker volume inspect "$folder_volume" ||
    docker image inspect "$base" || docker image inspect "$image"; then exit 1; fi
 owned=1
 export HOME="$root/home" WOLTSPACE_WOLTS_DIR="$root/wolts" WOLTSPACE_LOCAL=true
@@ -192,10 +196,15 @@ sys.exit(1 if alive else 0)' "$1" "$2"
 
 phase=boot
 docker volume create "$volume"
+folder_mount=()
+if [[ $folder_proof == folders ]]; then
+    docker volume create "$folder_volume"
+    folder_mount=(-v "$folder_volume:/var/lib/woltspace-private-folders")
+fi
 container=$(docker create --name "$name" --network none --security-opt no-new-privileges \
     -e WOLTSPACE_FEATURE_ISOLATION=true -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e ENABLE_TELEGRAM_BOT=true -e TELEGRAM_ALLOWED_USERS=42 -e TELEGRAM_BOT_TOKEN=fixture-only \
-    -v "$volume:/var/lib/woltspace-secrets" -v "$WOLTSPACE_WOLTS_DIR:/workspace/wolts:rw" \
+    -v "$volume:/var/lib/woltspace-secrets" "${folder_mount[@]}" -v "$WOLTSPACE_WOLTS_DIR:/workspace/wolts:rw" \
     -v "$WOLTSPACE_WOLTS_DIR/.claude:/home/node/.claude:rw" -v "$root/ledger:/fixture" "$image")
 [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$container") == none ]]
 docker start "$container"

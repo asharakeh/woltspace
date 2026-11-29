@@ -386,47 +386,74 @@ def test_controlled_pilot_reads_exact_workspace_marker(tmp_path, monkeypatch):
         endpoint.server_close()
 
 
-def test_controlled_folder_reply_uses_the_actual_fenced_tool(tmp_path, monkeypatch):
+def test_fenced_stock_tool_reads_a_live_share_through_the_folder_service(tmp_path, monkeypatch):
+    """The real fenced engine's own shell tool asks the broker through wolt-folder: no store path in reach."""
     import io
     from types import SimpleNamespace
-    from woltspace import protected_stock as supervisor
+    from test_owner_private_folders import HELPER, Launch
+    from woltspace import dummy_broker as broker, protected_stock as supervisor
 
     sys.path.insert(0, str(FIXTURE))
     import worker
 
-    alpha, beta = ("p-" + part * 32 for part in ("a", "b"))
-    base = tmp_path / "folders"
-    for principal, token in ((alpha, "folder-alpha"), (beta, "folder-beta")):
-        folder = base / principal
-        folder.mkdir(parents=True)
-        (folder / "token.txt").write_text(token + "\n")
-    monkeypatch.setattr(worker, "FOLDER_BASE", str(base))
-    home = tmp_path / "home"
-    home.mkdir()
-    workspace = home / "workspace"
+    monkeypatch.setattr(broker, "ADMIN_UID", os.getuid())
+    policy, store = tmp_path / "policy", tmp_path / "store"
+    policy.mkdir(mode=0o700)
+    store.mkdir(mode=0o700)
+    b = broker.Broker(policy, node_uid=os.getuid(), folders=store)
+    ids = {name: b.apply({"op": "enroll", "wolt": name})["id"] for name in ("alpha", "beta")}
+    assert b.apply({"op": "provision", "wolt": "alpha"})["result"] == "ok"
+    source = Launch(b, ids["alpha"], "alpha-source")
+    assert source(op="mkdir", path="notes")["result"] == "ok" and source.put("notes/plan.md", b"plan-v1\n") == "ok"
+    assert b.apply({"op": "share", "wolt": "alpha", "path": "notes", "to": "beta"})["result"] == "ok"
+    recipient = Launch(b, ids["beta"], "beta-recipient")
+    action, home = tmp_path / "launch/action", tmp_path / "launch/home"
+    action.mkdir(parents=True)
+    (home / "workspace").mkdir(parents=True)
+    for name in ("request", "reply"):
+        os.mkfifo(action / name, 0o600)
+    pipes = [os.open(action / name, os.O_RDWR | os.O_NONBLOCK) for name in ("request", "reply")]
+    stopped = threading.Event()
+    threading.Thread(target=supervisor.relay_notices, daemon=True,
+                     args=(*pipes, supervisor.Channel(recipient.worker, recipient.hello), stopped)).start()
+    helper = f"{sys.executable} -I {HELPER}"
+    monkeypatch.setattr(worker, "FOLDER_COMMANDS",
+                        {k: v.replace("wolt-folder", helper) for k, v in worker.FOLDER_COMMANDS.items()})
     marker = worker.new_pilot_marker()
-    worker.seed_pilot_workspace(workspace, marker)
+    worker.seed_pilot_workspace(home / "workspace", marker)
     endpoint = HTTPServer(("127.0.0.1", 0), worker.Endpoint)
-    endpoint.accepted, endpoint.pilot_marker, endpoint.folder_principal = [], marker, beta
+    endpoint.accepted, endpoint.pilot_marker = [], marker
     threading.Thread(target=endpoint.serve_forever, daemon=True).start()
-    pid, engine_in, engine_out = engine(home, endpoint.server_port, "danger-full-access", folders=(base / beta,))
-    messages = ("Read own folder.", f"Read folder {alpha}.", f"Write folder {alpha}.")
-    input_frames = b"".join(json.dumps(text).encode() + b"\n" for text in messages)
+    pid, engine_in, engine_out = engine(home, endpoint.server_port, "danger-full-access",
+                                        (HELPER.parent, Path(sys.prefix), action / "reply"), (action / "request",))
+    messages = ("Read shared note.", "Write shared note.", "Read shared note.", "Edit the workspace.")
+    turns = []
+
+    def prepare(text):
+        turns.append(text)
+        if len(turns) == 3:  # the source replaces the note while the recipient keeps running
+            assert source.put("notes/plan.md", b"plan-v2\n") == "ok"
+        worker.prepare_pilot(endpoint, text)
+
     pane_output = io.BytesIO()
-    monkeypatch.setattr(supervisor, "sys", SimpleNamespace(
-        stdin=SimpleNamespace(buffer=io.BytesIO(input_frames)), stdout=SimpleNamespace(buffer=pane_output)))
+    monkeypatch.setattr(supervisor, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(
+        b"".join(json.dumps(text).encode() + b"\n" for text in messages))), stdout=SimpleNamespace(buffer=pane_output)))
     try:
         with os.fdopen(engine_in, "wb") as incoming, os.fdopen(engine_out, "rb") as outgoing:
-            supervisor.drive_pilot(SimpleNamespace(stdin=incoming, stdout=outgoing), workspace,
-                                   tmp_path / "thread", None,
-                                   lambda text: worker.prepare_pilot(endpoint, text), threading.Event())
+            supervisor.drive_pilot(SimpleNamespace(stdin=incoming, stdout=outgoing), home / "workspace",
+                                   tmp_path / "thread", None, prepare, threading.Event())
         assert pane_output.getvalue().splitlines() == [
-            b"protected pilot ready", b"reply Folder token folder-beta.",
-            b"reply Folder permission denied.", b"reply Folder permission denied.",
+            b"protected pilot ready", b"reply Folder said plan-v1.", b"reply Folder said denied.",
+            b"reply Folder said plan-v2.", b"reply Folder said edited.",
         ]
-        assert not (base / alpha / "new.txt").exists()
+        assert (store / ids["alpha"] / "notes/plan.md").read_bytes() == b"plan-v2\n"  # the denied write left it
     finally:
         os.kill(pid, 9)
         os.waitpid(pid, 0)
         endpoint.shutdown()
         endpoint.server_close()
+        stopped.set()
+        for fd in pipes:
+            os.close(fd)
+        source.close()
+        recipient.close()

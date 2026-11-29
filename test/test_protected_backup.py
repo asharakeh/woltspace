@@ -335,28 +335,28 @@ def test_digest_tracks_the_bytes_streamed_into_the_tar(pair_paths, fake_age, mon
 
 
 @pytest.mark.parametrize("version", [3, 4])
-def test_current_schema_and_v3_restore_without_migrating_staged_bytes(
-    pair_paths, fake_age, monkeypatch, version
-):
+def test_current_schema_and_v3_restore_without_migrating_staged_bytes(pair_paths, fake_age, version):
+    """Current v4 bytes (with a folder grant) and exact v3 bytes both restore as they were, unmigrated."""
     p = pair_paths
-    v3 = dummy_broker.EXPECTED
-    extension = """CREATE TABLE synthetic_folders (principal TEXT REFERENCES principals);
-                   PRAGMA user_version = 4;"""
-    with closing(sqlite3.connect(":memory:")) as expected:
-        expected.executescript(dummy_broker.SCHEMA + extension)
-        monkeypatch.setattr(dummy_broker, "EXPECTED", expected)
-        monkeypatch.setattr(dummy_broker, "EXPECTED_V3", v3, raising=False)
-        registry = p["policy"] / "registry.db"
+    registry = p["policy"] / "registry.db"
+    with closing(sqlite3.connect(registry)) as db:
         if version == 4:
-            with closing(sqlite3.connect(registry)) as db:
-                db.executescript(extension)
-                db.execute("INSERT INTO synthetic_folders SELECT id FROM principals WHERE retired = 0")
-                db.commit()
-        original = registry.read_bytes()
-        normal, archive, digest = make_pair(p)
-        with stage(p, normal, archive, digest) as result:
-            assert result.registry.read_bytes() == original
-            assert protected._registry(result.registry) == version
+            db.execute("INSERT INTO folders SELECT id FROM principals WHERE retired = 0")
+            db.execute("INSERT INTO shares SELECT id, 'notes', id, 'g-' || id FROM principals WHERE retired = 0")
+        db.commit()
+    if version == 3:
+        registry.unlink()
+        with closing(sqlite3.connect(registry)) as db:
+            db.executescript(f"{dummy_broker.TABLES}{dummy_broker.CREATES}{dummy_broker.SESSION_COLUMN}"
+                             " PRAGMA user_version = 3;")
+            db.execute("INSERT INTO principals VALUES (?, ?, ?)", ("p-" + "a" * 32, "renamed", 0))
+            db.commit()
+        registry.chmod(0o600)
+    original = registry.read_bytes()
+    normal, archive, digest = make_pair(p)
+    with stage(p, normal, archive, digest) as result:
+        assert result.registry.read_bytes() == original
+        assert protected._registry(result.registry) == version
 
 
 def test_promoted_ordinary_inode_stays_locked_until_policy_admission(pair_paths, fake_age, monkeypatch):

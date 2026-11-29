@@ -1,44 +1,30 @@
-# Sourced by the disposable protected pilot harness after isolated boot.
+# Sourced by the disposable protected pilot harness after isolated boot (stock-pilot folders).
+# Private folders through the broker service: ordinary stock workers use wolt-folder on their own
+# bound channel; the broker's volume stays closed to every worker and ordinary uid. Synthetic only.
 phase=folders-preflight
-folder_root=/var/lib/woltspace-private-folders
-folder_policy=/etc/woltspace/private-folders.json
+store=/var/lib/woltspace-private-folders
 alpha_id=$(field id <<<"$alpha_enrollment")
 beta_id=$(field id <<<"$beta_enrollment")
-delta_enrollment=$(admin enroll delta)
-[[ $(field result <<<"$delta_enrollment") == ok ]]
-delta_id=$(field id <<<"$delta_enrollment")
-missing_id=p-00000000000000000000000000000000
-for id in "$alpha_id" "$beta_id" "$delta_id"; do [[ $id =~ ^p-[0-9a-f]{32}$ && $id != "$missing_id" ]]; done
-[[ $alpha_id != "$beta_id" && $alpha_id != "$delta_id" && $beta_id != "$delta_id" ]]
-inside sh -ec '
-    install -d -m 0711 "$1"
-    shift
-    base=/var/lib/woltspace-private-folders
-    for token in folder-alpha folder-beta folder-delta; do
-        install -d -m 0755 "$base/$1"
-        printf "%s\n" "$token" >"$base/$1/token.txt"
-        chmod 0644 "$base/$1/token.txt"
-        shift
+[[ $alpha_id =~ ^p-[0-9a-f]{32}$ && $beta_id =~ ^p-[0-9a-f]{32}$ && $alpha_id != "$beta_id" ]]
+[[ $(inside stat -c '%U:%G %a' /usr/bin/wolt-folder) == 'root:root 755' ]]  # the shipped helper
+[[ $(inside stat -c '%u:%g %a' "$store") == '990:990 700' ]]  # handed to the broker at startup
+[[ $(admin provision alpha) == "{\"result\": \"ok\", \"id\": \"$alpha_id\"}" ]]
+[[ $(inside stat -c '%u:%g %a' "$store/$alpha_id") == '990:990 700' ]]
+denied_outside() {  # real uid separation: the worker uid and the ordinary node uid, unfenced
+    local who
+    for who in 991:991 node; do
+        if docker exec -u "$who" "$container" ls "$store"; then return 1; fi
+        if docker exec -u "$who" "$container" stat "$store/$alpha_id"; then return 1; fi
+        if docker exec -u "$who" "$container" chmod 700 "$store"; then return 1; fi
+        if docker exec -u "$who" "$container" sh -c "cat $store/*/notes/plan.md"; then return 1; fi
     done
-' sh "$folder_root" "$alpha_id" "$beta_id" "$delta_id"
-write_policy() {
-    docker exec -i -u 0 "$container" sh -ec 'umask 077; cat >"$1.next"; mv -f -- "$1.next" "$1"' sh "$folder_policy"
 }
-write_policy <<< '{}'
-[[ $(inside stat -c '%u:%g %a' "$folder_policy") == '0:0 600' ]]
-[[ $(inside stat -c '%u:%g %a' "$folder_root") == '0:0 711' ]]
-for id in "$alpha_id" "$beta_id" "$delta_id"; do
-    [[ $(inside stat -c '%u:%g %a' "$folder_root/$id") == '0:0 755' ]]
-    [[ $(inside stat -c '%u:%g %a' "$folder_root/$id/token.txt") == '0:0 644' ]]
-done
-# The shared UID can read either file without the launch fence.
-[[ $(docker exec -u 991:991 "$container" cat "$folder_root/$alpha_id/token.txt" "$folder_root/$beta_id/token.txt") ==     $'folder-alpha\nfolder-beta' ]]
 
 folder_post() {
     local route=$1 prompt=$2
     post "$route" "$(python3 -c 'import json,sys; print(json.dumps({"prompt":sys.argv[1]}))' "$prompt")" >/dev/null
 }
-folder_turn() {
+folder_turn() {  # one more turn in the same running session, and its exact reply line
     local session=$1 pane=$2 prompt=$3 reply=$4 count
     count=$(pane_count "$pane" "$reply")
     folder_post "/sessions/$session/resume" "$prompt"
@@ -56,109 +42,68 @@ folder_stop() {
     gone "$engine_pid" "$engine_start"
     inside sh -ec 'test ! -e "$1/action"' sh "$a_state"
 }
-
-phase=folders-own
-a=$(post /sessions/new/lodge '{"wolt":"alpha","prompt":"Read own folder."}' | field name)
-b=$(post /sessions/new/lodge '{"wolt":"beta","prompt":"Read own folder."}' | field name)
-a_pane=$(api "/sessions/$a" | field runtime pane_id)
-b_pane=$(api "/sessions/$b" | field runtime pane_id)
-wait_for shows "$a_pane" 'Folder token folder-alpha.' 1
-wait_for shows "$b_pane" 'Folder token folder-beta.' 1
-folder_identity "$a"
-folder_identity "$b"
-b_state=$a_state
-b_thread=$(inside cat "$b_state/control/thread")
-[[ -n $b_thread ]]
-folder_turn "$a" "$a_pane" "Read folder $beta_id." 'Folder permission denied.'
-folder_turn "$b" "$b_pane" "Read folder $alpha_id." 'Folder permission denied.'
-
-phase=folders-share
-printf '{"%s":["%s"]}\n' "$beta_id" "$alpha_id" | write_policy
-folder_turn "$b" "$b_pane" "Read folder $alpha_id." 'Folder permission denied.'
-folder_stop "$b"
-folder_post "/sessions/$b/resume" "Read folder $alpha_id."
-b_pane=$(api "/sessions/$b" | field runtime pane_id)
-wait_for shows "$b_pane" 'Folder token folder-alpha.' 1
-folder_identity "$b"
-[[ $a_state == "$b_state" && $(inside cat "$b_state/control/thread") == "$b_thread" ]]
-folder_turn "$b" "$b_pane" "Write folder $alpha_id." 'Folder permission denied.'
-inside sh -ec 'test ! -e "$1/new.txt"' sh "$folder_root/$alpha_id"
-folder_turn "$a" "$a_pane" "Read folder $beta_id." 'Folder permission denied.'
-folder_turn "$b" "$b_pane" 'Read own folder.' 'Folder token folder-beta.'
-
-phase=folders-revoke
-printf '{"%s":[]}\n' "$beta_id" | write_policy
-folder_stop "$b"
-folder_post "/sessions/$b/resume" "Read folder $alpha_id."
-b_pane=$(api "/sessions/$b" | field runtime pane_id)
-wait_for shows "$b_pane" 'Folder permission denied.' 1
-folder_identity "$b"
-[[ $a_state == "$b_state" && $(inside cat "$b_state/control/thread") == "$b_thread" ]]
-folder_turn "$a" "$a_pane" 'Read own folder.' 'Folder token folder-alpha.'
-folder_turn "$b" "$b_pane" 'Read own folder.' 'Folder token folder-beta.'
-
-folder_tmux() {
-    docker exec --user node "$container" env -i PATH=/usr/bin:/bin         tmux -S "/tmp/tmux-$(id -u)/default" "$@"
-}
-failed_bridge() {
-    failed=$(folder_tmux list-panes -a -F '#{session_name} #{pane_start_command}' | python3 -c '
-import shlex, sys
-for line in sys.stdin:
-    name, _, command = line.partition(" ")
-    if name.startswith("delta-"):
-        args = shlex.split(command)
-        if len(args) == 1:  # tmux formats a single shell command as one quoted argv entry
-            args = shlex.split(args[0])
-        if args[-4:-2] == ["woltspace.protected_launcher", "bridge"] and args[-2] == name:
-            print(name, args[-1])')
-    [[ $failed =~ ^delta-[a-z0-9-]+\ [0-9a-f]{12}$ ]]
+folder_resume() {  # stop, then resume the same thread with a first prompt; a fresh binding and snapshot
+    local session=$1 prompt=$2 reply=$3 thread
+    thread=$(inside cat "$(state_of "$session")/control/thread")
+    folder_stop "$session"
+    folder_post "/sessions/$session/resume" "$prompt"
+    resumed_pane=$(api "/sessions/$session" | field runtime pane_id)
+    wait_for shows "$resumed_pane" "$reply" 1
+    [[ $(inside cat "$(state_of "$session")/control/thread") == "$thread" ]]
 }
 worker_census() {
     inside ps -eo pid=,args= | awk '$2=="/usr/local/lib/woltspace-stock-fixture/codex" && $3=="app-server" {print $1}'
 }
-refused_policy() {
-    local code=0 name attempt row conversation
-    post /sessions/new/lodge '{"wolt":"delta","prompt":"Read own folder."}' >/dev/null &
-    pid=$!
-    wait_for failed_bridge
-    read -r name attempt <<<"$failed"
-    wait "$pid" || code=$?
-    pid=
-    (( code == 22 ))
-    row=$(api "/sessions/$name")
-    [[ $(field status <<<"$row") == stopped && $(field stop_reason <<<"$row") == launch_failed ]]
-    python3 -c 'import json,sys; row=json.load(sys.stdin); assert not row.get("launching") and not row.get("stock_attempt")' <<<"$row"
-    conversation=$(field harness_session_id <<<"$row")
-    inside sh -ec 'test ! -e "/run/woltspace-engine/$1/$2"' sh "$delta_id" "$conversation"
-    [[ $(docker exec --user node "$container" /opt/woltspace/tools/woltspace/bin/python -I -c '
-import sys
-from woltspace.protected_launcher import _receipt
-print(_receipt(*sys.argv[1:], 1).get("result", ""))' "$name" "$attempt") == no-owned-launch ]]
-    [[ $(worker_census) == "$workers" ]]
-}
-phase=folders-refusal
-workers=$(worker_census)
-[[ $(wc -l <<<"$workers") == 2 ]]
-folder_tmux set-option -gw remain-on-exit on
-write_policy <<< '['
-refused_policy
-printf '{"%s":["%s"]}\n' "$delta_id" "$missing_id" | write_policy
-refused_policy
-write_policy <<< '{}'
-inside chown 991:991 "$folder_policy"
-refused_policy
-folder_tmux set-option -gw remain-on-exit off
 
-phase=folders-recovery
-write_policy <<< '{}'
-d=$(post /sessions/new/lodge '{"wolt":"delta","prompt":"Read own folder."}' | field name)
-d_pane=$(api "/sessions/$d" | field runtime pane_id)
-# Delta is a separate recovery principal and may only read its own token.
-wait_for shows "$d_pane" 'Folder token folder-delta.' 1
-folder_stop "$d"
+phase=folders-own
+a=$(post /sessions/new/lodge '{"wolt":"alpha","prompt":"Make notes."}' | field name)
+b=$(post /sessions/new/lodge '{"wolt":"beta","prompt":"Read shared note."}' | field name)
+a_pane=$(api "/sessions/$a" | field runtime pane_id)
+b_pane=$(api "/sessions/$b" | field runtime pane_id)
+wait_for shows "$a_pane" 'Folder said plan-v1.' 1
+wait_for shows "$b_pane" 'Folder said invalid.' 1  # no share is bound to this launch
+folder_identity "$a"
+folder_identity "$b"
+folder_turn "$a" "$a_pane" 'Probe the store.' 'Folder said closed.'  # fenced worker: no path into the store
+folder_turn "$a" "$a_pane" 'Edit the workspace.' 'Folder said edited.'  # ordinary files keep touch, chmod, git
+folder_turn "$a" "$a_pane" 'Tidy notes.' 'Folder said tidied.'  # own mkdir, put, mv, rm through the tool child
+[[ $(inside stat -c '%u:%g %a' "$store/$alpha_id/notes/plan.md") == '990:990 600' ]]
+denied_outside
+
+phase=folders-share
+ok share alpha notes beta
+folder_turn "$b" "$b_pane" 'Read shared note.' 'Folder said invalid.'  # a new share waits for the next launch
+folder_resume "$b" 'Read shared note.' 'Folder said plan-v1.'
+b_pane=$resumed_pane
+folder_turn "$b" "$b_pane" 'List shares.' 'Folder said @1 alpha notes.'
+folder_turn "$a" "$a_pane" 'Replace note.' 'Folder said plan-v2.'
+folder_turn "$b" "$b_pane" 'Read shared note.' 'Folder said plan-v2.'  # live: the same recipient session
+folder_turn "$b" "$b_pane" 'Write shared note.' 'Folder said denied.'
+folder_turn "$b" "$b_pane" 'Change the share.' 'Folder said denied.'  # mkdir, mv and rm with a share number
+folder_turn "$b" "$b_pane" 'Read the sibling.' 'Folder said invalid.'
+folder_turn "$a" "$a_pane" 'Read a directory many times.' 'Folder said plan-v2.'  # refused reads hold nothing
+folder_turn "$b" "$b_pane" 'Notice then read.' 'Folder said plan-v2.'  # a definite word beside a notice in flight
+folder_turn "$b" "$b_pane" 'Send the notice.' 'Folder said denied.'  # beta holds no notice grant: still answered
+folder_turn "$b" "$b_pane" 'Read shared note.' 'Folder said plan-v2.'  # and the next folder request still works
+folder_turn "$b" "$b_pane" 'Probe the store.' 'Folder said closed.'
+folder_turn "$a" "$a_pane" 'Move shared folder.' 'Folder said shared.'  # a bound share root stays put
+[[ $(inside cat "$store/$alpha_id/notes/plan.md") == plan-v2 ]]
+denied_outside
+
+phase=folders-revoke
+ok unshare alpha notes beta
+folder_turn "$b" "$b_pane" 'Read shared note.' 'Folder said denied.'  # revoked for the running session too
+folder_turn "$b" "$b_pane" 'List shares.' 'Folder said none.'
+folder_resume "$b" 'Read shared note.' 'Folder said invalid.'
+b_pane=$resumed_pane
+folder_turn "$a" "$a_pane" 'Read own note.' 'Folder said plan-v2.'
+
+phase=folders-teardown
+[[ $(wc -l <<<"$(worker_census)") == 2 ]]
 folder_stop "$b"
 folder_stop "$a"
 [[ -z $(worker_census) ]]
 accepts 0
+denied_outside
 docker stop --time 15 "$container"
-echo 'PASS private folders through ordinary lodge' >&3
+echo 'PASS private folders through the broker service' >&3

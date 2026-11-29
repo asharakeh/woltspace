@@ -44,8 +44,27 @@ phase=image
 export HOME="$root/home" WOLTSPACE_WOLTS_DIR="$root/wolts" WOLTSPACE_LOCAL=true WOLTSPACE_NODE_SUDO=false
 mkdir -p "$HOME" "$WOLTSPACE_WOLTS_DIR"
 WOLTSPACE_IMAGE="$base" ./woltspace build --local
+mkdir -p "$root/files"  # the credential-free stock engine, for a fresh protected launch in the restored lodge
+curl -fsS --max-time 120 --proto '=https' \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz -o "$root/release.tgz"
+for file in codex codex-code-mode-host; do
+    tar -xOzf "$root/release.tgz" "package/vendor/x86_64-unknown-linux-musl/bin/$file" >"$root/files/$file"
+    chmod 0555 "$root/files/$file"
+done
+(cd "$root/files" && sha256sum -c <<'HASHES'
+ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d  codex
+1800682c85429ff546b23a1aa96b5c1405fe74ac6743690d89d6dc5cfaf3b4f1  codex-code-mode-host
+HASHES
+)
+cp test/ordinary-stock-fixture/{fence,lane,worker,probe}.py "$root/files/"
+chmod 0755 "$root/files"
+chmod 0644 "$root/files/probe.py"
+printf 'stock-pilot\n' >"$root/stock-fixture"
+chmod 0644 "$root/stock-fixture"
 cat >"$root/Dockerfile" <<DOCKER
 FROM $base
+COPY --chown=0:0 files/ /usr/local/lib/woltspace-stock-fixture/
+COPY --chown=0:0 stock-fixture /etc/woltspace/stock-fixture
 RUN grep -Fx 'VERSION_CODENAME=bookworm' /etc/os-release \\
     && apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- update \\
     && apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- install -y --no-install-recommends age=1.1.1-1+b3 \\
@@ -126,8 +145,15 @@ offline source -ec '
     printf "synthetic private bytes\n" >/var/lib/woltspace-private-folders/retained/note
     chown 990:990 /var/lib/woltspace-private-folders/retained/note
     chmod 0600 /var/lib/woltspace-private-folders/retained/note
-    install -d /workspace/wolts/alpha/wolt
+    source=/var/lib/woltspace-private-folders/p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  # the provisioned root, by stable id
+    install -d -o 990 -g 990 -m 0700 "$source" "$source/notes" "$source/private"
+    printf "restored plan\n" >"$source/notes/plan.md"
+    printf "never shared\n" >"$source/private/diary.md"
+    chown 990:990 "$source/notes/plan.md" "$source/private/diary.md"
+    chmod 0600 "$source/notes/plan.md" "$source/private/diary.md"
+    install -d /workspace/wolts/alpha/wolt /workspace/wolts/beta/wolt
     printf "%s\n" "{\"name\":\"alpha\",\"type\":\"beaver\",\"harness\":\"codex\"}" >/workspace/wolts/alpha/wolt/wolt.json
+    printf "%s\n" "{\"name\":\"beta\",\"type\":\"beaver\",\"harness\":\"codex\"}" >/workspace/wolts/beta/wolt/wolt.json
     chown -R node:node /workspace/wolts
     age-keygen -o /pair-proof/synthetic.agekey
     "$1" -I -c "
@@ -137,8 +163,13 @@ from woltspace.dummy_broker import SCHEMA
 path = \"/var/lib/woltspace-secrets/registry.db\"
 with closing(sqlite3.connect(path)) as db:
     db.executescript(SCHEMA)
-    principal = \"p-\" + \"a\" * 32
+    principal, recipient = \"p-\" + \"a\" * 32, \"p-\" + \"b\" * 32
     db.execute(\"INSERT INTO principals VALUES (?, ?, ?)\", (principal, \"alpha\", 0))
+    db.execute(\"INSERT INTO principals VALUES (?, ?, ?)\", (recipient, \"beta\", 0))
+    db.execute(\"INSERT INTO folders VALUES (?)\", (principal,))
+    db.execute(\"INSERT INTO shares VALUES (?, ?, ?, ?)\", (principal, \"notes\", recipient, \"g-\" + \"d\" * 32))
+    db.execute(\"INSERT INTO resources VALUES (?, ?, ?)\", (\"r-\" + \"c\" * 32, \"secret\", \"dummy\"))
+    db.execute(\"INSERT INTO grants VALUES (?, ?, ?)\", (principal, \"r-\" + \"c\" * 32, \"ping\"))
     db.execute(\"INSERT INTO audit (caller, op, principal, action, result) VALUES (?, ?, ?, ?, ?)\",
                (\"host-admin\", \"arm-proof\", principal, \"telegram.notice\", \"ok\"))
     db.commit()
@@ -285,6 +316,57 @@ docker exec --user node "$prefix-restored" test -d "$data/ready/wolts/.codex"
 docker exec --user 0 "$prefix-restored" test ! -e "$data/.codex"
 docker exec --user node "$prefix-restored" test -r "$data/ready/wolts/alpha/wolt/wolt.json"
 docker exec --user 0 "$prefix-restored" test -f "$policy/action.key"
+phase=restored-launch  # the owner's contract end to end: a fresh ordinary protected launch reads the restored share
+restored() { docker exec --user node "$prefix-restored" "$@"; }
+rpost() { restored curl --noproxy '*' -fsS --max-time 25 -H 'content-type: application/json' -d "$2" "http://127.0.0.1:7777$1"; }
+rfield() { python3 -c 'import json,sys; v=json.load(sys.stdin)
+for k in sys.argv[1:]: v=v[k]
+print(v)' "$@"; }
+rshows() {  # the pane shows exactly this line this many times
+    local count
+    # a restored lodge runs its own tmux server beside its nested data root (TMUX_TMPDIR, container/lib/paths.py)
+    count=$(restored sh -c 'tmux -S "$2/tmux-$(id -u)/default" capture-pane -p -t "$1"' sh "$1" "$data/ready/tmux" |
+        grep -Fxc "$2" || :)
+    [[ $count == "$3" ]]
+}
+rwait() { local end=$((SECONDS + 60)); until "$@"; do (( SECONDS < end )) || return 1; sleep .25; done; }
+r=$(rpost /sessions/new/lodge '{"wolt":"beta","prompt":"Read shared note."}' | rfield name)
+r_pane=$(restored curl --noproxy '*' -fsS --max-time 25 "http://127.0.0.1:7777/sessions/$r" | rfield runtime pane_id)
+rwait rshows "$r_pane" 'Folder said restored plan.' 1  # the restored bytes through the restored grant
+rpost "/sessions/$r/resume" '{"prompt":"Write shared note."}' >/dev/null
+rwait rshows "$r_pane" 'Folder said denied.' 1
+rpost "/sessions/$r/resume" '{"prompt":"Probe the store."}' >/dev/null
+rwait rshows "$r_pane" 'Folder said closed.' 1
+rpost "/sessions/$r/stop" '{}' | rfield status | grep -Fx stopped
+docker exec --user 0 "$prefix-restored" sh -ec 'test "$(cat "$1")" = "restored plan"' sh \
+    "$folders/p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/notes/plan.md"  # the denied write left it
 docker stop -t 15 "$prefix-restored"
 stopped restored
-printf 'PASS protected archive, real age, stopped lease and interrupted admission\n' >&3
+phase=restored-grant  # the restored share and bytes work for a fresh verified binding; no action re-arms
+offline fresh -ec '
+    test "$(stat -c "%u:%g %a" /var/lib/woltspace-private-folders/p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/notes/plan.md)" = "990:990 600"
+    if gosu node test -r /var/lib/woltspace-private-folders/p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/notes/plan.md; then exit 1; fi
+    if gosu 991:991 ls /var/lib/woltspace-private-folders; then exit 1; fi
+    exec gosu 990:990 "$1" -I -c "
+import base64, json, socket
+from pathlib import Path
+from woltspace import dummy_broker as broker
+b = broker.Broker(Path(\"/var/lib/woltspace-secrets\"), folders=Path(\"/var/lib/woltspace-private-folders\"))
+assert b.authz.admit(\"alpha\", broker.ACTION) == \"inactive\"  # the restored grant row stays dormant
+end, worker = socket.socketpair(type=socket.SOCK_SEQPACKET)
+worker.settimeout(5)
+assert b.worker_channels.attach(\"p-\" + \"b\" * 32, \"beta-restored\", end.fileno()) == {\"result\": \"ok\"}
+end.close()
+hello = json.loads(worker.recv(256))
+hello.pop(\"result\")
+def ask(**args):
+    worker.send(json.dumps({**hello, \"folder\": args}).encode())
+    return json.loads(worker.recv(70000))
+assert ask(op=\"shares\") == {\"result\": \"ok\", \"shares\": [[1, \"alpha\", \"notes\"]]}
+assert base64.b64decode(ask(op=\"read\", share=1, path=\"plan.md\")[\"data\"]) == b\"restored plan\\n\"
+assert ask(op=\"read\", share=1, path=\"../private/diary.md\") == {\"result\": \"invalid\"}
+assert ask(op=\"write\", share=1, path=\"plan.md\", data=\"eA==\") == {\"result\": \"denied\"}
+assert ask(op=\"list\") == {\"result\": \"denied\"}  # beta was never provisioned
+"
+' sh "$py"
+printf 'PASS protected archive, real age, stopped lease, interrupted admission and restored share in a fresh launch\n' >&3

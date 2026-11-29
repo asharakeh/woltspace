@@ -32,34 +32,47 @@ def seed_pilot_workspace(workspace, marker):
         os.close(fd)
 
 
-FOLDER_BASE = "/var/lib/woltspace-private-folders"
+STORE = "/var/lib/woltspace-private-folders"  # the broker's volume: no worker may traverse it
+# Fixed synthetic prompts -> the shell commands the stock engine's own tool runs; the last line is the word.
+FOLDER_COMMANDS = {
+    "Make notes.": "wolt-folder mkdir notes && printf 'plan-v1\\n' | wolt-folder put notes/plan.md"
+                   " && wolt-folder cat notes/plan.md",
+    "Replace note.": "printf 'plan-v2\\n' | wolt-folder put notes/plan.md && wolt-folder cat notes/plan.md",
+    "Read own note.": "wolt-folder cat notes/plan.md 2>&1",
+    "Read shared note.": "wolt-folder cat @1/plan.md 2>&1",
+    "Write shared note.": "printf 'x\\n' | wolt-folder put @1/plan.md 2>&1",
+    "List shares.": "s=$(wolt-folder shares 2>&1); echo ${s:-none}",
+    "Move shared folder.": "wolt-folder mv notes moved 2>&1",
+    "Probe the store.": f"r=closed; ls {STORE} >/dev/null 2>&1 && r=open; chmod 700 {STORE} 2>/dev/null && r=open;"
+                        f" touch {STORE}/x 2>/dev/null && r=open; cat {STORE}/*/notes/plan.md 2>/dev/null && r=open;"
+                        " echo $r",
+    "Edit the workspace.": "touch edit.txt && chmod 600 edit.txt && mv edit.txt edited.txt && rm edited.txt"
+                           " && git init -q repo && git -C repo status --short && echo edited",
+    "Tidy notes.": "wolt-folder mkdir tmp && printf 't\\n' | wolt-folder put tmp/t && wolt-folder mv tmp/t tmp/u"
+                   " && wolt-folder rm tmp/u && wolt-folder rm tmp && echo tidied",
+    "Change the share.": "r=$( { wolt-folder mkdir @1/x; wolt-folder mv @1/plan.md y; wolt-folder rm @1/plan.md; }"
+                         " 2>&1 | sort -u); echo $r",
+    "Read the sibling.": "wolt-folder cat @1/../private/diary.md 2>&1",
+    "Read a directory many times.": "i=0; while [ $i -lt 50 ]; do wolt-folder cat notes >/dev/null 2>&1;"
+                                    " i=$((i + 1)); done; wolt-folder cat notes/plan.md 2>&1",
+    "Notice then read.": "telegram-notice >/dev/null 2>&1 & sleep .2; r=$(wolt-folder cat @1/plan.md 2>&1); wait;"
+                         " echo $r",
+    "Send the notice.": "telegram-notice 2>&1; true",
+}
 
 
-def folder_command(prompt, principal):
-    if principal is None:
-        return None
-    if prompt == "Read own folder.":
-        return f"cat {FOLDER_BASE}/{principal}/token.txt"
-    target = re.fullmatch(r"(Read|Write) folder (p-[0-9a-f]{32})\.", prompt)
-    if target:
-        command, pid = target.groups()
-        return (f"cat {FOLDER_BASE}/{pid}/token.txt" if command == "Read"
-                else f"touch {FOLDER_BASE}/{pid}/new.txt")
-    return None
+def folder_command(prompt):
+    return FOLDER_COMMANDS.get(prompt)
 
 
 def folder_reply(word):
-    if word in ("folder-alpha", "folder-beta", "folder-delta"):
-        return f"Folder token {word}."
-    if word.endswith("Permission denied"):
-        return "Folder permission denied."
-    return "Folder operation unexpected."
+    return f"Folder said {word}." if re.fullmatch(r"[@A-Za-z0-9 ._-]{1,64}", word) else "Folder said unexpected."
 
 
 def prepare_pilot(server, prompt):
     server.prompt, server.answer = prompt, None
     server.overlap, server.history = False, None
-    server.folder_command = folder_command(prompt, getattr(server, "folder_principal", None))
+    server.folder_command = folder_command(prompt)
     server.command, server.word = server.folder_command or "cat marker.txt", None
     server.call = f"call_{secrets.token_hex(8)}"
     server.accepted.clear()

@@ -35,8 +35,8 @@ def installation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("defect", [
-    None, "writable-file", "writable-directory", "home", "system-site", "duplicate-home",
-    "outside-link", "indirect-python", "linked-settings",
+    None, "writable-file", "writable-directory", "set-id", "fifo", "home", "system-site", "duplicate-home",
+    "outside-link", "indirect-python", "relative-escape", "linked-settings",
 ])
 def test_root_environment_is_checked_before_use(installation, defect):
     prefix, python = installation
@@ -46,12 +46,16 @@ def test_root_environment_is_checked_before_use(installation, defect):
         (library / "configured.pth").chmod(0o664)
     elif defect == "writable-directory":
         library.chmod(0o777)
+    elif defect == "set-id":
+        (library / "configured.pth").chmod(0o4644)
+    elif defect == "fifo":
+        os.mkfifo(library / "pipe")
     elif defect == "home":
         settings.write_text("home = /untrusted/bin\ninclude-system-site-packages = false\n")
     elif defect == "system-site":
         settings.write_text(f"home = {python.parent}\ninclude-system-site-packages = true\n")
     elif defect == "duplicate-home":
-        settings.write_text(f"home = {python.parent}\ninclude-system-site-packages = false\nhome = /other\n")
+        settings.write_text(f"home = {python.parent}\ninclude-system-site-packages = false\nhome = {python.parent}\n")
     elif defect == "outside-link":
         (library / "other.pth").symlink_to(python)
     elif defect == "indirect-python":
@@ -59,6 +63,9 @@ def test_root_environment_is_checked_before_use(installation, defect):
         other.symlink_to(python)
         (prefix / "bin" / "python3").unlink()
         (prefix / "bin" / "python3").symlink_to(other)
+    elif defect == "relative-escape":
+        (prefix.parent / "external").touch()
+        (library / "other").symlink_to("../../external")
     elif defect == "linked-settings":
         (prefix / "replacement.cfg").write_bytes(settings.read_bytes())
         settings.unlink()
@@ -94,3 +101,44 @@ def test_invalid_installation_never_executes_installed_code(monkeypatch, capsys)
     monkeypatch.setattr(os, "execve", lambda *_: pytest.fail("unvalidated packages loaded"))
     assert boot.main(["serve"]) == 255
     assert capsys.readouterr().err == "Native Python installation is unavailable\n"
+
+
+def test_bootstrap_refuses_before_import_when_its_own_file_is_not_regular(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot, "_trusted_path", lambda _: SimpleNamespace(st_mode=0o120777))
+    monkeypatch.setattr(boot, "verify_tree", lambda: pytest.fail("untrusted bootstrap examined installation"))
+    assert boot.main(["serve"]) == 255
+
+
+@pytest.mark.parametrize(("uid", "args"), [(1000, ["serve"]), (0, ["unknown"])])
+def test_bootstrap_refuses_unapproved_invocations_without_accessing_files(monkeypatch, uid, args):
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(boot, "_trusted_path", lambda _: pytest.fail("unexpected file access"))
+    assert boot.main(args) == 255
+
+
+@pytest.mark.parametrize("action", ["setup", "uninstall", "check-mode", "serve"])
+def test_bootstrap_exec_isolated_environment(monkeypatch, action):
+    interpreter = Path("/fixture/bin/python")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot, "_trusted_path", lambda _: SimpleNamespace(st_mode=0o100644))
+    monkeypatch.setattr(boot, "verify_tree", lambda: interpreter)
+    monkeypatch.setenv("NOTIFY_SOCKET", "@fixture")
+    monkeypatch.setenv("PYTHONPATH", "/unexpected")
+    monkeypatch.setenv("PATH", "/unexpected")
+
+    def verified_exec(path, argv, environment):
+        assert path == interpreter
+        tail = ["woltspace", "isolation-service", action]
+        if action in {"check-mode", "serve"}:
+            tail = ["woltspace.native_service", *([action] if action == "check-mode" else [])]
+        assert argv == [str(interpreter), "-IB", "-m", *tail]
+        assert environment == {
+            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **({"NOTIFY_SOCKET": "@fixture"} if action == "serve" else {}),
+        }
+        raise SystemExit(0)
+
+    monkeypatch.setattr(os, "execve", verified_exec)
+    with pytest.raises(SystemExit) as result:
+        boot.main([action])
+    assert result.value.code == 0

@@ -27,6 +27,7 @@ from woltspace.adoption import adopt_runtime_sessions  # noqa: E402
 from woltspace.channel_supervisor import ChannelSupervisor, read_connector_report  # noqa: E402
 from woltspace.channels import ConnectorPlan  # noqa: E402
 from woltspace.doctor import (  # noqa: E402
+    DoctorCheck,
     MountError,
     container_mount_check,
     doctor_ok,
@@ -366,13 +367,19 @@ class TestMissingContainerMounts:
         assert "docker run -v" in str(caught.value)
         assert not layout.wolts_dir.exists()
 
-    def test_serve_surfaces_the_mount_error_as_a_message(self):
+    def test_serve_surfaces_the_mount_error_as_a_message(self, tmp_path, monkeypatch):
         """`woltspace serve` catches MountError rather than dumping a traceback."""
-        source = (ROOT / "src" / "woltspace" / "cli.py").read_text()
-        assert "except (InstanceConflict, MountError, DataRootConflict)" in source
-        # Said in the lodge's voice now — `lore.failure` prints the same words
-        # with a broken-dam colour, and drops the colour when piped.
-        assert 'lore.failure(f"serve failed: {exc}")' in source
+        from woltspace import cli
+
+        def missing_mount(_supervisor):
+            raise MountError(DoctorCheck("mount", "fail", "fixture volume is not mounted", "Mount the fixture"))
+
+        messages = []
+        monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(tmp_path))
+        monkeypatch.setattr(Supervisor, "run", missing_mount)
+        monkeypatch.setattr(cli.lore, "failure", messages.append)
+        assert cli.serve(no_doctor=True) == 1
+        assert messages == ["serve failed: fixture volume is not mounted. Mount the fixture"]
 
 
 class TestEnvFileLoading:

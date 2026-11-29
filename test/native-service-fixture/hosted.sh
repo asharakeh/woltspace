@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exact native service setup and removal on a fresh disposable systemd VM.
 set -Eeuo pipefail
+umask 022
 
 preflight_refused() {
     printf '::error::broker-smoke phase=preflight line=%s\n' "$1"
@@ -18,7 +19,7 @@ install_root=/opt/woltspace
 python=$install_root/bin/python
 bootstrap=$config/native-bootstrap.py
 phase=preflight line=0 files=0 fixture= occupant=
-run() { sudo -n env -i PATH=/usr/bin:/bin LANG=C.UTF-8 "$@"; }
+run() { sudo -n env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c 'umask 022; exec "$@"' sh "$@"; }
 control() { run /usr/bin/systemctl "$@"; }
 product() { run /usr/bin/python3 -IBS "$bootstrap" "$@"; }
 
@@ -87,6 +88,7 @@ phase=build-wheel
 "$fixture/build/venv/bin/python" -m pip --disable-pip-version-check wheel --wheel-dir "$fixture/build/wheels" .
 files=1
 phase=install-venv
+run install -d -m 0755 -o root -g root "$install_root"
 run /usr/bin/python3 -m venv "$install_root"
 phase=install-wheel
 run "$python" -IB -m pip --disable-pip-version-check install --no-index --find-links "$fixture/build/wheels" woltspace

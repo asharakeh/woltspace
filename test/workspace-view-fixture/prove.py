@@ -1,6 +1,6 @@
 """Two same-uid workers, each in a private view of its own w; root on a plain Linux VM, in an empty ROOT.
 `prove.py ROOT` runs items 1-5; `prove.py ROOT nocap`, under setpriv without CAP_SYS_ADMIN, item 6;
-`prove.py ROOT fail` stops on purpose with both workers alive, to show the teardown. Mounts happen only in each
+`prove.py ROOT fail` stops on purpose with A and a waiting B live in their views, to show the teardown. Mounts happen only in each
 worker's new namespace; this process's own mounts are compared before and after."""
 import ctypes
 import hashlib
@@ -83,8 +83,14 @@ def positive():
 
     phase = "peer"
     seen = [(s.st_mode, s.st_mtime_ns) for s in ((W["a"] / "note").stat(), (W["a"] / "out").stat())]
-    if MODE == "fail":
-        phase = "forced"  # A waits for its go and B is probing: both must be gone after the teardown
+    if MODE == "fail":  # B waits in its own real view; both are checked live before the run stops on purpose
+        b = start("b", "/bin/sh", "-c", ": >b-ready; exec /bin/sleep 60")
+        wait(W["b"] / "b-ready")
+        host = os.readlink("/proc/self/ns/mnt")
+        for pid in (a, b):
+            assert int(Path(f"/proc/{pid}/status").read_text().split("Uid:")[1].split()[0]) == WORKER
+            assert os.readlink(f"/proc/{pid}/ns/mnt") != host
+        phase = "forced"
         raise AssertionError
     start("b", "/usr/bin/python3", "-I", str(BIN / "probe.py"), str(VIEW / "a"), str(W["a"]), str(a), str(VIEW / "b/probe.log"))
     wait(W["b"] / "probe.log.done")
@@ -179,6 +185,8 @@ def main():
     try:
         nocap() if MODE == "nocap" else positive()
     finally:
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # nothing interrupts the teardown itself
+            signal.signal(number, signal.SIG_IGN)
         saved, phase = phase, "teardown"
         teardown()
         phase = saved

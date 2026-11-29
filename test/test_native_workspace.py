@@ -207,25 +207,27 @@ def test_workspace_admission_stops_at_the_first_refusal(tmp_path, monkeypatch, c
     assert calls == expected[:stops[condition]]
 
 
-@pytest.mark.parametrize("case", ["safe", "name", "cwd", "prefix"])
+@pytest.mark.parametrize("case", ["safe", "home", "name", "cwd", "prefix", "outside", "runtime-overlap"])
 def test_managed_target_is_fixed_to_the_broker_name_under_the_installed_prefix(monkeypatch, case):
-    prefix = Path("/lodge/wolts") if case != "prefix" else Path("/")
+    prefix = {"prefix": Path("/"), "home": Path("/home/operator/lodge/wolts"),
+              "runtime-overlap": Path("/opt/woltspace/wolts")}.get(case, Path("/lodge/wolts"))
+    anchor = {"home": Path("/home/operator"), "outside": Path("/other")}.get(case, prefix)
     wolt = "alpha" if case != "name" else "../alpha"
     expected = prefix / ("beta" if case == "cwd" else wolt)
     calls = []
     store = Path("/var/lib/workspaces")
     principal = "p-" + "a" * 32
 
-    def enter(store, principal, target, service_uid, worker_uid, *, managed):
-        calls.append((store, principal, target, service_uid, worker_uid, managed))
+    def enter(store, principal, target, service_uid, worker_uid, *, cover):
+        calls.append((store, principal, target, service_uid, worker_uid, cover))
 
     monkeypatch.setattr(workspace, "_enter", enter)
-    if case == "safe":
-        workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991)
-        assert calls == [(store, principal, prefix / "alpha", 990, 991, True)]
+    if case in {"safe", "home"}:
+        workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991, cover=anchor)
+        assert calls == [(store, principal, prefix / "alpha", 990, 991, anchor)]
     else:
         with pytest.raises(ValueError, match="native workspace view unavailable"):
-            workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991)
+            workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991, cover=anchor)
         assert not calls
 
 
@@ -246,11 +248,11 @@ def test_synthetic_parent_verifies_anchor_and_created_mount(monkeypatch, tmp_pat
         isolated.setattr(Path, "stat", lambda path: mounted if path == parent else actual_stat(path))
         isolated.setattr(workspace, "_empty_target", lambda child: calls.append(("verify", child)))
         if case == "safe":
-            workspace._synthetic_parent(kernel, target, anchor)
+            workspace._synthetic_parent(kernel, target, parent, anchor)
         else:
             with pytest.raises(ValueError):
-                workspace._synthetic_parent(kernel, target, anchor)
-    tmpfs = (b"tmpfs", os.fsencode(parent), workspace.PARENT_FLAGS, b"tmpfs", b"mode=0755,size=64k,nr_inodes=8")
+                workspace._synthetic_parent(kernel, target, parent, anchor)
+    tmpfs = (b"tmpfs", os.fsencode(parent), workspace.PARENT_FLAGS, b"tmpfs", b"mode=0755,size=128k,nr_inodes=64")
     if case == "safe":
         assert calls == [tmpfs, ("verify", target)] and target.is_dir()
     else:
@@ -300,7 +302,7 @@ def test_managed_admission_requires_a_canonical_anchor_and_read_only_isolated_pa
     def mock_statvfs(path):
         if path == target:
             return SimpleNamespace(f_flag=0)
-        if path == os.fsencode(parent):
+        if path == parent:
             return SimpleNamespace(f_flag=0 if case == "parent-writable" else os.ST_RDONLY)
         return statvfs(path)
 
@@ -310,8 +312,8 @@ def test_managed_admission_requires_a_canonical_anchor_and_read_only_isolated_pa
         isolated.setattr(workspace, "protected", protected)
         isolated.setattr(workspace, "_workspace", directory)
         isolated.setattr(workspace, "LinuxMount", Kernel)
-        isolated.setattr(workspace, "_synthetic_parent", lambda _kernel, path, _anchor: events.append(("synthetic", path)))
-        isolated.setattr(workspace.os, "listdir", lambda _: [b"alpha", b"beta"] if case == "visible-sibling" else [b"alpha"])
+        isolated.setattr(workspace, "_synthetic_parent", lambda _kernel, path, _cover, _anchor: events.append(("synthetic", path)))
+        isolated.setattr(workspace.os, "listdir", lambda _: ["alpha", "beta"] if case == "visible-sibling" else ["alpha"])
         isolated.setattr(workspace.os, "statvfs", mock_statvfs)
         isolated.setattr(Path, "lstat", lambda path: worker if path == target else lstat(path))
         isolated.setattr(workspace, "_mount_private_proc", lambda _mount: events.append(("proc",)))
@@ -327,3 +329,15 @@ def test_managed_admission_requires_a_canonical_anchor_and_read_only_isolated_pa
         assert events == expected_prefix
     else:
         assert events == expected_setup
+
+
+def test_nested_cover_lists_only_the_enrolled_chain(tmp_path, monkeypatch):
+    cover = tmp_path / "home"
+    target = cover / "lodge" / "wolts" / "alpha"
+    target.mkdir(parents=True)
+    mount = SimpleNamespace(mount=lambda *args: None)
+    monkeypatch.setattr(workspace.os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    workspace._seal_parent(mount, cover, target)
+    (cover / "lodge" / "unrelated").mkdir()
+    with pytest.raises(ValueError, match="native workspace view unavailable"):
+        workspace._seal_parent(mount, cover, target)

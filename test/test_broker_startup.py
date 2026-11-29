@@ -250,8 +250,9 @@ def test_native_node_spawns_as_the_enrolled_account_with_the_flag(monkeypatch):
         boot._native_node(native, 99)
 
 
-@pytest.mark.parametrize(("frame", "notified"), [(b"listening\n", True), (b"other\n", False), (b"", False)])
-def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path, monkeypatch, frame, notified):
+@pytest.mark.parametrize(("frame", "notified", "bridge_dead"), [(b"listening\n", True, False), (b"other\n", False, False),
+                                                              (b"", False, False), (b"listening\n", False, True)])
+def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path, monkeypatch, frame, notified, bridge_dead):
     events = []
 
     class Child:
@@ -287,7 +288,9 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path
 
     def bridge(reservation):
         events.append("bridge")
-        return Child()
+        child = Child()
+        child.returncode = 1 if bridge_dead else None  # died before the node bound: never READY
+        return child
 
     def notify():
         events.append("ready")

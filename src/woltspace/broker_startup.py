@@ -179,7 +179,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
 
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
     created = served = False
-    owners = node = None
+    owners = node = bridge = None
     try:
         fresh_store()
         created = True
@@ -245,8 +245,8 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
                     children.append(node)
                 finally:
                     os.close(write_fd)
-                ready = _ready(node, lambda: stopping or broker.poll() is not None or launcher.poll() is not None,
-                               stream=reader, timeout=NATIVE_READY_SECONDS)
+                ready = _ready(node, lambda: stopping or any(child.poll() is not None for child in children[:-1]),
+                               stream=reader, timeout=NATIVE_READY_SECONDS)  # broker, launcher, bridge all alive
             if ready != READY_FRAME:
                 return 0 if stopping else 1
             _notify_ready()

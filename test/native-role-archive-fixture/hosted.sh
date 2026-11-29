@@ -2,6 +2,7 @@
 # Same hosted VM, two fresh containers and independent numeric enrollments.
 set -Eeuo pipefail
 umask 077
+[[ ${GITHUB_ACTIONS:-} == true && $(id -un) == runner ]] || exit 1
 phase=setup
 line=0
 root=
@@ -17,8 +18,8 @@ cleanup() {
     if (( identity_owned )); then docker volume rm "$identity" || failed=1; fi
     if (( image_owned )); then docker image rm "$image" || failed=1; fi
     if [[ -n "$root" ]]; then rmdir "$root" || failed=1; fi
-    if (( rc )); then printf '::error::native-role-archive phase=%s line=%d\n' "$phase" "$line" >&3; fi
-    if (( failed )); then printf '::error::native-role-archive phase=cleanup line=%d\n' "$LINENO" >&3; rc=1; fi
+    if (( rc )); then printf '::error::broker-smoke phase=archive-%s line=%d\n' "$phase" "$line" >&3; fi
+    if (( failed )); then printf '::error::broker-smoke phase=archive-cleanup line=%d\n' "$LINENO" >&3; rc=1; fi
     exit "$rc"
 }
 trap cleanup EXIT

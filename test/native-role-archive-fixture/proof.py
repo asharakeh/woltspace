@@ -11,10 +11,13 @@ from pathlib import Path
 
 from woltspace import (
     backup,
+    broker_startup,
     dummy_broker,
     native_accounts,
     native_archive,
+    native_service,
     native_service_config,
+    native_start_guard,
 )
 from woltspace.protected_backup import STAGE, _digest, _mount_roots
 
@@ -55,7 +58,8 @@ def prepare(base):
     BASE.mkdir(mode=0o755)
     data = BASE / "data"
     prefix, communal = data / "catalog", data / "communal"
-    workspaces, policy, folders = (BASE / name for name in ("workspaces", "policy", "folders"))
+    workspaces = BASE / "workspaces"
+    policy, folders = dummy_broker.POLICY_DIR, broker_startup.FOLDERS
     data.mkdir(mode=0o755)
     for path in (prefix, communal, workspaces, policy, folders):
         path.mkdir(mode=0o700)
@@ -117,13 +121,18 @@ def source():
 
 def destination():
     config, policy, folders = prepare(3010)
+    native_service.ADMISSION.mkdir(mode=0o700)
+    native_start_guard.ENROLLED.mkdir(mode=0o755)
+    native_service.enroll_fresh(config)
     archive = PAIR / f"protected-{TAG}.tar.gz.age"
     digest = (PAIR / "protected.sha256").read_text()
     assert _digest(archive) == digest
-    assert native_archive.restore_fresh(
-        config, policy, folders, PAIR / backup.archive_name(TAG, encrypted=True), archive, digest,
-        KEY.read_bytes(), lambda: True,
+    assert native_service.restore_archive(
+        PAIR / backup.archive_name(TAG, encrypted=True), archive, digest, KEY.read_bytes(),
     ) == TAG
+    assert native_start_guard.required(config.managed_prefix)
+    assert not native_service._fresh_path(config).exists()
+    assert native_service._fresh_or_restored(config)
     work = config.workspaces / PID / "w"
     manifest = config.managed_prefix / "alpha/wolt/wolt.json"
     owned(manifest, config.node)
@@ -137,7 +146,13 @@ def destination():
     with closing(sqlite3.connect((policy / "registry.db").as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         assert db.execute("SELECT id FROM principals WHERE name = 'alpha'").fetchone() == (PID,)
     assert all(not (path / STAGE).exists() for path in (config.data_root, policy, folders, config.workspaces))
-    print("native role archive destination launch-input checkpoint PASS")
+    subprocess.run(
+        [sys.executable, "-I", "-c", "from pathlib import Path; Path('note').write_bytes(b'worker retained edit\\n')"],
+        cwd=work, user=config.worker.uid, group=config.worker.gid, extra_groups=[], check=True, capture_output=True,
+    )
+    assert (work / "note").read_bytes() == b"worker retained edit\n"
+    assert native_service._fresh_or_restored(config)
+    print("native archive installed witness and restored worker write PASS")
 
 
 if __name__ == "__main__":

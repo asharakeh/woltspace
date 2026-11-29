@@ -10,6 +10,8 @@ image=$prefix:age
 phase=setup
 line=1
 owned=0
+volume_names=(proof source-data source-policy source-folders cut-data cut-policy cut-folders
+              fresh-data fresh-policy fresh-folders v2-data v2-policy v2-folders workspaces)
 exec 3>&1 >/dev/null 2>&1
 trap 'line=$LINENO' ERR
 cleanup() {
@@ -20,7 +22,7 @@ cleanup() {
         for container in source peer lease flag-on flag-off interrupted restored; do
             if docker container inspect "$prefix-$container"; then docker rm -f "$prefix-$container" || failed=1; fi
         done
-        for volume in proof source-data source-policy source-folders cut-data cut-policy cut-folders fresh-data fresh-policy fresh-folders; do
+        for volume in "${volume_names[@]}"; do
             if docker volume inspect "$prefix-$volume"; then docker volume rm "$prefix-$volume" || failed=1; fi
         done
         for artifact in "$image" "$base"; do
@@ -35,7 +37,7 @@ trap cleanup EXIT
 for name in source peer lease flag-on flag-off interrupted restored; do
     if docker container inspect "$prefix-$name"; then exit 1; fi
 done
-for name in proof source-data source-policy source-folders cut-data cut-policy cut-folders fresh-data fresh-policy fresh-folders; do
+for name in "${volume_names[@]}"; do
     if docker volume inspect "$prefix-$name"; then exit 1; fi
 done
 if docker image inspect "$image" || docker image inspect "$base"; then exit 1; fi
@@ -135,7 +137,7 @@ expect_bad_boot() {
 }
 
 phase=seed
-for volume in proof source-data source-policy source-folders cut-data cut-policy cut-folders fresh-data fresh-policy fresh-folders; do
+for volume in "${volume_names[@]}"; do
     docker volume create "$prefix-$volume"
 done
 offline source -ec '
@@ -370,3 +372,17 @@ assert ask(op=\"list\") == {\"result\": \"denied\"}  # beta was never provisione
 "
 ' sh "$py"
 printf 'PASS protected archive, real age, stopped lease, interrupted admission and restored share in a fresh launch\n' >&3
+
+
+phase=workspace-stage-write
+stopped source
+volumes source
+v2_digest=$(docker run --rm -i --network none "${mounts[@]}" -v "$prefix-proof:$proof" \
+    -v "$prefix-workspaces:/var/lib/woltspace-workspaces" --entrypoint "$py" "$image" -IB - write \
+    <test/protected-backup-fixture/workspace-stage.py)
+[[ $v2_digest =~ ^[a-f0-9]{64}$ ]]
+phase=workspace-stage-verify
+volumes v2
+docker run --rm -i --network none "${mounts[@]}" -v "$prefix-proof:$proof:ro" \
+    --entrypoint "$py" "$image" -IB - verify "$v2_digest" <test/protected-backup-fixture/workspace-stage.py
+printf 'PASS format-2 real-age private workspace stage and promotion refusal\n' >&3

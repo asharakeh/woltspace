@@ -782,8 +782,11 @@ def test_managed_redeem_adds_only_the_broker_bound_wolt_name(store, owner, monke
     principal = enrolled(b, "alpha")
     conversation = "11223344-5566-7788-99aa-bbccddeeff00"
     selector = {"session": "alpha-managed", "attempt": "a" * 12}
-    opened = dict(selector, op="launch-open", wolt="alpha", conversation=conversation)
+    cwd_digest = "c" * 64
+    opened = dict(selector, op="launch-open", wolt="alpha", conversation=conversation, cwd_digest=cwd_digest)
     redeem = dict(selector, op="launch-redeem", managed=True)
+    assert launch_exchange(b, dict(opened, cwd_digest="/tmp/workspace"), "launch") == ("invalid", None)
+    assert launch_exchange(b, dict(opened, cwd_digest="C" * 64), "launch") == ("invalid", None)
     assert launch_exchange(b, opened, "launch") == ("ok", None)
     with monkeypatch.context() as patch:
         patch.setattr(broker, "ADMIN_UID", -1)
@@ -793,8 +796,9 @@ def test_managed_redeem_adds_only_the_broker_bound_wolt_name(store, owner, monke
     assert launch_exchange(b, dict(redeem, wolt="beta"), "admin") == ("invalid", None)
     reply, endpoint = launch_exchange(b, redeem, "admin", metadata=True)
     with endpoint:
-        assert reply == {"result": "ok", "principal": principal, "conversation": conversation, "wolt": "alpha"}
-        assert "wolt" not in json.loads(endpoint.recv(512))
+        assert reply == {"result": "ok", "principal": principal, "conversation": conversation,
+                         "wolt": "alpha", "cwd_digest": cwd_digest}
+        assert not {"wolt", "cwd_digest"} & json.loads(endpoint.recv(512)).keys()
     until(lambda: not b.authz.bindings)
 
 
@@ -809,6 +813,11 @@ def test_managed_redeem_refuses_changed_name_or_unbound_conversation(store, owne
     selector["attempt"] = "b" * 12
     conversation = "11223344-5566-7788-99aa-bbccddeeff00"
     opened.update(selector, conversation=conversation)
+    redeem.update(selector)
+    assert launch_exchange(b, opened, "launch") == ("ok", None)
+    assert launch_exchange(b, redeem, "admin") == ("denied", None)
+    selector["attempt"] = "c" * 12
+    opened.update(selector, cwd_digest="d" * 64)
     assert launch_exchange(b, opened, "launch") == ("ok", None)
     assert op(b, "rename", "alpha", to="beta") == "ok"
     redeem.update(selector)

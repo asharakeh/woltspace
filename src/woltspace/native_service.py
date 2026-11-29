@@ -10,6 +10,7 @@ from . import (
     broker_startup,
     import_admission,
     native_service_config,
+    native_start_guard,
     native_systemd,
     protected_backup,
 )
@@ -64,6 +65,18 @@ def enroll_fresh(config):
         native_systemd._publish(marker, receipt, 0o600)
 
 
+def _seal_fresh(config):
+    if native_start_guard.required(config.managed_prefix):
+        return
+    with protected_backup.offline_lock(config.data_root, wolts_dir=config.managed_prefix):
+        receipt = _fresh_record(config)
+        if (native_service_config.read_private_file(_fresh_path(config), len(receipt)) != receipt
+                or any(config.managed_prefix.iterdir()) or any(config.workspaces.iterdir())
+                or os.path.lexists(ADMISSION / f"{config.lodge_id}.json")):
+            raise ValueError("existing native lodge requires stopped import")
+        native_start_guard.seal(config.managed_prefix)
+
+
 def run():
     if os.geteuid() != 0:
         return 1
@@ -75,6 +88,7 @@ def run():
         config = native_service_config.load()
         if not config.data_root.is_dir() or not config.managed_prefix.is_dir():
             return 1
+        _seal_fresh(config)
         # Fresh protected lodges are eligible here. Installed migration evidence
         # is required before admitting any recorded migration generation.
         with import_admission.startup_admission(

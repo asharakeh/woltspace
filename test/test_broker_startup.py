@@ -200,6 +200,8 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
 
 
 def test_native_node_spawns_as_the_enrolled_account_with_the_flag(monkeypatch):
+    from woltspace import native_start_guard
+
     native = SimpleNamespace(node=SimpleNamespace(uid=980, gid=981), managed_prefix=Path("/home/operator/lodge/wolts"))
     config = SimpleNamespace(pw_gid=981, pw_dir="/var/lib/woltspace-node")
     monkeypatch.setattr(boot.pwd, "getpwuid", lambda uid: config if uid == 980 else None)
@@ -207,10 +209,12 @@ def test_native_node_spawns_as_the_enrolled_account_with_the_flag(monkeypatch):
     argv, options = boot._native_node(native)
     assert argv == [sys.executable, "-I", "-m", "woltspace", "serve", "--no-doctor"]
     assert (options["user"], options["group"], options["extra_groups"], options["close_fds"]) == (980, 981, [], True)
+    assert len(options["pass_fds"]) == 1
     assert options["env"] == {
         "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": config.pw_dir,
         "WOLTSPACE_WOLTS_DIR": str(native.managed_prefix), "WOLTSPACE_ENTRYPOINT": "1",
         "WOLTSPACE_FEATURE_ISOLATION": "true", "WOLTSPACE_PROTECTED_NATIVE": "1",
+        native_start_guard.FD_ENV: str(options["pass_fds"][0]),
     }
     config.pw_gid = 1
     with pytest.raises(ValueError, match="protected node is unavailable"):

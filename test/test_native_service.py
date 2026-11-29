@@ -22,6 +22,8 @@ def enrolled(tmp_path, monkeypatch):
     monkeypatch.setattr(service.protected_backup, "offline_lock", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(service.import_admission, "_host_directory", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(service.native_systemd, "_publish", lambda path, receipt, _mode: path.write_bytes(receipt))
+    monkeypatch.setattr(service.native_start_guard, "required", lambda _path: False)
+    monkeypatch.setattr(service.native_start_guard, "seal", lambda _path: None)
     return config
 
 
@@ -42,6 +44,14 @@ def test_fresh_receipt_is_idempotent_and_binds_the_installed_storage(enrolled):
     enrolled.workspaces.mkdir()
     with pytest.raises(ValueError, match="enrollment changed"):
         service.enroll_fresh(enrolled)
+
+
+def test_first_native_boot_refuses_old_files_added_after_setup(enrolled, monkeypatch):
+    service.enroll_fresh(enrolled)
+    (enrolled.managed_prefix / "existing").mkdir()
+    monkeypatch.setattr(service.native_start_guard, "seal", lambda _path: pytest.fail("legacy data was enrolled"))
+    with pytest.raises(ValueError, match="requires stopped import"):
+        service._seal_fresh(enrolled)
 
 
 @pytest.mark.parametrize("mode", ["disabled", "missing", "preparing", "fresh"])

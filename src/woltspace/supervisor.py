@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 import uuid
-
-from dotenv import dotenv_values
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .layout import RuntimeLayout
-from .instance import DataRootLock
+from dotenv import dotenv_values
+
 from .adoption import adopt_runtime_sessions
-from .doctor import ensure_container_mounts, ensure_data_root_available
+from .channel_supervisor import ChannelSupervisor, publish_socket_connectors
 from .channels import (
     TOKEN_BUSY_DETAIL,
     TOKEN_BUSY_REMEDY,
@@ -22,11 +22,17 @@ from .channels import (
     plan_connectors,
     telegram_token_is_busy,
 )
-from .channel_supervisor import ChannelSupervisor, publish_socket_connectors
+from .doctor import ensure_container_mounts, ensure_data_root_available
+from .instance import DataRootLock
+from .layout import RuntimeLayout
 
 # How long uvicorn may wait for in-flight handlers (open websockets included)
 # once told to stop. Well inside `woltspace stop`'s own 10s patience.
 GRACEFUL_SHUTDOWN_SECONDS = 3.0
+
+
+class NativeStartRefused(RuntimeError):
+    """The host owns admission to this native lodge."""
 
 
 def _note_signal(signum, frame) -> None:
@@ -161,6 +167,24 @@ class Supervisor:
         )
 
     def run(self) -> None:
+        if sys.platform != "linux" or self.layout.isolation != "host":
+            self._run()
+            return
+        from . import native_start_guard
+        from .lodge_storage import startup_data_locks
+
+        root = self.layout.wolts_dir
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(startup_data_locks(root, root, prepare=True))
+                admitted = native_start_guard.admit(root, opt_in=native_start_guard.requested(root))
+            except (OSError, ValueError):
+                admitted = False
+            if not admitted:
+                raise NativeStartRefused("native isolation requires the enrolled supervisor")
+            self._run()
+
+    def _run(self) -> None:
         self.prepare()
         import uvicorn
         # uvicorn captures SIGTERM for the length of serve() and, on the way

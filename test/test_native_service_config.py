@@ -70,6 +70,21 @@ def test_root_service_rejects_wrong_account_groups(record, monkeypatch):
         config._decode(json.dumps(record).encode())
 
 
+@pytest.mark.parametrize("name", [config.NODE, config.BRIDGE])
+def test_root_service_refuses_login_shells_for_supervised_accounts(record, monkeypatch, name):
+    read_user = config.pwd.getpwnam
+
+    def login_user(account):
+        enrolled = read_user(account)
+        if account == name:
+            return SimpleNamespace(pw_uid=enrolled.pw_uid, pw_gid=enrolled.pw_gid, pw_shell="/bin/bash")
+        return enrolled
+
+    monkeypatch.setattr(config.pwd, "getpwnam", login_user)
+    with pytest.raises(ValueError, match="native isolation service configuration unavailable"):
+        config._decode(json.dumps(record).encode())
+
+
 def test_root_config_refuses_links_and_bounds_reads(record, tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.write_text(json.dumps(record))

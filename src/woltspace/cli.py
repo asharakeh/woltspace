@@ -137,7 +137,7 @@ def serve(
         return 1
     from .doctor import DataRootConflict, MountError
     from .instance import InstanceConflict
-    from .supervisor import Supervisor
+    from .supervisor import NativeStartRefused, Supervisor
 
     supervisor = Supervisor(
         layout,
@@ -149,7 +149,7 @@ def serve(
         supervisor._env_file_keys = set(env_file_keys)
     try:
         supervisor.run()
-    except (InstanceConflict, MountError, DataRootConflict) as exc:
+    except (InstanceConflict, MountError, DataRootConflict, NativeStartRefused) as exc:
         lore.failure(f"serve failed: {exc}")
         return 1
     return 0

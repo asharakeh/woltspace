@@ -6,6 +6,7 @@ import pwd
 import secrets
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -131,6 +132,8 @@ def _ready(child, stopping):
 
 
 def _native_node(native):
+    from . import native_start_guard
+
     account = pwd.getpwuid(native.node.uid)
     if account.pw_gid != native.node.gid:
         raise ValueError("protected node is unavailable")
@@ -139,9 +142,13 @@ def _native_node(native):
         "WOLTSPACE_WOLTS_DIR": str(native.managed_prefix), "WOLTSPACE_ENTRYPOINT": "1",
         "WOLTSPACE_FEATURE_ISOLATION": "true", "WOLTSPACE_PROTECTED_NATIVE": "1",
     }
-    return subprocess.Popen([sys.executable, "-I", "-m", "woltspace", "serve", "--no-doctor"],
-                            env=env, cwd="/", user=native.node.uid, group=native.node.gid,
-                            extra_groups=[], close_fds=True)
+    issuer, node = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with issuer, node:
+        issuer.sendall(native_start_guard.FRAME)
+        env[native_start_guard.FD_ENV] = str(node.fileno())
+        return subprocess.Popen([sys.executable, "-I", "-m", "woltspace", "serve", "--no-doctor"],
+                                env=env, cwd="/", user=native.node.uid, group=native.node.gid,
+                                extra_groups=[], close_fds=True, pass_fds=(node.fileno(),))
 
 
 def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:

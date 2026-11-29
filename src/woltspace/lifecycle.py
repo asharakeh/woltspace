@@ -24,7 +24,6 @@ from .layout import RuntimeLayout
 from .platform_docs import sync_claude_md_platform_section
 from .skills import sync_platform_skills
 
-
 #: How long `tunnel_report` will wait for a quick tunnel's random URL to land
 #: in the state file. A named tunnel needs none of this — its URL is config.
 QUICK_TUNNEL_ATTEMPTS = 16
@@ -133,6 +132,15 @@ def start(layout: RuntimeLayout, *, timeout: float = 15.0) -> tuple[int, dict]:
         return 0, {**current, "detail": "already starting; no second instance launched"}
     if current["state"] == "conflict":
         return 1, {**current, "error": "endpoint belongs to another control plane"}
+    if sys.platform == "linux" and layout.isolation == "host":
+        from .native_start_guard import requested, required
+
+        try:
+            supervised = required(layout.wolts_dir) or requested(layout.wolts_dir)
+        except (OSError, ValueError):
+            supervised = True
+        if supervised:
+            return 1, {**current, "error": "native isolation requires the enrolled supervisor"}
 
     # Typing `woltspace start` against a named data root IS the deliberate act
     # that makes this its owner, so doctor judges it as the entrypoint rather

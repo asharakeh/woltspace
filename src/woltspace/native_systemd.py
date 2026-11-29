@@ -48,6 +48,7 @@ d /var/lib/woltspace-private-folders 0700 woltspace-broker woltspace-broker -
 d /var/lib/woltspace-workspaces 0700 woltspace-broker woltspace-broker -
 d /run/woltspace-shared 0755 root root -
 d /etc/woltspace/migration 0700 root root -
+d /etc/woltspace/protected-lodges 0755 root root -
 """
 
 

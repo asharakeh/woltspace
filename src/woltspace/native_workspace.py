@@ -110,6 +110,64 @@ def _workspace(store, principal, service_uid, worker_uid):
         yield workspace, info
 
 
+def provision(store: Path, principal: str, *, service_uid: int, worker_uid: int) -> None:
+    """Create a redeemed worker's workspace or verify its existing protected root."""
+    if (sys.platform != "linux" or os.geteuid() != 0 or min(service_uid, worker_uid) <= 0
+            or service_uid == worker_uid or not PRINCIPAL.fullmatch(principal)
+            or store.anchor != "/" or ".." in store.parts):
+        raise _refusal()
+    protected(store.parent)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root = os.open(store, flags)
+    try:
+        info = os.fstat(root)
+        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (service_uid, service_uid, 0o700):
+            raise _refusal()
+        try:
+            os.mkdir(principal, 0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        stable = os.open(principal, flags, dir_fd=root)
+        try:
+            directory = os.fstat(stable)
+            if directory.st_dev != info.st_dev or stat.S_IMODE(directory.st_mode) != 0o700:
+                raise _refusal()
+            if (directory.st_uid, directory.st_gid) == (0, 0):
+                _finish_workspace(stable, info.st_dev, service_uid, worker_uid, flags)
+            elif (directory.st_uid, directory.st_gid) != (service_uid, service_uid):
+                raise _refusal()
+            with _directory("w", owner=worker_uid, parent=stable) as (_, workspace):
+                if workspace.st_dev != info.st_dev:
+                    raise _refusal()
+            os.fsync(stable)
+            os.fsync(root)
+        finally:
+            os.close(stable)
+    finally:
+        os.close(root)
+
+
+def _finish_workspace(stable, device, service_uid, worker_uid, flags):
+    if set(os.listdir(stable)) - {"w"}:
+        raise _refusal()
+    try:
+        os.mkdir("w", 0o700, dir_fd=stable)
+    except FileExistsError:
+        pass
+    fd = os.open("w", flags, dir_fd=stable)
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev != device or (info.st_uid, info.st_gid) not in {(0, 0), (worker_uid, worker_uid)}
+                or os.listdir(fd)):
+            raise _refusal()
+        os.fchmod(fd, 0o755)  # The service can traverse; the stable parent stays sealed.
+        os.fchown(fd, worker_uid, worker_uid)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fchown(stable, service_uid, service_uid)  # Publish only after the private worker directory is durable.
+
+
 def _empty_target(target):
     info = target.lstat()
     if ((info.st_uid, info.st_gid) != (0, 0) or not stat.S_ISDIR(info.st_mode)

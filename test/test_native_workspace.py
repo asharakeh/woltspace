@@ -40,6 +40,54 @@ def test_directory_uses_descriptor_relative_no_follow(tmp_path):
         os.close(parent)
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_native_first_launch_can_publish_once_and_reuse_existing_private_files(tmp_path, monkeypatch, interrupt):
+    store = tmp_path / "workspaces"
+    store.mkdir(mode=0o700)
+    principal = "p-" + "a" * 32
+    stable = store / principal
+    folder = stable / "w"
+    real_fstat = os.fstat
+    owners = {store.stat().st_ino: (990, 990)}
+    pending = interrupt
+
+    def inspect(fd):
+        info = real_fstat(fd)
+        uid, gid = owners.get(info.st_ino, (0, 0))
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode, st_uid=uid, st_gid=gid)
+
+    def take(fd, uid, gid):
+        nonlocal pending
+        if uid == 990 and pending:
+            pending = False
+            raise OSError("interrupted before stable root publication")
+        owners[real_fstat(fd).st_ino] = (uid, gid)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(workspace.os, "geteuid", lambda: 0)
+        isolated.setattr(workspace, "protected", lambda _path: None)
+        isolated.setattr(workspace.os, "fstat", inspect)
+        isolated.setattr(workspace.os, "fchown", take)
+        if interrupt:
+            with pytest.raises(OSError, match="interrupted"):
+                workspace.provision(store, principal, service_uid=990, worker_uid=991)
+            assert owners[folder.stat().st_ino] == (991, 991)
+            assert stable.stat().st_ino not in owners
+        workspace.provision(store, principal, service_uid=990, worker_uid=991)
+        assert owners[stable.stat().st_ino] == (990, 990)
+        assert owners[folder.stat().st_ino] == (991, 991)
+        assert stat.S_IMODE(stable.stat().st_mode) == 0o700 and stat.S_IMODE(folder.stat().st_mode) == 0o755
+        marker = folder / "retained"
+        marker.write_text("saved edit")
+        workspace.provision(store, principal, service_uid=990, worker_uid=991)
+        assert marker.read_text() == "saved edit"
+        marker.unlink()
+        folder.rmdir()
+        with pytest.raises(FileNotFoundError):
+            workspace.provision(store, principal, service_uid=990, worker_uid=991)
+        assert not folder.exists()
+
+
 @pytest.mark.parametrize("condition", [
     "unprivileged", "shared-service", "relative-store", "relative-target", "untrusted-target",
     "not-owned", "already-mounted", "occupied",

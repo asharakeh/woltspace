@@ -82,13 +82,16 @@ def test_managed_launcher_binds_saved_path_before_starting_stock(monkeypatch):
 
     import pytest
 
+    from woltspace import native_workspace
+
     prefix = Path("/home/operator/lodge/wolts")
-    native = SimpleNamespace(managed_prefix=prefix)
+    native = SimpleNamespace(managed_prefix=prefix, workspaces=Path("/private/workspaces"))
     identity = "p-" + "a" * 32, "11223344-5566-7788-99aa-bbccddeeff00", "alpha"
     selector = {"op": "launch-redeem", "session": "alpha-protected", "attempt": "a" * 12}
     expected = hashlib.sha256(os.fsencode(prefix / "alpha")).hexdigest()
-    state, calls = Path("/private/state"), []
+    state, calls, provisioned = Path("/private/state"), [], []
     monkeypatch.setattr(launcher, "private_engine_state", lambda principal, conversation: state)
+    monkeypatch.setattr(native_workspace, "provision", lambda *args, **kwargs: provisioned.append((args, kwargs)))
 
     def spawn(command, **options):
         calls.append((command, options["pass_fds"]))
@@ -113,9 +116,10 @@ def test_managed_launcher_binds_saved_path_before_starting_stock(monkeypatch):
             else:
                 with pytest.raises(launcher.NoOwnedLaunch):
                     launcher.spawn(node, os.getuid(), selector, stock=True, native=native)
-                assert not calls
+                assert not calls and not provisioned
         with pytest.raises(OSError):
             os.fstat(worker_fd)
+    assert provisioned == [((native.workspaces, identity[0]), {"service_uid": 990, "worker_uid": 991})]
 
 
 def test_the_dummy_probe_reports_its_own_fence(tmp_path, monkeypatch):

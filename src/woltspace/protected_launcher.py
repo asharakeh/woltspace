@@ -243,7 +243,11 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None):
                     raise ValueError("protected launch refused")
                 principal, conversation, *managed = identity
                 if native is not None:
+                    from .broker_startup import SERVICE
+                    from .native_workspace import provision
+
                     managed_cwd(native.managed_prefix, *managed)
+                    provision(native.workspaces, principal, service_uid=SERVICE, worker_uid=WORKER_UID)
                 state = private_engine_state(principal, conversation)
             except (OSError, ValueError, RecursionError) as error:
                 raise NoOwnedLaunch("protected launch refused") from error

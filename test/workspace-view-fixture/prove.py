@@ -59,6 +59,15 @@ def peer_failures(lines):
                    for index, line in enumerate(lines) if not line.startswith("denied ")})
 
 
+def proc_failures(lines):
+    checks = ("self", "pid", "cmdline", "status", "mountinfo")
+    roles = ("child", "grandchild")
+    if len(lines) != len(roles) * len(checks):
+        return ["proc-count"]
+    return [f"proc-{role}-{check}" for (role, check), line in
+            zip(((role, check) for role in roles for check in checks), lines, strict=True) if line != "ok"]
+
+
 def start(who, *argv):
     return (launch.start(W[who], VIEW / who, list(argv), {"PATH": "/usr/bin:/bin", "HOME": str(VIEW / who),
                                                               "TMPDIR": str(VIEW / who), "LANG": "C"}, [BIN]))
@@ -107,11 +116,13 @@ def positive():
     wait(W["b"] / "probe.log.done")
     lines = (W["b"] / "probe.log").read_text().splitlines()
     failures = peer_failures(lines)
+    failures.extend(proc_failures((W["b"] / "probe.log.proc").read_text().splitlines()))
     for category in failures:
         print(f"::error::broker-smoke phase={category} line=0")
     assert not failures
     assert seen == [(s.st_mode, s.st_mtime_ns) for s in ((W["a"] / "note").stat(), (W["a"] / "out").stat())]
     print("PASS 2 B and its setsid grandchild: open, list, stat, chmod, utime of A denied by every path; A unchanged")
+    print("PASS both B processes see self in proc and cannot list or open A process metadata")
 
     phase = "reader"
     assert read("note") == sha(b"v1\n")

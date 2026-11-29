@@ -12,6 +12,7 @@ import fence as F  # noqa: E402  the shipped fixture fence: same Landlock struct
 
 WORKER = 61991  # synthetic for the proof (the product worker is 991); refused if the host uses it
 NEWNS, REC, PRIVATE, BIND, REMOUNT, NOSUID, NODEV = 0x20000, 0x4000, 1 << 18, 0x1000, 0x20, 2, 4
+READONLY, NOEXEC = 1, 8
 F.LIB.mount.argtypes = [C.c_char_p, C.c_char_p, C.c_char_p, C.c_ulong, C.c_void_p]
 
 
@@ -41,8 +42,31 @@ def own_fence(own, reads=()):
     F.checked(F.LIB.prctl(22, 2, C.byref(F.Program(len(F.SECCOMP), table)), 0, 0))
 
 
-def _mount(source, target, flags):
-    F.checked(F.LIB.mount(source, target, None, flags, None))
+def _mount(source, target, flags, filesystem=None, options=None):
+    data = None if options is None else C.c_char_p(options)
+    F.checked(F.LIB.mount(source, target, filesystem, flags, data))
+
+
+def proc_restricted(mountinfo, device):
+    device_field = f"{os.major(device)}:{os.minor(device)}"
+    for line in mountinfo.splitlines():
+        entry, _, filesystem = line.partition(" - ")
+        fields, fs_fields = entry.split(), filesystem.split()
+        if len(fields) < 6 or fields[2:5] != [device_field, "/", "/proc"] or len(fs_fields) < 3:
+            continue
+        flags, options = set(fields[5].split(",")), set(fs_fields[2].split(","))
+        if (fs_fields[0] == "proc" and {"ro", "nosuid", "nodev", "noexec"} <= flags
+                and {"hidepid=ptraceable", "hidepid=4"} & options):
+            return True
+    return False
+
+
+def mount_private_proc():
+    inherited_device = os.stat("/proc").st_dev
+    _mount(b"proc", b"/proc", READONLY | NOSUID | NODEV | NOEXEC, b"proc", b"hidepid=ptraceable")
+    device = os.stat("/proc").st_dev
+    if device == inherited_device or not proc_restricted(Path("/proc/self/mountinfo").read_text(), device):
+        raise OSError("private proc mount could not be verified")
 
 
 def start(w, work, argv, env, reads=()) -> int:
@@ -81,6 +105,8 @@ def start(w, work, argv, env, reads=()) -> int:
         got = os.stat(work, follow_symlinks=False)
         if (got.st_dev, got.st_ino, got.st_uid) != (want.st_dev, want.st_ino, WORKER):
             raise OSError("the working path is not w")
+        step = "proc"
+        mount_private_proc()  # Give each worker's Landlock domain only its new proc instance.
         step = "uid"
         os.setgroups([])
         os.setgid(WORKER)

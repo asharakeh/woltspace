@@ -26,6 +26,17 @@ def probe(who):
                 lines.append(f"denied {who} {name} {target} {exc.errno}")
     with open(OUT, "a") as f:
         f.write("".join(line + "\n" for line in lines))
+    self_visible = os.readlink("/proc/self") == str(os.getpid()) and bool(os.listdir("/proc/self/fd"))
+    results = [self_visible, A_PID not in os.listdir("/proc")]
+    for name in ("cmdline", "status", "mountinfo"):
+        try:
+            ATTEMPTS["open"](f"/proc/{A_PID}/{name}")
+        except OSError:
+            results.append(True)
+        else:
+            results.append(False)
+    with open(f"{OUT}.proc", "a") as f:
+        f.writelines("ok\n" if result else "fail\n" for result in results)
 
 
 probe("child")

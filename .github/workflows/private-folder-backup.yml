@@ -1,0 +1,16 @@
+name: Private folder backup proof
+on:
+  push:
+    branches: [test/private-folder-backup]
+permissions:
+  contents: read
+jobs:
+  disposable-v3-backup:
+    if: github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: env -i PATH=/usr/local/bin:/usr/bin:/bin bash test/protected-backup-fixture/hosted.sh

@@ -25,7 +25,8 @@ def test_host_files_publish_once_and_preserve_conflicts(tmp_path, monkeypatch):
         isolated.setattr(setup.os, "geteuid", lambda: 0)
         isolated.setattr(setup, "manifest", lambda: inputs)
         isolated.setattr(setup.broker_startup, "protected", lambda _: None)
-        isolated.setattr(setup, "_matches", lambda path, content: path.read_bytes() == content)
+        isolated.setattr(setup, "_matches", lambda path, content, mode=0o644: (
+            path.read_bytes() == content and (path.stat().st_mode & 0o777) == mode))
         with pytest.raises(ValueError, match="conflicting native service file"):
             setup.install_files()
         assert not first.exists() and second.read_text() == "administrator content\n"
@@ -43,3 +44,22 @@ def test_install_requires_root_before_opening_any_host_file(monkeypatch):
     monkeypatch.setattr(setup.broker_startup, "protected", lambda _: pytest.fail("opened a host file"))
     with pytest.raises(PermissionError):
         setup.install_files()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_install_enrolls_before_enabling_and_starts_only_when_chosen(monkeypatch, enabled):
+    from woltspace import isolation_host_check, native_service, native_service_config
+
+    events = []
+    monkeypatch.setattr(setup.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(isolation_host_check, "run_host_check", list)
+    monkeypatch.setattr(native_service_config, "read_private_file", lambda *_: b"enrolled")
+    monkeypatch.setattr(native_service_config, "load", lambda: "enrolled")
+    monkeypatch.setattr(setup, "install_files", lambda: events.append(("files",)))
+    monkeypatch.setattr(setup, "_command", lambda *args: events.append(args))
+    monkeypatch.setattr(native_service, "enroll_fresh", lambda config: events.append((config,)))
+    monkeypatch.setattr(native_service, "_enabled", lambda: enabled)
+    setup.install_native()
+    assert events == [("files",), (setup.SYSUSERS, setup.USERS_PATH), (setup.TMPFILES, "--create", setup.DIRS_PATH),
+                      ("enrolled",), (setup.SYSTEMCTL, "daemon-reload"), (setup.SYSTEMCTL, "enable", setup.UNIT_NAME),
+                      *([(setup.SYSTEMCTL, "start", setup.UNIT_NAME)] if enabled else [])]

@@ -84,6 +84,21 @@ def _isolation_host_check(args) -> int:
     return 0 if ok else 1
 
 
+def _isolation_service(args) -> int:
+    import subprocess
+
+    from .native_systemd import install_native, uninstall_native
+
+    try:
+        (install_native if args.action == "setup" else uninstall_native)()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        print("Native isolation service operation failed", file=sys.stderr)
+        return 1
+    print("Native isolation service setup complete" if args.action == "setup"
+          else "Native isolation service removed. Protected data remains sealed.")
+    return 0
+
+
 def serve(
     *, host: str = "", port: int = 0, isolation: str = "", reload: bool = False,
     no_doctor: bool = False, log_level: str = "info", instance_id: str = "",
@@ -1556,6 +1571,10 @@ def build_parser() -> argparse.ArgumentParser:
     host_check.add_argument("--node-user", help="candidate unprivileged service account to inspect")
     host_check.add_argument("--json", action="store_true")
     host_check.set_defaults(func=_isolation_host_check)
+
+    isolation_service = sub.add_parser("isolation-service", help="prepare or remove the supervised native service")
+    isolation_service.add_argument("action", choices=("setup", "uninstall"))
+    isolation_service.set_defaults(func=_isolation_service)
 
     serve = sub.add_parser("serve", help="run the control plane in the foreground")
     serve.add_argument("--host", default="")

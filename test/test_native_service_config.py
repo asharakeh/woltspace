@@ -21,7 +21,7 @@ def record(monkeypatch):
     monkeypatch.setattr(config.pwd, "getpwnam", user)
     monkeypatch.setattr(os, "getgrouplist", lambda _name, gid: [gid])
     return {
-        "schema": 1, "operator": "operator", "data_root": "/home/operator/lodge",
+        "schema": 1, "lodge_id": "a" * 32, "operator": "operator", "data_root": "/home/operator/lodge",
         "managed_prefix": "/home/operator/lodge/wolts", "cover": "/home/operator",
         "workspaces": "/var/lib/woltspace-workspaces", "communal": "/home/operator/lodge/shared",
         "communal_identity": [12, 42, 991, 991], "communal_read_only": True, "owner_port": 881,
@@ -29,7 +29,7 @@ def record(monkeypatch):
 
 
 @pytest.mark.parametrize(("field", "value"), [
-    ("schema", True), ("owner_port", 1080), ("cover", "/"), ("cover", "/home/other"),
+    ("schema", True), ("lodge_id", "alpha"), ("owner_port", 1080), ("cover", "/"), ("cover", "/home/other"),
     ("data_root", "home/operator/lodge"), ("data_root", "//home/operator/lodge"),
     ("managed_prefix", "/home/operator/lodge/../lodge/wolts"),
     ("workspaces", "/home/operator/private"), ("communal", "/srv/shared"),

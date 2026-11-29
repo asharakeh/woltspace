@@ -2,6 +2,7 @@
 
 import os
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -12,6 +13,9 @@ UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
 USERS_PATH = Path("/etc/sysusers.d/woltspace-isolation.conf")
 DIRS_PATH = Path("/etc/tmpfiles.d/woltspace-isolation.conf")
 PYTHON = Path("/opt/woltspace/bin/python")
+SYSTEMCTL = Path("/usr/bin/systemctl")
+SYSUSERS = Path("/usr/bin/systemd-sysusers")
+TMPFILES = Path("/usr/bin/systemd-tmpfiles")
 
 UNIT = f"""[Unit]
 Description=Protected Woltspace lodge
@@ -43,6 +47,7 @@ d /var/lib/woltspace-secrets 0700 woltspace-broker woltspace-broker -
 d /var/lib/woltspace-private-folders 0700 woltspace-broker woltspace-broker -
 d /var/lib/woltspace-workspaces 0700 woltspace-broker woltspace-broker -
 d /run/woltspace-shared 0755 root root -
+d /etc/woltspace/migration 0700 root root -
 """
 
 
@@ -51,12 +56,12 @@ def manifest():
     return {USERS_PATH: USERS, DIRS_PATH: DIRS, UNIT_PATH: UNIT}
 
 
-def _matches(path, expected):
+def _matches(path, expected, mode=0o644):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         return (stat.S_ISREG(info.st_mode) and (info.st_uid, info.st_gid) == (0, 0)
-                and stat.S_IMODE(info.st_mode) == 0o644 and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == mode and info.st_nlink == 1
                 and stream.read(len(expected) + 1) == expected)
 
 
@@ -68,11 +73,11 @@ def _sync(path):
         os.close(fd)
 
 
-def _publish(path, content):
+def _publish(path, content, mode=0o644):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".woltspace-", delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            os.fchmod(stream.fileno(), 0o644)
+            os.fchmod(stream.fileno(), mode)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -82,7 +87,7 @@ def _publish(path, content):
                 pass  # A matching installed entry may be reused by an exact retry.
         finally:
             temporary.unlink()
-    if not _matches(path, content):
+    if not _matches(path, content, mode):
         raise ValueError("conflicting native service file")
     _sync(path.parent)
 
@@ -94,8 +99,55 @@ def install_files():
     broker_startup.protected(PYTHON)
     files = manifest()
     for path, content in files.items():
+        if not os.path.lexists(path.parent):
+            broker_startup.protected(path.parent.parent)
+            path.parent.mkdir(mode=0o755, exist_ok=True)
         broker_startup.protected(path.parent)
         if os.path.lexists(path) and not _matches(path, content):
             raise ValueError("conflicting native service file")
     for path, content in files.items():
         _publish(path, content)
+
+
+def _command(executable, *arguments):
+    broker_startup.protected(executable)
+    subprocess.run([str(executable), *map(str, arguments)], check=True, cwd="/", timeout=45,
+                   env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def install_native():
+    """Install the one native service for an already prepared fresh lodge."""
+    from . import isolation_host_check, native_service, native_service_config
+
+    if os.geteuid() != 0:
+        raise PermissionError("native service setup requires root")
+    if any(check.status == "fail" for check in isolation_host_check.run_host_check()):
+        raise ValueError("native service host is unavailable")
+    native_service_config.read_private_file(native_service_config.CONFIG, native_service_config.MAX_CONFIG)
+    install_files()
+    _command(SYSUSERS, USERS_PATH)
+    _command(TMPFILES, "--create", DIRS_PATH)
+    native_service.enroll_fresh(native_service_config.load())
+    _command(SYSTEMCTL, "daemon-reload")
+    _command(SYSTEMCTL, "enable", UNIT_NAME)
+    if native_service._enabled():
+        _command(SYSTEMCTL, "start", UNIT_NAME)
+
+
+def uninstall_native():
+    """Stop and remove only the installed unit inputs. Keep enrollment and data."""
+    if os.geteuid() != 0:
+        raise PermissionError("native service setup requires root")
+    files = manifest()
+    for path, content in files.items():
+        broker_startup.protected(path.parent)
+        if os.path.lexists(path) and not _matches(path, content):
+            raise ValueError("conflicting native service file")
+    if UNIT_PATH.exists():
+        _command(SYSTEMCTL, "disable", "--now", UNIT_NAME)
+    for path in files:
+        if path.exists():
+            path.unlink()
+            _sync(path.parent)
+    _command(SYSTEMCTL, "daemon-reload")

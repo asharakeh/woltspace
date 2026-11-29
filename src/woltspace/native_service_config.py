@@ -3,6 +3,7 @@
 import json
 import os
 import pwd
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ class Account:
 
 @dataclass(frozen=True)
 class NativeService:
+    lodge_id: str
     node: Account
     bridge: Account
     operator: Account
@@ -65,12 +67,14 @@ def _account(name, *, supervised=False):
 def _decode(data):
     value = json.loads(data, object_pairs_hook=dummy_broker._unique)
     if not isinstance(value, dict) or value.keys() != {
-        "schema", "operator", "data_root", "managed_prefix", "cover", "workspaces",
+        "schema", "lodge_id", "operator", "data_root", "managed_prefix", "cover", "workspaces",
         "communal", "communal_identity", "communal_read_only", "owner_port",
     } or type(value["schema"]) is not int or value["schema"] != 1:
         raise _refusal()
     operator, port = value["operator"], value["owner_port"]
-    if (not isinstance(operator, str) or not operator.isascii() or not operator.isprintable()
+    lodge = value["lodge_id"]
+    if (not isinstance(lodge, str) or not re.fullmatch(r"[0-9a-f]{32}", lodge)
+            or not isinstance(operator, str) or not operator.isascii() or not operator.isprintable()
             or not operator or len(operator) > 64 or type(port) is not int or not 1 <= port < 1024):
         raise _refusal()
     data_root, prefix, cover, workspaces, communal = (
@@ -91,23 +95,27 @@ def _decode(data):
     node, bridge, human = _account(NODE, supervised=True), _account(BRIDGE, supervised=True), _account(operator)
     if len({node.uid, bridge.uid, human.uid}) != 3 or len({node.gid, bridge.gid, human.gid}) != 3:
         raise _refusal()
-    return NativeService(node, bridge, human, data_root, prefix, cover, workspaces, communal,
+    return NativeService(lodge, node, bridge, human, data_root, prefix, cover, workspaces, communal,
                          (identity[0], identity[1], identity[2], identity[3]), read_only, port)
 
 
-def load(path=CONFIG) -> NativeService:
-    """Read one bounded regular file from a root-controlled path; secrets are never configuration values."""
-    try:
-        broker_startup.protected(path.parent)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or (info.st_uid, info.st_gid) != (0, 0)
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-                raise _refusal()
-            data = stream.read(MAX_CONFIG + 1)
-        if len(data) > MAX_CONFIG:
+def read_private_file(path, maximum):
+    broker_startup.protected(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or (info.st_uid, info.st_gid) != (0, 0)
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
             raise _refusal()
-        return _decode(data)
+        data = stream.read(maximum + 1)
+    if len(data) > maximum:
+        raise _refusal()
+    return data
+
+
+def load(path=CONFIG) -> NativeService:
+    """Read the enrolled root-held configuration."""
+    try:
+        return _decode(read_private_file(path, MAX_CONFIG))
     except (OSError, ValueError, RecursionError):
         raise _refusal() from None

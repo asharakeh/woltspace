@@ -1,10 +1,11 @@
-from dataclasses import replace
 import json
 import os
+from dataclasses import replace
 
 import pytest
 
-from woltspace import broker_startup, import_admission as guard, protected_backup
+from woltspace import broker_startup, protected_backup
+from woltspace import import_admission as guard
 from woltspace.lodge_storage import data_lock
 
 LODGE = "a" * 32
@@ -214,10 +215,15 @@ def test_initial_abort_reopens_only_verified_ordinary_storage_and_preserves_hist
         assert decide(lodge, replace(earlier, protected_sha256="d" * 64), isolated=flag) is ADMIT.UNAVAILABLE
         assert decide(lodge, earlier, enrolled=False, isolated=flag) is ADMIT.UNAVAILABLE
     assert json.loads((authority / f"{LODGE}.json").read_text())["state"] == guard.FIRST_ABORT
-    with pytest.raises(ValueError, match="conflicting"):
+    with pytest.raises(ValueError, match="fresh predecessor"):
         transition(lodge, "preparing", IDENTITY)
-    following = replace(IDENTITY, generation=2, pair="retry")
-    transition(lodge, "preparing", following)
+    with pytest.raises(ValueError, match="fresh verified ordinary predecessor"):
+        guard.record_ordinary_successor(authority, data, LODGE, IDENTITY.migrated,
+                                         lambda: True, lambda _: earlier, wolts_dir=active)
+    following = guard.record_ordinary_successor(authority, data, LODGE, IDENTITY.migrated,
+                                                lambda: True, lambda _: replace(earlier, pair="retry"),
+                                                wolts_dir=active)
+    assert following.generation == 2
     transition(lodge, "committed", following)
     assert decide(lodge, following) is ADMIT.UNUSED
 

@@ -224,6 +224,16 @@ def test_ambiguous_framing_or_authority_is_refused_before_the_broker(lodge, extr
     assert reply.startswith(f"HTTP/1.1 {status}".encode()) and reply.endswith(b"}") and lodge.seen == []
 
 
+@pytest.mark.parametrize("body, length", [(b'{"code": "c"}', 40), (b"[" * 1024, 1024)])
+def test_short_or_deeply_nested_bodies_get_the_fixed_refusal(lodge, body, length):
+    with socket.create_connection(("127.0.0.1", lodge.port), timeout=10) as conn:
+        conn.sendall(START.format(port=lodge.port).replace("\n", "\r\n").encode()
+                     + f"Content-Length: {length}\r\n\r\n".encode() + body)
+        conn.shutdown(socket.SHUT_WR)  # a short body ends here, before its announced length
+        reply = conn.makefile("rb").read()
+    assert reply.startswith(b"HTTP/1.1 400") and reply.endswith(b'{"result": "invalid"}') and lodge.seen == []
+
+
 def test_every_connection_has_one_request_and_an_absolute_deadline(lodge, monkeypatch):
     assert b"Connection: close" in raw(lodge, "GET /sharing.css HTTP/1.1\nHost: 127.0.0.1:{port}\n")
     with socket.create_connection(("127.0.0.1", lodge.port), timeout=10) as conn:  # two pipelined: one answer

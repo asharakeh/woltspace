@@ -85,9 +85,10 @@ class Handler(BaseHTTPRequestHandler):
         length = self.headers.get("Content-Length", "")
         if "Transfer-Encoding" in self.headers or not LENGTH.fullmatch(length) or int(length) > MAX_BODY:
             return self.reply(413, {"result": "invalid"})  # one bounded ASCII length, never chunked
-        try:
-            body = json.loads(self.rfile.read(int(length)))
-        except ValueError:
+        data = self.rfile.read(int(length))
+        try:  # exactly the announced bytes; nesting deep enough to exhaust the parser is malformed too
+            body = json.loads(data) if len(data) == int(length) else None
+        except (ValueError, RecursionError):
             body = None
         if self.headers.get("Content-Type") != "application/json" or not isinstance(body, dict) \
                 or body.keys() != set(fields) or not all(isinstance(body[f], str) for f in fields):

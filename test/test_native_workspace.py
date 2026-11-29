@@ -218,7 +218,8 @@ def test_managed_target_is_fixed_to_the_broker_name_under_the_installed_prefix(m
     store = Path("/var/lib/workspaces")
     principal = "p-" + "a" * 32
 
-    def enter(store, principal, target, service_uid, worker_uid, *, cover):
+    def enter(store, principal, target, service_uid, worker_uid, *, cover, shared):
+        assert shared is None
         calls.append((store, principal, target, service_uid, worker_uid, cover))
 
     monkeypatch.setattr(workspace, "_enter", enter)
@@ -341,3 +342,55 @@ def test_nested_cover_lists_only_the_enrolled_chain(tmp_path, monkeypatch):
     (cover / "lodge" / "unrelated").mkdir()
     with pytest.raises(ValueError, match="native workspace view unavailable"):
         workspace._seal_parent(mount, cover, target)
+
+
+@pytest.mark.parametrize("case", ["unchanged", "changed", "symlink"])
+def test_communal_source_is_pinned_to_enrollment(tmp_path, case):
+    root = tmp_path / "communal"
+    root.mkdir()
+    expected = workspace._identity(root.stat())
+    if case == "changed":
+        root.rename(tmp_path / "old")
+        root.mkdir()
+    elif case == "symlink":
+        root.rename(tmp_path / "old")
+        root.symlink_to(tmp_path / "old", target_is_directory=True)
+    shared = workspace.CommunalRoot(root, expected, False)
+    if case == "unchanged":
+        with workspace._communal_source(shared) as fd:
+            assert workspace._identity(os.fstat(fd)) == expected
+    else:
+        with pytest.raises((OSError, ValueError)), workspace._communal_source(shared):
+            pytest.fail("an untrusted shared source was opened")
+
+
+@pytest.mark.parametrize("source,allowed", [
+    ("/home/operator/communal", True), ("/home/operator/wolts/alpha", False),
+    ("/var/lib/private", False), ("/var/lib/woltspace-secrets", False),
+    ("//var/lib/woltspace-secrets", False), ("/", False), ("/run/woltspace-shared", False),
+])
+def test_communal_source_is_separate_from_private_and_runtime_paths(monkeypatch, source, allowed):
+    prefix, store = Path("/home/operator/wolts"), Path("/var/lib/private")
+    shared = workspace.CommunalRoot(Path(source), (1, 2, 3, 4), False)
+    dispatched = []
+    monkeypatch.setattr(workspace, "_enter", lambda *_args, **kwargs: dispatched.append(kwargs["shared"]))
+    if allowed:
+        workspace.enter_managed(store, "p-" + "a" * 32, prefix, "alpha", prefix / "alpha",
+                                service_uid=990, worker_uid=991, shared=shared)
+        assert dispatched == [shared]
+    else:
+        with pytest.raises(ValueError, match="native workspace view unavailable"):
+            workspace.enter_managed(store, "p-" + "a" * 32, prefix, "alpha", prefix / "alpha",
+                                    service_uid=990, worker_uid=991, shared=shared)
+        assert not dispatched
+
+
+def test_nested_communal_mounts_are_refused_including_escaped_names(monkeypatch):
+    rows = (
+        "12 11 0:42 / /root/communal rw - tmpfs tmpfs rw\n"
+        "13 11 0:43 / /root/communal-other rw - tmpfs tmpfs rw\n"
+        "14 12 0:44 / /root/communal/included\\040directory rw - tmpfs tmpfs rw\n"
+    )
+    monkeypatch.setattr(Path, "read_text", lambda _: rows)
+    assert workspace._has_nested_mount(Path("/root/communal"))
+    assert not workspace._has_nested_mount(Path("/root/communal-other"))

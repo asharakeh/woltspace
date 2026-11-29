@@ -2,9 +2,11 @@
 
 import ctypes
 import os
+import re
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 from .broker_startup import protected
@@ -16,6 +18,17 @@ PARENT_FLAGS = NOSUID | NODEV | NOEXEC
 RUNTIME_PATHS = tuple(Path(path) for path in (
     "/bin", "/dev", "/etc", "/lib", "/lib64", "/opt/woltspace", "/proc", "/run", "/sys", "/usr",
 ))
+SHARED_VIEW = Path("/run/woltspace-shared")
+MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+@dataclass(frozen=True)
+class CommunalRoot:
+    """Identity recorded by trusted host enrollment, independent of worker requests."""
+
+    source: Path
+    identity: tuple[int, int, int, int]
+    read_only: bool
 
 
 def _refusal():
@@ -104,6 +117,53 @@ def _empty_target(target):
         raise _refusal()
 
 
+@contextmanager
+def _communal_source(shared):
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for component in shared.source.parts[1:]:
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if _identity(os.fstat(fd)) != shared.identity:
+            raise _refusal()
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _has_nested_mount(source):
+    for row in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount = Path(MOUNT_ESCAPE.sub(lambda m: chr(int(m[1], 8)), row.split()[4]))
+        if mount != source and mount.is_relative_to(source):
+            return True
+    return False
+
+
+def _remount_workspace(kernel, target, *, read_only=False):
+    bound_flags = os.statvfs(target).f_flag
+    flags = REMOUNT | BIND | NOSUID | NODEV
+    if read_only or bound_flags & os.ST_RDONLY:
+        flags |= RDONLY
+    if bound_flags & os.ST_NOEXEC:
+        flags |= NOEXEC
+    kernel.mount(None, os.fsencode(target), flags)
+
+
+def _bind_communal(kernel, shared):
+    protected(SHARED_VIEW)
+    _empty_target(SHARED_VIEW)
+    with _communal_source(shared) as reopened:
+        if _has_nested_mount(shared.source):
+            raise _refusal()
+        kernel.mount(f"/proc/self/fd/{reopened}".encode(), os.fsencode(SHARED_VIEW), BIND)
+    _remount_workspace(kernel, SHARED_VIEW, read_only=shared.read_only)
+    if (_identity(SHARED_VIEW.lstat()) != shared.identity
+            or (shared.read_only and not os.statvfs(SHARED_VIEW).f_flag & os.ST_RDONLY)):
+        raise _refusal()
+
+
 def _synthetic_parent(kernel, target, cover, anchor):
     if _identity(cover.lstat()) != _identity(anchor):
         raise _refusal()
@@ -129,9 +189,9 @@ def _seal_parent(kernel, cover, target):
         parent /= component
 
 
-def _enter(store, principal, target, service_uid, worker_uid, *, cover=None):
+def _enter(store, principal, target, service_uid, worker_uid, *, cover=None, shared=None):
     if (sys.platform != "linux" or os.geteuid() != 0 or min(service_uid, worker_uid) <= 0 or service_uid == worker_uid
-            or not PRINCIPAL.fullmatch(principal) or not store.is_absolute() or not target.is_absolute()
+            or not PRINCIPAL.fullmatch(principal) or store.anchor != "/" or target.anchor != "/"
             or {".."} & (set(store.parts) | set(target.parts)) or target == Path("/")):
         raise _refusal()
     protected(store.parent)
@@ -146,8 +206,11 @@ def _enter(store, principal, target, service_uid, worker_uid, *, cover=None):
         protected(target)
         _empty_target(target)
     kernel = LinuxMount()
-    with _workspace(store, principal, service_uid, worker_uid) as (_, original):
+    shared_pin = _communal_source(shared) if shared is not None else nullcontext()
+    with _workspace(store, principal, service_uid, worker_uid) as (_, original), shared_pin:
         kernel.private_namespace()
+        if shared is not None:
+            _bind_communal(kernel, shared)
         if anchor is not None:
             _synthetic_parent(kernel, target, cover, anchor)
         with _workspace(store, principal, service_uid, worker_uid) as (reopened, current):
@@ -155,13 +218,7 @@ def _enter(store, principal, target, service_uid, worker_uid, *, cover=None):
                 raise _refusal()
             target_bytes = os.fsencode(target)
             kernel.mount(f"/proc/self/fd/{reopened}".encode(), target_bytes, BIND)
-        bound_flags = os.statvfs(target).f_flag
-        flags = REMOUNT | BIND | NOSUID | NODEV
-        if bound_flags & os.ST_RDONLY:
-            flags |= RDONLY
-        if bound_flags & os.ST_NOEXEC:
-            flags |= NOEXEC
-        kernel.mount(None, target_bytes, flags)
+        _remount_workspace(kernel, target)
         if anchor is not None:
             _seal_parent(kernel, cover, target)
         if _identity(target.lstat()) != _identity(original):
@@ -181,9 +238,9 @@ def enter(store: Path, principal: str, target: Path, *, service_uid: int, worker
 
 
 def enter_managed(store: Path, principal: str, prefix: Path, wolt: str, saved_cwd: Path,
-                  *, service_uid: int, worker_uid: int, cover: Path | None = None):
+                  *, service_uid: int, worker_uid: int, cover: Path | None = None, shared: CommunalRoot | None = None):
     """Present the broker-selected workspace at its verified original path."""
-    if not NAME.fullmatch(wolt) or not prefix.is_absolute() or prefix == Path("/"):
+    if not NAME.fullmatch(wolt) or prefix.anchor != "/" or prefix == Path("/"):
         raise _refusal()
     target = prefix / wolt
     cover = prefix if cover is None else cover
@@ -191,4 +248,11 @@ def enter_managed(store: Path, principal: str, prefix: Path, wolt: str, saved_cw
             or len(target.relative_to(cover).parts) > 32
             or any(path.is_relative_to(cover) or cover.is_relative_to(path) for path in (store, *RUNTIME_PATHS))):
         raise _refusal()
-    _enter(store, principal, target, service_uid, worker_uid, cover=cover)
+    if shared is not None:
+        source = shared.source
+        sensitive = (store, prefix, Path("/var/lib/woltspace-secrets"), Path("/var/lib/woltspace-private-folders"),
+                     *RUNTIME_PATHS)
+        if (source.anchor != "/" or ".." in source.parts or type(shared.read_only) is not bool
+                or any(path.is_relative_to(source) or source.is_relative_to(path) for path in sensitive)):
+            raise _refusal()
+    _enter(store, principal, target, service_uid, worker_uid, cover=cover, shared=shared)

@@ -1,19 +1,22 @@
 """Synthetic two-container archive transfer and destination launch-input checkpoint."""
 
-import grp
+import json
 import os
-import pwd
 import sqlite3
 import stat
 import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
 
-from woltspace import backup, dummy_broker, native_archive
-from woltspace.native_service_config import Account
-from woltspace.protected_backup import STAGE, _digest
+from woltspace import (
+    backup,
+    dummy_broker,
+    native_accounts,
+    native_archive,
+    native_service_config,
+)
+from woltspace.protected_backup import STAGE, _digest, _mount_roots
 
 BASE = Path("/var/lib/native-role-archive-proof")
 PAIR = Path("/transport")
@@ -29,34 +32,52 @@ def owned(path, account, mode=None):
     assert mode is None or stat.S_IMODE(info.st_mode) == mode
 
 
-def enrolled_account(name, uid, gid):
+def allocate_account(name, uid, gid, shell):
     subprocess.run(["groupadd", "--gid", str(gid), name], check=True, capture_output=True)
     subprocess.run(["useradd", "--uid", str(uid), "--gid", name, "--no-create-home", "--no-log-init",
-                    "--shell", "/usr/sbin/nologin", name], check=True, capture_output=True)
-    user, group = pwd.getpwnam(name), grp.getgrnam(name)
-    assert (user.pw_uid, user.pw_gid, group.gr_gid) == (uid, gid, gid)
-    assert pwd.getpwuid(uid).pw_name == grp.getgrgid(gid).gr_name == name
-    assert user.pw_shell == "/usr/sbin/nologin" and os.getgrouplist(name, gid) == [gid]
-    return Account(user.pw_uid, group.gr_gid)
+                    "--shell", shell, name], check=True, capture_output=True)
 
 
 def prepare(base):
-    service = enrolled_account("woltspace-broker", base, base + 100)
-    worker = enrolled_account("woltspace-worker", base + 1, base + 101)
-    node = enrolled_account("woltspace-node", base + 2, base + 102)
+    operator = "archive-fixture-operator"
+    native_accounts.ENROLLMENT.parent.mkdir(mode=0o755, exist_ok=True)
+    native_accounts.prepare()
+    expected = {}
+    for offset, (role, name) in enumerate(native_accounts.ROLES.items()):
+        uid, gid = base + offset, base + 100 + offset
+        allocate_account(name, uid, gid, "/usr/sbin/nologin")
+        expected[role] = native_accounts.Account(uid, gid)
+    allocate_account(operator, base + 10, base + 110, "/bin/sh")
+    native_accounts.complete()
+    assert native_accounts.load() == expected
+    owned(native_accounts.ENROLLMENT, native_accounts.Account(0, 0), mode=0o600)
+
     BASE.mkdir(mode=0o755)
     data = BASE / "data"
-    prefix = data / "catalog"
+    prefix, communal = data / "catalog", data / "communal"
     workspaces, policy, folders = (BASE / name for name in ("workspaces", "policy", "folders"))
     data.mkdir(mode=0o755)
-    for path in (prefix, workspaces, policy, folders):
+    for path in (prefix, communal, workspaces, policy, folders):
         path.mkdir(mode=0o700)
-    os.chown(prefix, node.uid, node.gid)
+    info = communal.lstat()
+    settings = {
+        "schema": 1, "lodge_id": "a" * 32, "operator": operator, "data_root": str(data),
+        "managed_prefix": str(prefix), "cover": str(data), "workspaces": str(workspaces),
+        "communal": str(communal), "communal_identity": [info.st_dev, info.st_ino, info.st_uid, info.st_gid],
+        "communal_read_only": True, "owner_port": 808,
+    }
+    fd = os.open(native_service_config.CONFIG, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as out:
+        json.dump(settings, out)
+        out.flush()
+        os.fsync(out.fileno())
+    config = native_service_config.load()
+    assert all(getattr(config, role) == pair for role, pair in expected.items())
+    assert config.operator == native_accounts.Account(base + 10, base + 110)
+    os.chown(prefix, config.node.uid, config.node.gid)
     for path in (workspaces, policy, folders):
-        os.chown(path, service.uid, service.gid)
-    # Replace this adapter with the installed private enrollment loader once available.
-    return SimpleNamespace(data_root=data, managed_prefix=prefix, workspaces=workspaces,
-                           service=service, worker=worker, node=node), policy, folders
+        os.chown(path, config.service.uid, config.service.gid)
+    return config, policy, folders
 
 
 def source():
@@ -120,5 +141,8 @@ def destination():
 
 
 if __name__ == "__main__":
+    if (os.geteuid() != 0 or not Path("/.dockerenv").is_file()
+            or not {PAIR, KEY.parent} <= _mount_roots()):
+        raise SystemExit("disposable archive container required")
     os.umask(0o022)
     {"source": source, "destination": destination}[sys.argv[1]]()

@@ -6,6 +6,7 @@ No cookies, no CORS, no logs; every refusal is a fixed JSON result."""
 import json
 import re
 import socket
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -160,3 +161,21 @@ def serve(listener: socket.socket, owner_socket: Path) -> None:
     """Run until shut down, on a listener bound and listening before this is called."""
     with Bridge(listener, owner_socket) as bridge:
         bridge.serve_forever()
+
+
+def main(argv: list[str]) -> int:
+    """FD OWNER_SOCKET: serve on a loopback listener the root supervisor bound and handed over."""
+    try:
+        if len(argv) != 2 or not argv[0].isascii() or not argv[0].isdigit() or not Path(argv[1]).is_absolute():
+            raise ValueError("usage")
+        listener = socket.socket(fileno=int(argv[0]))
+        if ((listener.family, listener.type) != (socket.AF_INET, socket.SOCK_STREAM)
+                or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            raise ValueError("not an inherited listener")
+        bridge = Bridge(listener, Path(argv[1]))
+    except (OSError, ValueError):
+        return 1
+    print("accepted", flush=True)  # the supervisor's readiness line
+    with bridge:
+        bridge.serve_forever()
+    return 0

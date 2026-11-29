@@ -1454,6 +1454,16 @@ def listen(path: Path = SOCKET, mode: int = 0o600) -> socket.socket:
     return server
 
 
+def inherited(fd: int) -> socket.socket:
+    """A Unix listener the root supervisor bound for an owner route; anything else refuses startup."""
+    server = socket.socket(fileno=fd)
+    if ((server.family, server.type) != (socket.AF_UNIX, socket.SOCK_STREAM)
+            or not server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+        server.detach()
+        raise ValueError("not an inherited owner listener")
+    return server
+
+
 def serve(broker: "Broker", server: socket.socket, route: str = "admin") -> None:
     while True:
         try:
@@ -1512,14 +1522,20 @@ if __name__ == "__main__":
         options = sys.argv[4:]
         folders = [Path(o[8:]) for o in options if o.startswith("folders=")]
         nodes = [o[5:] for o in options if o.startswith("node=")]
-        if (set(options) - {"telegram", *(f"folders={f}" for f in folders), *(f"node={n}" for n in nodes)}
-                or len(folders) > 1 or len(nodes) > 1):
+        owners = [re.fullmatch(r"owner=([0-9]{1,4}),([0-9]{1,4}),([0-9]{1,10}),([0-9]{1,10})", o) for o in options
+                  if o.startswith("owner=")]  # inherited pairing and owner listeners, then the enrolled uids
+        if (set(options) - {"telegram", *(f"folders={f}" for f in folders), *(f"node={n}" for n in nodes),
+                            *(m.group(0) for m in owners if m)}
+                or len(folders) > 1 or len(nodes) > 1 or len(owners) > 1 or not all(owners)):
             raise ValueError("unknown broker option")
         if nodes and (not re.fullmatch(r"[1-9][0-9]{0,9}", nodes[0]) or int(nodes[0]) >= (1 << 32) - 1):
             raise ValueError("unsafe node identity")
         node_uid = int(nodes[0]) if nodes else pwd.getpwnam("node").pw_uid
         effect = "telegram" in options
-        broker = Broker(policy_dir, node_uid, effect, folders[0] if folders else None)
+        peers = tuple(map(int, owners[0].groups()[2:])) if owners else None
+        broker = Broker(policy_dir, node_uid, effect, folders[0] if folders else None, folder_peers=peers)
+        owned = [(inherited(int(fd)), route) for fd, route in zip(owners[0].groups()[:2], ("owner-pair", "owner"))
+                 ] if owners else []
         server, ordinary = listen(path), listen(path.with_name(CREATE), 0o666)
         launch = listen(path.with_name(LAUNCH), 0o666)
         if effect:
@@ -1528,6 +1544,8 @@ if __name__ == "__main__":
         print(json.dumps({"result": "accepted"}), flush=True)
     except (OSError, ValueError):
         sys.exit(1)  # never print the store or exception text
+    for owner_server, route in owned:
+        threading.Thread(target=serve, args=(broker, owner_server, route), daemon=True).start()
     threading.Thread(target=serve, args=(broker, ordinary, "create"), daemon=True).start()
     threading.Thread(target=serve, args=(broker, launch, "launch"), daemon=True).start()
     serve(broker, server)

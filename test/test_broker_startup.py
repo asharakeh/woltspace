@@ -109,7 +109,7 @@ def test_actual_core_action_and_executable(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("mode", ["stop", "interrupt", "lost", "node-exit", "missing-ready", "bad-ready",
-    "startup-stop", "early-loss", "ready-timeout", "kill", "cleanup-failure", "resume", "telegram"])
+    "startup-stop", "early-loss", "ready-timeout", "kill", "cleanup-failure", "resume", "telegram", "owner", "owner-fail"])
 def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mode):
     events, children, handlers = [], [], {}
     if mode == "telegram":
@@ -143,6 +143,8 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
             assert kw["close_fds"] and kw["cwd"] == "/"
             assert kw["user"] == kw["group"] == 990 and kw["extra_groups"] == []
             assert (argv[-1] == "telegram") == (mode == "telegram")
+            owner = mode.startswith("owner")
+            assert (argv[-1] == "owner=5,6,12301,12302", kw["pass_fds"]) == ((True, (5, 6)) if owner else (False, ()))
             if mode == "early-loss":
                 child.returncode = 7
         if child.role == "node":
@@ -165,6 +167,20 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
     monkeypatch.setattr(dummy_broker, "SOCKET", tmp_path / "run" / "admin.sock")
     monkeypatch.setattr(boot, "prepare_policy", lambda: dummy_broker.SOCKET.parent.mkdir() or dummy_broker.SOCKET.touch())
     monkeypatch.setattr(boot, "prepare_folders", lambda: [])  # no private folder volume in this lodge
+    owners = SimpleNamespace(pair=SimpleNamespace(fileno=lambda: 5), owner=SimpleNamespace(fileno=lambda: 6),
+                             broker_option=lambda: "owner=5,6,12301,12302")
+    owner_mode = mode.startswith("owner")
+    monkeypatch.setattr(boot.owner_startup, "read_config", lambda: (12301, 12302, 8123) if owner_mode else None)
+    monkeypatch.setattr(boot.owner_startup, "reserve", lambda *settings: events.append(("reserve", len(children), *settings)) or owners)
+    monkeypatch.setattr(boot.owner_startup, "release", lambda reservation: events.append(("release", reservation is owners)))
+
+    def bridge(reservation):
+        assert reservation is owners and [c.role for c in children] == ["broker", "launcher"]  # before node
+        if mode == "owner-fail":
+            return None
+        events.append(("bridge", "started"))
+        return Child("bridge")
+    monkeypatch.setattr(boot.owner_startup, "start_bridge", bridge)
     monkeypatch.setattr(boot.subprocess, "Popen", spawn)
     def handler(sig, fn):
         old = handlers.get(sig, signal.SIG_DFL)
@@ -188,8 +204,14 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
             boot.supervise(["dummy-node"])
     else:
         result = boot.supervise(["dummy-node"])
-        assert result == (0 if mode in {"stop", "interrupt", "kill", "resume", "telegram"} else 9 if mode == "node-exit" else 1)
-    assert len(children) == (1 if mode in {"missing-ready", "bad-ready", "startup-stop", "early-loss", "ready-timeout"} else 3)
+        assert result == (0 if mode in {"stop", "interrupt", "kill", "resume", "telegram", "owner"} else 9 if mode == "node-exit" else 1)
+    assert len(children) == (1 if mode in {"missing-ready", "bad-ready", "startup-stop", "early-loss", "ready-timeout"}
+                             else 2 if mode == "owner-fail" else 3)
+    if owner_mode:  # reserved before any child; released after every child ended, also when the bridge fails
+        assert ("reserve", 0, 12301, 12302, 8123) in events and ("release", True) in events
+        assert events.index(("release", True)) > max(i for i, e in enumerate(events) if e[1] in {"wait", "kill"})
+    if mode == "owner":
+        assert events.index(("node", "wait")) < events.index(("bridge", "wait")) < events.index(("broker", "wait"))
     assert all(child.returncode is not None for child in children)
     assert ((dummy_broker.SOCKET.with_name(dummy_broker.EFFECT), 990, 1000) in events) == (mode == "telegram")
     if len(children) == 3 and mode != "cleanup-failure":

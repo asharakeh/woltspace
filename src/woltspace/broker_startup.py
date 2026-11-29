@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import dummy_broker, protected_launcher
+from . import dummy_broker, owner_startup, protected_launcher
 
 SERVICE = 990
 CONFIG = Path("/etc/woltspace/broker-dummy")
@@ -179,6 +179,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
 
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
     created = served = False
+    owners = node = None
     try:
         fresh_store()
         created = True
@@ -192,14 +193,19 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             folders = prepare_folders(require_mount=False)
             if not folders:
                 return 1
+        settings = owner_startup.read_config()  # opt-in: absent means no owner page at all
+        if settings is not None:
+            owners = owner_startup.reserve(*settings)  # every listener before any child; a collision aborts
+        owner_fds = (owners.pair.fileno(), owners.owner.fileno()) if owners else ()
 
         broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(STORE),
                                    str(dummy_broker.POLICY_DIR), str(dummy_broker.SOCKET),
                                    *(["telegram"] if telegram else []), *folders,
-                                   *([f"node={native.node.uid}"] if native is not None else [])],
+                                   *([f"node={native.node.uid}"] if native is not None else []),
+                                   *([owners.broker_option()] if owners else [])],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/",
             user=SERVICE, group=SERVICE, extra_groups=[],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, pass_fds=owner_fds)
         children.append(broker)
         ready = _ready(broker, lambda: stopping)
         if not ready or json.loads(ready) != {"result": "accepted"}:
@@ -212,6 +218,11 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
         children.append(launcher)
         if _ready(launcher, lambda: stopping) != b"accepted\n":
             return 1
+        if owners:
+            bridge = owner_startup.start_bridge(owners)  # None unless it reported ready in time
+            if bridge is None:
+                return 1
+            children.append(bridge)
         node_env = os.environ.copy()
         node_env.pop("WOLTSPACE_BROKER_TELEGRAM", None)
         if telegram:
@@ -249,7 +260,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
                 if child.poll() is None:
                     child.terminate()
                     try:
-                        child.wait(timeout=DRAIN_SECONDS if child is children[-1] and len(children) == 3 else BROKER_SECONDS)
+                        child.wait(timeout=DRAIN_SECONDS if child is node else BROKER_SECONDS)
                     except subprocess.TimeoutExpired:
                         child.kill()
                 child.wait(timeout=BROKER_SECONDS)
@@ -257,6 +268,11 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
                 cleanup_failed = True  # still attempt the other owned child; never claim successful cleanup
             if child.stdout:
                 child.stdout.close()
+        if owners:
+            try:
+                owner_startup.release(owners)  # the three listeners and only the two names it created
+            except OSError:
+                cleanup_failed = True
         if created:
             try:
                 STORE.unlink(missing_ok=True)

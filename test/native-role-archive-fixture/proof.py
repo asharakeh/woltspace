@@ -1,6 +1,8 @@
 """Synthetic two-container archive transfer and destination launch-input checkpoint."""
 
+import grp
 import os
+import pwd
 import sqlite3
 import stat
 import subprocess
@@ -27,7 +29,21 @@ def owned(path, account, mode=None):
     assert mode is None or stat.S_IMODE(info.st_mode) == mode
 
 
-def prepare(service, worker, node):
+def enrolled_account(name, uid, gid):
+    subprocess.run(["groupadd", "--gid", str(gid), name], check=True, capture_output=True)
+    subprocess.run(["useradd", "--uid", str(uid), "--gid", name, "--no-create-home", "--no-log-init",
+                    "--shell", "/usr/sbin/nologin", name], check=True, capture_output=True)
+    user, group = pwd.getpwnam(name), grp.getgrnam(name)
+    assert (user.pw_uid, user.pw_gid, group.gr_gid) == (uid, gid, gid)
+    assert pwd.getpwuid(uid).pw_name == grp.getgrgid(gid).gr_name == name
+    assert user.pw_shell == "/usr/sbin/nologin" and os.getgrouplist(name, gid) == [gid]
+    return Account(user.pw_uid, group.gr_gid)
+
+
+def prepare(base):
+    service = enrolled_account("woltspace-broker", base, base + 100)
+    worker = enrolled_account("woltspace-worker", base + 1, base + 101)
+    node = enrolled_account("woltspace-node", base + 2, base + 102)
     BASE.mkdir(mode=0o755)
     data = BASE / "data"
     prefix = data / "catalog"
@@ -36,14 +52,15 @@ def prepare(service, worker, node):
     for path in (prefix, workspaces, policy, folders):
         path.mkdir(mode=0o700)
     os.chown(prefix, node.uid, node.gid)
+    for path in (workspaces, policy, folders):
+        os.chown(path, service.uid, service.gid)
+    # Replace this adapter with the installed private enrollment loader once available.
     return SimpleNamespace(data_root=data, managed_prefix=prefix, workspaces=workspaces,
                            service=service, worker=worker, node=node), policy, folders
 
 
 def source():
-    config, policy, folders = prepare(Account(2010, 2110), Account(2011, 2111), Account(2012, 2112))
-    for root in (config.workspaces, policy, folders):
-        os.chown(root, config.service.uid, config.service.gid)
+    config, policy, folders = prepare(2010)
     manifest = config.managed_prefix / "alpha" / "wolt"
     manifest.mkdir(parents=True)
     (manifest / "wolt.json").write_text('{"name":"alpha","type":"beaver"}')
@@ -78,7 +95,7 @@ def source():
 
 
 def destination():
-    config, policy, folders = prepare(Account(3010, 3110), Account(3011, 3111), Account(3012, 3112))
+    config, policy, folders = prepare(3010)
     archive = PAIR / f"protected-{TAG}.tar.gz.age"
     digest = (PAIR / "protected.sha256").read_text()
     assert _digest(archive) == digest

@@ -1485,6 +1485,7 @@ def test_native_archive_validates_source_roles_and_maps_destination(
 
 @pytest.mark.usefixtures("fake_age")
 def test_native_archive_caller_locks_stopped_roots_and_publishes_fresh_destination(pair_paths, workspace_source, monkeypatch):
+    from contextlib import contextmanager
     from types import SimpleNamespace
 
     from woltspace import native_archive
@@ -1515,7 +1516,8 @@ def test_native_archive_caller_locks_stopped_roots_and_publishes_fresh_destinati
                              node=account(target_node), worker=account((4011, 4111)), service=account(target_service))
     owner = protected._owner
     simulated = {path.lstat().st_ino: ids for path, ids in
-                 ((ordinary_root, node), (fresh_active, target_node), (work, worker), (note, worker))}
+                 ((ordinary_root, node), (fresh_active, target_node), (work, worker), (note, worker),
+                  (p["new-policy"], target_service), (p["new-folders"], target_service), (fresh_store, target_service))}
     monkeypatch.setattr(protected, "_owner", lambda info: simulated.get(info.st_ino, owner(info)))
 
     def snapshot(active, output, tag, account):
@@ -1531,7 +1533,22 @@ def test_native_archive_caller_locks_stopped_roots_and_publishes_fresh_destinati
     monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
     monkeypatch.setattr(os, "fchown", lambda *args: None)
 
+    acquisitions = []
+
+    @contextmanager
+    def record_lock(root, *, exclusive):
+        acquisitions.append(root)
+        with data_lock(root, exclusive=exclusive) as fd:
+            yield fd
+
+    from woltspace import lodge_storage
+
+    monkeypatch.setattr(lodge_storage, "data_lock", record_lock)
+    monkeypatch.setattr(protected, "data_lock", record_lock)
+    monkeypatch.setattr(native_archive, "data_lock", record_lock)
+
     def assert_stopped(*roots):
+        assert acquisitions[-len(roots):] == list(roots)
         for root in roots:
             with pytest.raises(BlockingIOError), data_lock(root, exclusive=False):
                 pytest.fail("native archive operation skipped a stopped lease")
@@ -1539,16 +1556,22 @@ def test_native_archive_caller_locks_stopped_roots_and_publishes_fresh_destinati
 
     archive, digest = native_archive.backup_stopped(
         source, p["policy"], p["folders"], p["output"], "native-caller", (work.parent.name,),
-        lambda: assert_stopped(p["data"], ordinary_root, workspaces, p["policy"], p["folders"]),
+        lambda: assert_stopped(p["data"], ordinary_root, p["policy"], p["folders"], workspaces),
     )
     normal = p["output"] / backup.archive_name("native-caller", encrypted=True)
     with pytest.raises(ValueError, match="fresh stopped"):
         native_archive.restore_fresh(target, p["new-policy"], p["new-folders"], normal, archive, digest,
                                      FAKE_KEY, lambda: False)
     assert not list(fresh_active.iterdir()) and not list(fresh_store.iterdir())
+    policy_inode = p["new-policy"].stat().st_ino
+    simulated[policy_inode] = (9010, 9110)
+    with pytest.raises(ValueError, match="unsafe backup directory"):
+        native_archive.restore_fresh(target, p["new-policy"], p["new-folders"], normal, archive, digest,
+                                     FAKE_KEY, lambda: True)
+    simulated[policy_inode] = target_service
     assert native_archive.restore_fresh(
         target, p["new-policy"], p["new-folders"], normal, archive, digest, FAKE_KEY,
-        lambda: assert_stopped(fresh_data, fresh_active, fresh_store, p["new-policy"], p["new-folders"]),
+        lambda: assert_stopped(fresh_data, fresh_active, p["new-policy"], p["new-folders"], fresh_store),
     ) == "native-caller"
     assert (fresh_active / "alpha/wolt/wolt.json").is_file()
     assert (fresh_store / work.parent.name / "w/note").read_bytes() == b"the protected workspace"

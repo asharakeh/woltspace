@@ -570,59 +570,67 @@ def _sync_tree(root):
 
 @contextmanager
 def stage_restore(data_root, policy, folders, normal_target, normal, protected, expected_sha256, identity, *,
-                  destination_enrollment=None, workspace_stage=None, verify_stopped=None):
-    """Stage a pair under the exclusive lease using a separately verified destination enrollment."""
-    with offline_lock(data_root):
-        if verify_stopped is not None and verify_stopped() is not True:
-            raise ValueError("protected restore requires stopped storage")
-        roles = _role_owners(destination_enrollment) if destination_enrollment is not None else None
-        _directory(policy, {ROOT}, 0o700)
-        _directory(folders, {ROOT, SERVICE if roles is None else roles["service"]}, 0o700)
-        if (normal_target.parent != data_root or normal_target.name == STAGE
-                or len({data_root.resolve(), policy.resolve(), folders.resolve()}) != 3):
-            raise ValueError("invalid protected restore destinations")
-        policy_stage, folder_stage, data_stage = (volume / STAGE for volume in (policy, folders, data_root))
-        if any(policy.iterdir()) or any(folders.iterdir()) or any(map(os.path.lexists, (normal_target, data_stage))):
-            raise FileExistsError("protected restore requires unused targets")
-        if not identity or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise ValueError("protected restore requires an identity and expected digest")
+                  destination_enrollment=None):
+    """Stage a pair under the exclusive data lease."""
+    with offline_lock(data_root), _stage_restore_locked(
+        data_root, policy, folders, normal_target, normal, protected, expected_sha256, identity,
+        destination_enrollment=destination_enrollment,
+    ) as staged:
+        yield staged
 
-        created = []
-        staged = None
-        try:
-            for directory in (policy_stage, folder_stage, data_stage):
-                directory.mkdir(mode=0o700)
-                created.append(directory)
-                _sync_directory(directory.parent)
-            protected_copy = folder_stage / "protected.age"
-            normal_copy = data_stage / ("normal.tar.gz.age" if normal.name.endswith(".age") else "normal.tar.gz")
-            with _archive_input(protected) as source, protected_copy.open("xb") as copy:
-                shutil.copyfileobj(source, copy)
-            if _digest(protected_copy) != expected_sha256:
-                raise ValueError("protected archive digest mismatch")
-            with _archive_input(normal) as source, normal_copy.open("xb") as copy:
-                shutil.copyfileobj(source, copy)
-            if workspace_stage is not None:
-                workspace_stage.mkdir(mode=0o700)
-                created.append(workspace_stage)
-                workspace_tree = workspace_stage / WORKSPACE_STAGE
-            else:
-                workspace_tree = policy_stage / WORKSPACE_STAGE
-            manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage,
-                                          destination_roles=roles, workspace_stage=workspace_tree)
-            if _digest(normal_copy) != manifest["normal_sha256"]:
-                raise ValueError("normal archive digest mismatch")
-            pair = manifest["pair"]
-            _verify_normal(normal_copy, identity, pair, data_stage)
-            staged = StagedPair(pair, normal_copy, policy_stage / REGISTRY, folder_stage / FOLDERS,
-                                data_stage / "ordinary",
-                                workspaces=(workspace_tree / workspace_archive.ROOT
-                                            if manifest.get("workspaces") else None))
-            yield staged
-        finally:
-            if staged is None or not staged.promoting:
-                for directory in reversed(created):
-                    shutil.rmtree(directory)
+
+@contextmanager
+def _stage_restore_locked(data_root, policy, folders, normal_target, normal, protected, expected_sha256, identity, *,
+                          destination_enrollment=None, workspace_stage=None):
+    """Stage a pair using the trusted caller's already held stopped leases."""
+    roles = _role_owners(destination_enrollment) if destination_enrollment is not None else None
+    _directory(policy, {ROOT} if roles is None else {ROOT, roles["service"]}, 0o700)
+    _directory(folders, {ROOT, SERVICE if roles is None else roles["service"]}, 0o700)
+    if (normal_target.parent != data_root or normal_target.name == STAGE
+            or len({data_root.resolve(), policy.resolve(), folders.resolve()}) != 3):
+        raise ValueError("invalid protected restore destinations")
+    policy_stage, folder_stage, data_stage = (volume / STAGE for volume in (policy, folders, data_root))
+    if any(policy.iterdir()) or any(folders.iterdir()) or any(map(os.path.lexists, (normal_target, data_stage))):
+        raise FileExistsError("protected restore requires unused targets")
+    if not identity or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("protected restore requires an identity and expected digest")
+
+    created = []
+    staged = None
+    try:
+        for directory in (policy_stage, folder_stage, data_stage):
+            directory.mkdir(mode=0o700)
+            created.append(directory)
+            _sync_directory(directory.parent)
+        protected_copy = folder_stage / "protected.age"
+        normal_copy = data_stage / ("normal.tar.gz.age" if normal.name.endswith(".age") else "normal.tar.gz")
+        with _archive_input(protected) as source, protected_copy.open("xb") as copy:
+            shutil.copyfileobj(source, copy)
+        if _digest(protected_copy) != expected_sha256:
+            raise ValueError("protected archive digest mismatch")
+        with _archive_input(normal) as source, normal_copy.open("xb") as copy:
+            shutil.copyfileobj(source, copy)
+        if workspace_stage is not None:
+            workspace_stage.mkdir(mode=0o700)
+            created.append(workspace_stage)
+            workspace_tree = workspace_stage / WORKSPACE_STAGE
+        else:
+            workspace_tree = policy_stage / WORKSPACE_STAGE
+        manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage,
+                                      destination_roles=roles, workspace_stage=workspace_tree)
+        if _digest(normal_copy) != manifest["normal_sha256"]:
+            raise ValueError("normal archive digest mismatch")
+        pair = manifest["pair"]
+        _verify_normal(normal_copy, identity, pair, data_stage)
+        staged = StagedPair(pair, normal_copy, policy_stage / REGISTRY, folder_stage / FOLDERS,
+                            data_stage / "ordinary",
+                            workspaces=(workspace_tree / workspace_archive.ROOT
+                                        if manifest.get("workspaces") else None))
+        yield staged
+    finally:
+        if staged is None or not staged.promoting:
+            for directory in reversed(created):
+                shutil.rmtree(directory)
 
 
 def restore_pair(data_root, policy, folders, normal_target, normal, protected,

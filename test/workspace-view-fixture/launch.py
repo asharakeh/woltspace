@@ -60,15 +60,27 @@ def start(w, work, argv, env, reads=()) -> int:
         F.checked(F.LIB.unshare(NEWNS))
         if os.readlink("/proc/self/ns/mnt") == host:
             raise OSError("still in the parent's mount namespace")
-        step = "mount"
-        _mount(None, b"/", REC | PRIVATE)  # nothing below propagates back to the host
-        _mount(f"/proc/self/fd/{fd}".encode(), str(work).encode(), BIND)
+        step = "bind"
+        # A bind source must belong to the new mount namespace. Reopen it there
+        # and compare it to the pinned original before using the new descriptor.
+        source = os.open(w, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            current = os.fstat(source)
+            if (current.st_dev, current.st_ino, current.st_uid) != (want.st_dev, want.st_ino, WORKER):
+                raise OSError("workspace changed during namespace setup")
+            step = "private"
+            _mount(None, b"/", REC | PRIVATE)  # nothing below propagates back to the host
+            step = "bind"
+            _mount(f"/proc/self/fd/{source}".encode(), str(work).encode(), BIND)
+        finally:
+            os.close(source)
+            os.close(fd)
+        step = "remount"
         _mount(None, str(work).encode(), REMOUNT | BIND | NOSUID | NODEV)
         step = "identity"
         got = os.stat(work, follow_symlinks=False)
-        if (got.st_dev, got.st_ino) != (want.st_dev, want.st_ino):
+        if (got.st_dev, got.st_ino, got.st_uid) != (want.st_dev, want.st_ino, WORKER):
             raise OSError("the working path is not w")
-        os.close(fd)
         step = "uid"
         os.setgroups([])
         os.setgid(WORKER)

@@ -31,7 +31,7 @@ diagnose_forced() {
             esac
         elif [[ $entry =~ ^launch\ refused\ step=([a-z]+)$ ]]; then
             case ${BASH_REMATCH[1]} in
-                open|unshare|mount|identity|uid|fence|exec) launch_phase=launch-${BASH_REMATCH[1]} ;;
+                open|unshare|private|bind|remount|identity|uid|fence|exec) launch_phase=launch-${BASH_REMATCH[1]} ;;
             esac
         fi
     done

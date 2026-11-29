@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 import io
 import json
 import os
@@ -20,14 +20,13 @@ def pair_paths(tmp_path, monkeypatch):
     uid, gid = os.geteuid(), os.getegid()
     monkeypatch.setattr(protected, "ROOT", (uid, gid))
     monkeypatch.setattr(protected, "SERVICE", (uid, gid))
-    monkeypatch.setattr(protected, "WORKER", (uid, gid))
     monkeypatch.setattr(broker_startup, "protected", lambda _: None)
     paths = {name: tmp_path / name for name in (
-        "policy", "folders", "output", "new-policy", "new-folders", "stage", "wolts", "new-normal",
+        "policy", "folders", "output", "new-policy", "new-folders", "data", "wolts",
     )}
-    for name, path in paths.items():
-        if name != "new-normal":
-            path.mkdir(0o700)
+    for path in paths.values():
+        path.mkdir(0o700)
+    paths["new-normal"] = paths["data"] / "restored"
     fixture = paths["wolts"] / "alpha" / "wolt"
     fixture.mkdir(parents=True)
     (fixture / "wolt.json").write_text('{"name":"alpha","type":"beaver"}')
@@ -42,10 +41,9 @@ def pair_paths(tmp_path, monkeypatch):
     db.chmod(0o600)
     (paths["policy"] / "action.key").write_text("fake-custody-not-for-archive")
     retired = paths["folders"] / "retired"
-    retired.mkdir(0o1750)
-    retired.chmod(0o1750)
+    retired.mkdir(0o700)
     (retired / "note").write_bytes(b"synthetic\x00bytes\n")
-    (retired / "note").chmod(0o640)
+    (retired / "note").chmod(0o600)
     (retired / "empty").mkdir(0o700)
     return paths
 
@@ -55,7 +53,7 @@ def ordinary(paths, tag):
 
 
 def make_pair(paths):
-    archive, digest = protected.backup_pair(paths["policy"], paths["folders"], paths["output"],
+    archive, digest = protected.backup_pair(paths["wolts"], paths["policy"], paths["folders"], paths["output"],
                                             "pair-one", lambda tag: ordinary(paths, tag))
     return ordinary_path(paths), archive, digest
 
@@ -65,15 +63,14 @@ def ordinary_path(paths):
 
 
 def stage(paths, normal, archive, digest):
-    return protected.stage_restore(paths["new-policy"], paths["new-folders"], paths["new-normal"],
-                                   paths["stage"], normal, archive, digest, FAKE_KEY)
+    return protected.stage_restore(paths["data"], paths["new-policy"], paths["new-folders"], paths["new-normal"], normal, archive, digest, FAKE_KEY)
 
 
 def empty_targets(paths):
     assert not any(paths["new-policy"].iterdir())
     assert not any(paths["new-folders"].iterdir())
     assert not paths["new-normal"].exists()
-    assert not any(paths["stage"].iterdir())
+    assert not any(paths["data"].iterdir())
 
 
 def test_staged_pair_preserves_registry_and_private_files(pair_paths, fake_age):
@@ -85,18 +82,18 @@ def test_staged_pair_preserves_registry_and_private_files(pair_paths, fake_age):
         assert result.pair_id == "pair-one"
         assert result.registry.read_bytes() == (p["policy"] / "registry.db").read_bytes()
         assert {entry.name for entry in result.registry.parent.iterdir()} == {
-            "registry.db", "folders", protected.MANIFEST,
+            "registry.db", "protected.age", protected.MANIFEST,
         }
         assert (result.folders / "retired/note").read_bytes() == b"synthetic\x00bytes\n"
-        assert (result.folders / "retired").stat().st_mode & 0o7777 == 0o1750
-        assert (result.folders / "retired/note").stat().st_mode & 0o777 == 0o640
+        assert (result.folders / "retired").stat().st_mode & 0o7777 == 0o700
+        assert (result.folders / "retired/note").stat().st_mode & 0o777 == 0o600
         assert (result.folders / "retired/empty").is_dir()
         assert result.normal_archive.read_bytes() == normal.read_bytes()
         restored = backup.restore_backup(result.normal_archive, identity=FAKE_KEY,
-                                         to=result.registry.parent.parent / "ordinary")
+                                         to=result.ordinary_stage)
         assert restored.manifest["tag"] == "pair-one"
         assert (restored.wolts_dir / "alpha/wolt/wolt.json").is_file()
-        fresh_policy = result.registry.parent.parent / "fresh-policy"
+        fresh_policy = result.registry.parent / "fresh-policy"
         fresh_policy.mkdir(0o700)
         shutil.copy2(result.registry, fresh_policy / "registry.db")
         checked = subprocess.run([sys.executable, "-c", """
@@ -112,7 +109,7 @@ assert (path / 'action.key').is_file()
         assert checked.returncode == 0, checked.stderr
         assert result.registry.read_bytes() == (fresh_policy / "registry.db").read_bytes()
         with pytest.raises(BlockingIOError):
-            with protected.policy_lock(p["new-policy"]):
+            with protected.offline_lock(p["data"]):
                 pytest.fail("staging released its lease")
     empty_targets(p)
 
@@ -122,15 +119,15 @@ def test_backup_refuses_before_ordinary_snapshot(pair_paths, fake_age, monkeypat
     p = pair_paths
     with pytest.raises((OSError, ValueError)):
         if cause == "active":
-            with protected.policy_lock(p["policy"]):
-                protected.backup_pair(p["policy"], p["folders"], p["output"], "pair-one", pytest.fail)
+            with protected.offline_lock(p["wolts"]):
+                protected.backup_pair(p["wolts"], p["policy"], p["folders"], p["output"], "pair-one", pytest.fail)
         else:
             if cause in {"journal", "wal"}:
                 filename = "registry.db-journal" if cause == "journal" else "registry.db-wal"
                 (p["policy"] / filename).touch()
             else:
                 monkeypatch.delenv(backup.AGE_RECIPIENT_ENV)
-            protected.backup_pair(p["policy"], p["folders"], p["output"], "pair-one", pytest.fail)
+            protected.backup_pair(p["wolts"], p["policy"], p["folders"], p["output"], "pair-one", pytest.fail)
     assert not any(p["output"].iterdir())
 
 
@@ -156,7 +153,7 @@ def test_refusal_leaves_originals_and_targets_intact(pair_paths, fake_age, bad):
     assert all(file.read_bytes() == data for file, data in original.items())
     if bad == "occupied":
         assert (p["new-folders"] / "existing").read_text() == "untouched"
-        assert not any(p["stage"].iterdir())
+        assert not any(p["data"].iterdir())
     else:
         empty_targets(p)
 
@@ -168,7 +165,7 @@ def test_protected_member_audit_refuses_unsafe_shapes(pair_paths, fake_age, defe
     archive = p["output"] / "malformed.age"
     with backup.sealed_file(archive, backup._encryption()) as sink, tarfile.open(fileobj=sink, mode="w|gz") as tar:
         member = tarfile.TarInfo({"parent": "folders/../escape", "absolute": "/escape"}.get(defect, "folders/bad"))
-        member.uid, member.gid = protected.WORKER
+        member.uid, member.gid = protected.SERVICE
         if defect in {"link", "hardlink", "device"}:
             member.type = {"link": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE, "device": tarfile.CHRTYPE}[defect]
             member.linkname = "outside"
@@ -204,7 +201,7 @@ def test_structurally_invalid_normal_archive_is_refused_even_with_matching_diges
         meta = tarfile.TarInfo(backup.MANIFEST_NAME)
         meta.size = len(data)
         tar.addfile(meta, io.BytesIO(data))
-    archive, digest = protected.backup_pair(p["policy"], p["folders"], p["output"],
+    archive, digest = protected.backup_pair(p["wolts"], p["policy"], p["folders"], p["output"],
                                             "pair-one", lambda _: normal)
     with pytest.raises(ValueError, match="outside"):
         with stage(p, normal, archive, digest):
@@ -215,5 +212,148 @@ def test_structurally_invalid_normal_archive_is_refused_even_with_matching_diges
 def test_nonroot_cannot_take_protected_lease(pair_paths, monkeypatch):
     monkeypatch.setattr(protected, "ROOT", (os.geteuid() + 1, os.getegid()))
     with pytest.raises(PermissionError):
-        with protected.policy_lock(pair_paths["policy"]):
+        with protected.offline_lock(pair_paths["wolts"]):
             pytest.fail("untrusted caller took protected lease")
+
+
+
+def publish(paths, normal, archive, digest, normal_restore=backup.restore_backup):
+    return protected.restore_pair(paths["data"], paths["new-policy"], paths["new-folders"],
+                                  paths["new-normal"], normal, archive, digest, FAKE_KEY, normal_restore)
+
+
+def test_in_volume_promotion_and_rebased_normal_restore(pair_paths, fake_age):
+    p = pair_paths
+    sessions = p["wolts"] / "alpha/.state/sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "alpha-session.json").write_text(json.dumps({
+        "name": "alpha-session", "dir": str(p["wolts"] / "alpha"), "status": "running",
+    }))
+    normal, archive, digest = make_pair(p)
+    assert publish(p, normal, archive, digest) == "pair-one"
+    assert set(x.name for x in p["new-policy"].iterdir()) == {"registry.db"}
+    assert (p["new-policy"] / "registry.db").read_bytes() == (p["policy"] / "registry.db").read_bytes()
+    assert (p["new-folders"] / "retired/note").read_bytes() == b"synthetic\x00bytes\n"
+    record = json.loads((p["new-normal"] / "wolts/alpha/.state/sessions/alpha-session.json").read_text())
+    assert record["dir"] == str(p["new-normal"] / "wolts/alpha")
+    assert record["status"] == "stopped"
+    assert not any((p[key] / protected.STAGE).exists() for key in ("data", "new-folders", "new-policy"))
+
+
+def test_interrupted_promotion_leaves_existing_admission_gate(pair_paths, fake_age, monkeypatch):
+    p = pair_paths
+    normal, archive, digest = make_pair(p)
+    rename = type(p["data"]).rename
+
+    def interrupt(path, target):
+        if target == p["new-normal"]:
+            raise OSError("synthetic interrupted promotion")
+        return rename(path, target)
+
+    monkeypatch.setattr(type(p["data"]), "rename", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        publish(p, normal, archive, digest)
+    assert (p["new-folders"] / "retired/note").is_file()
+    assert (p["new-policy"] / protected.STAGE / "registry.db").is_file()
+    with pytest.raises(ValueError, match="incompatible broker volume"):
+        dummy_broker.open_registry(p["new-policy"])
+    with pytest.raises(FileExistsError):
+        publish(p, normal, archive, digest)
+
+
+def test_failure_in_ordinary_staging_never_promotes(pair_paths, fake_age):
+    p = pair_paths
+    normal, archive, digest = make_pair(p)
+
+    def broken(*_args, **_kw):
+        raise OSError("ordinary stage failed")
+
+    with pytest.raises(OSError, match="ordinary stage"):
+        publish(p, normal, archive, digest, normal_restore=broken)
+    empty_targets(p)
+
+
+def test_only_exact_broker_owner_and_mode_are_supported(monkeypatch):
+    monkeypatch.setattr(protected, "ROOT", (0, 0))
+    monkeypatch.setattr(protected, "SERVICE", (990, 990))
+    for name, kind, owner, mode in [
+        ("registry.db", tarfile.REGTYPE, (990, 990), 0o600),
+        ("folders", tarfile.DIRTYPE, (990, 990), 0o700),
+        ("folders/private", tarfile.DIRTYPE, (990, 990), 0o700),
+        ("folders/private/note", tarfile.REGTYPE, (990, 990), 0o600),
+    ]:
+        info = tarfile.TarInfo(name)
+        info.type, info.mode = kind, mode
+        info.uid, info.gid = owner
+        protected._member(info)
+        info.gid = 991
+        with pytest.raises(ValueError):
+            protected._member(info)
+        info.gid, info.mode = 990, mode | 0o040
+        with pytest.raises(ValueError):
+            protected._member(info)
+
+    pin = tarfile.TarInfo("folders/pin")
+    pin.type, pin.mode, pin.uid, pin.gid = tarfile.DIRTYPE, 0o1770, 0, 991
+    with pytest.raises(ValueError):
+        protected._member(pin)
+
+
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_unsupported_links_refuse_without_losing_private_bytes(pair_paths, fake_age, link):
+    p = pair_paths
+    note = p["folders"] / "retired/note"
+    alias = note.with_name("alias")
+    if link == "symbolic":
+        alias.symlink_to(note)
+    else:
+        os.link(note, alias)
+    with pytest.raises(ValueError, match="unsupported link"):
+        make_pair(p)
+    assert alias.read_bytes() == note.read_bytes() == b"synthetic\x00bytes\n"
+    assert not (p["output"] / "protected-pair-one.tar.gz.age").exists()
+
+
+
+def test_digest_tracks_the_bytes_streamed_into_the_tar(pair_paths, fake_age, monkeypatch):
+    p = pair_paths
+    note = p["folders"] / "retired/note"
+    replacement = b"syntHetic\x00bytes\n"
+    open_input = protected._archive_input
+
+    @contextmanager
+    def changed_before_read(path):
+        if path == note:
+            path.write_bytes(replacement)
+        with open_input(path) as stream:
+            yield stream
+
+    monkeypatch.setattr(protected, "_archive_input", changed_before_read)
+    normal, archive, digest = make_pair(p)
+    with stage(p, normal, archive, digest) as result:
+        assert (result.folders / "retired/note").read_bytes() == replacement
+
+
+@pytest.mark.parametrize("version", [3, 4])
+def test_current_schema_and_v3_restore_without_migrating_staged_bytes(
+    pair_paths, fake_age, monkeypatch, version
+):
+    p = pair_paths
+    v3 = dummy_broker.EXPECTED
+    extension = """CREATE TABLE synthetic_folders (principal TEXT REFERENCES principals);
+                   PRAGMA user_version = 4;"""
+    with closing(sqlite3.connect(":memory:")) as expected:
+        expected.executescript(dummy_broker.SCHEMA + extension)
+        monkeypatch.setattr(dummy_broker, "EXPECTED", expected)
+        monkeypatch.setattr(dummy_broker, "EXPECTED_V3", v3, raising=False)
+        registry = p["policy"] / "registry.db"
+        if version == 4:
+            with closing(sqlite3.connect(registry)) as db:
+                db.executescript(extension)
+                db.execute("INSERT INTO synthetic_folders SELECT id FROM principals WHERE retired = 0")
+                db.commit()
+        original = registry.read_bytes()
+        normal, archive, digest = make_pair(p)
+        with stage(p, normal, archive, digest) as result:
+            assert result.registry.read_bytes() == original
+            assert protected._registry(result.registry) == version

@@ -1,7 +1,7 @@
 """Offline protected archive preparation. The volume owner controls final admission."""
 
 from contextlib import closing, contextmanager
-import fcntl
+from dataclasses import dataclass
 import hashlib
 import io
 import json
@@ -12,24 +12,26 @@ import shutil
 import sqlite3
 import stat
 import tarfile
-import tempfile
-from typing import NamedTuple
 
 from . import backup, broker_startup, dummy_broker
+from .lodge_storage import data_lock
 
 ROOT = (0, 0)
 SERVICE = (990, 990)
-WORKER = (991, 991)
 MANIFEST = "protected-manifest.json"
 REGISTRY = "registry.db"
 FOLDERS = "folders"
+STAGE = ".protected-restore"
 
 
-class StagedPair(NamedTuple):
+@dataclass
+class StagedPair:
     pair_id: str
     normal_archive: Path
     registry: Path
     folders: Path
+    ordinary_stage: Path
+    promoting: bool = False
 
 
 def _owner(info):
@@ -45,17 +47,12 @@ def _directory(path, owners, mode=None):
 
 
 @contextmanager
-def policy_lock(policy):
-    """Use the policy directory inode as the shared lifetime lock."""
+def offline_lock(data_root):
+    """The trusted caller must verify that every container using these volumes stopped."""
     if os.geteuid() != ROOT[0]:
         raise PermissionError("protected backup requires root")
-    _directory(policy, {ROOT, SERVICE}, 0o700)
-    fd = os.open(policy, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with data_lock(data_root, exclusive=True):
         yield
-    finally:
-        os.close(fd)
 
 
 @contextmanager
@@ -79,9 +76,12 @@ def _registry(path):
         raise ValueError("registry must be a stopped rollback-journal database")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        expected = dummy_broker.EXPECTED
-        if (version != expected.execute("PRAGMA user_version").fetchone()[0]
-                or dummy_broker.contract(db) != dummy_broker.contract(expected)
+        current = dummy_broker.EXPECTED
+        current_version = current.execute("PRAGMA user_version").fetchone()[0]
+        expected = current if version == current_version else (
+            getattr(dummy_broker, "EXPECTED_V3", None) if version == 3 else None
+        )
+        if (expected is None or dummy_broker.contract(db) != dummy_broker.contract(expected)
                 or db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
                 or db.execute("PRAGMA foreign_key_check").fetchone() is not None):
             raise ValueError("incompatible protected registry")
@@ -97,10 +97,11 @@ def _member(member):
         raise ValueError("invalid protected member type or mode")
     if member.name == REGISTRY and member.isfile() and owner == SERVICE and member.mode == 0o600:
         return
-    if member.name == FOLDERS and member.isdir() and owner == ROOT:
-        return
-    if len(name.parts) > 1 and name.parts[0] == FOLDERS and owner in {ROOT, WORKER}:
-        return
+    if name.parts[0] == FOLDERS and owner == SERVICE:
+        if member.isdir() and member.mode == 0o700:
+            return
+        if len(name.parts) > 1 and member.isfile() and member.mode == 0o600:
+            return
     raise ValueError("invalid protected member ownership or layout")
 
 
@@ -110,7 +111,9 @@ def _entries(tar, folders, registry):
         path, name = pending.pop()
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
-            raise ValueError("linked protected content")
+            raise ValueError("protected tree has an unsupported link")
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise ValueError("protected tree has an unsupported entry")
         entry = tar.gettarinfo(str(path), name)
         entry.mode = stat.S_IMODE(entry.mode)
         _member(entry)
@@ -119,14 +122,25 @@ def _entries(tar, folders, registry):
             pending.extend((child, f"{name}/{child.name}") for child in sorted(path.iterdir(), reverse=True))
 
 
-def backup_pair(policy, folders, output, pair_id, normal_backup):
+class HashingReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+
+    def read(self, count):
+        data = self.stream.read(count)
+        self.digest.update(data)
+        return data
+
+
+def backup_pair(data_root, policy, folders, output, pair_id, normal_backup):
     """Snapshot under the shared lease after the owner proves the lodge stopped."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pair_id):
         raise ValueError("invalid backup pair ID")
-    with policy_lock(policy):
+    with offline_lock(data_root):
         _directory(policy, {SERVICE}, 0o700)
         _directory(output, {ROOT}, 0o700)
-        _directory(folders, {ROOT})
+        _directory(folders, {SERVICE}, 0o700)
         if {entry.name for entry in policy.iterdir()} - {REGISTRY, "action.key"}:
             raise ValueError("protected registry has a sidecar or unexpected member")
         registry = policy / REGISTRY
@@ -146,9 +160,10 @@ def backup_pair(policy, folders, output, pair_id, normal_backup):
         with backup.sealed_file(archive, encryption) as sink, tarfile.open(fileobj=sink, mode="w|gz") as tar:
             for path, member in _entries(tar, folders, registry):
                 if member.isfile():
-                    manifest["files"][member.name] = _digest(path)
-                    with path.open("rb") as data:
-                        tar.addfile(member, data)
+                    with _archive_input(path) as data:
+                        reader = HashingReader(data)
+                        tar.addfile(member, reader)
+                    manifest["files"][member.name] = reader.digest.hexdigest()
                 else:
                     tar.addfile(member)
             data = json.dumps(manifest).encode()
@@ -179,10 +194,10 @@ def _verify_normal(path, identity, pair, scratch):
             raise ValueError("normal archive is incompatible with the pair")
 
 
-def _restore_protected(archive, identity, target):
+def _restore_protected(archive, identity, policy_stage, folder_stage):
     with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
         members = list(tar)
-    backup.audit_members(members, target)
+    backup.audit_members(members, policy_stage)
     for member in members:
         if member.name == MANIFEST:
             if member.type != tarfile.REGTYPE or member.sparse or member.mode != 0o600 or (member.uid, member.gid) != (0, 0):
@@ -196,6 +211,9 @@ def _restore_protected(archive, identity, target):
     ):
         raise ValueError("incomplete protected archive layout")
 
+    def destination(name):
+        return folder_stage if PurePosixPath(name).parts[0] == FOLDERS else policy_stage
+
     def audited(tar):
         for member, expected in zip(backup._same_members(tar, members), members, strict=True):
             if (member.uid, member.gid, member.mode) != (expected.uid, expected.gid, expected.mode):
@@ -203,42 +221,117 @@ def _restore_protected(archive, identity, target):
             yield member
 
     with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
-        tar.extractall(target, members=audited(tar), numeric_owner=True, filter="fully_trusted")
-    manifest = json.loads((target / MANIFEST).read_text(), object_pairs_hook=dummy_broker._unique)
-    files = {name: _digest(target / name) for name, member in names.items() if member.isfile() and name != MANIFEST}
+        directories = []
+        for member in audited(tar):
+            parent = destination(member.name)
+            tar.extract(member, path=parent, set_attrs=not member.isdir(),
+                        numeric_owner=True, filter="fully_trusted")
+            if member.isdir():
+                directories.append((member, str(parent / member.name)))
+        for member, path in reversed(directories):
+            tar.chown(member, path, numeric_owner=True)
+            tar.chmod(member, path)
+            tar.utime(member, path)
+    manifest = json.loads((policy_stage / MANIFEST).read_text(), object_pairs_hook=dummy_broker._unique)
+    files = {name: _digest(destination(name) / name)
+             for name, member in names.items() if member.isfile() and name != MANIFEST}
     if (not isinstance(manifest, dict) or set(manifest) != {"pair", "schema", "normal_sha256", "files"}
             or not isinstance(manifest["pair"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", manifest["pair"])
-            or manifest["files"] != files or manifest["schema"] != _registry(target / REGISTRY)):
+            or manifest["files"] != files or manifest["schema"] != _registry(policy_stage / REGISTRY)):
         raise ValueError("protected archive integrity check failed")
     return manifest
 
 
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_tree(root):
+    for directory, _, files in os.walk(root, topdown=False):
+        path = Path(directory)
+        for name in files:
+            file = path / name
+            if stat.S_ISREG(file.lstat().st_mode):
+                with _archive_input(file) as stream:
+                    os.fsync(stream.fileno())
+        _sync_directory(path)
+
+
 @contextmanager
-def stage_restore(policy, folders, normal_target, staging, normal, protected, expected_sha256, identity):
-    """Validate both archive members, holding the lease until the caller exits."""
-    with policy_lock(policy):
+def stage_restore(data_root, policy, folders, normal_target, normal, protected, expected_sha256, identity):
+    """Validate the pair in private per-volume staging under the exclusive lease."""
+    with offline_lock(data_root):
         _directory(policy, {ROOT}, 0o700)
-        _directory(folders, {ROOT})
-        _directory(staging, {ROOT}, 0o700)
-        if any(policy.iterdir()) or any(folders.iterdir()) or os.path.lexists(normal_target):
+        _directory(folders, {ROOT, SERVICE}, 0o700)
+        if (normal_target.parent != data_root or normal_target.name == STAGE
+                or len({data_root.resolve(), policy.resolve(), folders.resolve()}) != 3):
+            raise ValueError("invalid protected restore destinations")
+        policy_stage, folder_stage, data_stage = (volume / STAGE for volume in (policy, folders, data_root))
+        if any(policy.iterdir()) or any(folders.iterdir()) or any(map(os.path.lexists, (normal_target, data_stage))):
             raise FileExistsError("protected restore requires unused targets")
         if not identity or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
             raise ValueError("protected restore requires an identity and expected digest")
-        with tempfile.TemporaryDirectory(dir=staging, prefix=".pair-") as scratch:
-            root = Path(scratch)
-            protected_copy = root / "protected.age"
-            normal_copy = root / ("normal.tar.gz.age" if normal.name.endswith(".age") else "normal.tar.gz")
+
+        created = []
+        staged = None
+        try:
+            for directory in (policy_stage, folder_stage, data_stage):
+                directory.mkdir(mode=0o700)
+                created.append(directory)
+                _sync_directory(directory.parent)
+            protected_copy = policy_stage / "protected.age"
+            normal_copy = data_stage / ("normal.tar.gz.age" if normal.name.endswith(".age") else "normal.tar.gz")
             with _archive_input(protected) as source, protected_copy.open("xb") as copy:
                 shutil.copyfileobj(source, copy)
             if _digest(protected_copy) != expected_sha256:
                 raise ValueError("protected archive digest mismatch")
             with _archive_input(normal) as source, normal_copy.open("xb") as copy:
                 shutil.copyfileobj(source, copy)
-            extracted = root / "protected"
-            extracted.mkdir(mode=0o700)
-            manifest = _restore_protected(protected_copy, identity, extracted)
-            pair = manifest["pair"]
+            manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage)
             if _digest(normal_copy) != manifest["normal_sha256"]:
                 raise ValueError("normal archive digest mismatch")
-            _verify_normal(normal_copy, identity, pair, root)
-            yield StagedPair(pair, normal_copy, extracted / REGISTRY, extracted / FOLDERS)
+            pair = manifest["pair"]
+            _verify_normal(normal_copy, identity, pair, data_stage)
+            staged = StagedPair(pair, normal_copy, policy_stage / REGISTRY, folder_stage / FOLDERS,
+                                data_stage / "ordinary")
+            yield staged
+        finally:
+            if staged is None or not staged.promoting:
+                for directory in reversed(created):
+                    shutil.rmtree(directory)
+
+
+def restore_pair(data_root, policy, folders, normal_target, normal, protected,
+                 expected_sha256, identity, normal_restore):
+    """Install a verified pair in unused volumes; remove the broker gate last."""
+    with stage_restore(data_root, policy, folders, normal_target, normal, protected,
+                       expected_sha256, identity) as staged:
+        normal_restore(staged.normal_archive, to=staged.ordinary_stage, identity=identity,
+                       rebase_to=normal_target / backup.ARCHIVE_ROOT)
+        if os.path.lexists(staged.folders / STAGE):
+            raise ValueError("protected folder uses the reserved staging name")
+        _sync_tree(staged.folders)
+        _sync_tree(staged.ordinary_stage)
+        with _archive_input(staged.registry) as registry:
+            os.fsync(registry.fileno())
+        staged.promoting = True  # from here any failure retains the admission gate
+        for entry in sorted(staged.folders.iterdir()):
+            entry.rename(folders / entry.name)
+        os.chown(folders, *SERVICE)
+        _sync_directory(folders)
+        staged.ordinary_stage.rename(normal_target)
+        _sync_directory(data_root)
+        staged.registry.rename(policy / REGISTRY)
+        os.chown(policy, *SERVICE)
+        _sync_directory(policy)
+        shutil.rmtree(folders / STAGE)
+        _sync_directory(folders)
+        shutil.rmtree(data_root / STAGE)
+        _sync_directory(data_root)
+        shutil.rmtree(policy / STAGE)
+        _sync_directory(policy)
+        return staged.pair_id

@@ -1346,7 +1346,7 @@ def _refuse_native_state(target: Path, wolts_dir: Path) -> None:
             shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -> None:
+def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict, rebase_to: Path | None = None) -> None:
     """Disarm the copy's own `lodge.db`, the one under the restore target.
 
     Sessions, auto-mode approvals and app state live here from 0.5.23 on. A
@@ -1358,6 +1358,7 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
     cannot read is refused before anything is opened for writing
     (_refuse_native_state); readable inbox state restores as it is.
     """
+    rebase_to = rebase_to or wolts_dir
     _refuse_native_state(target, wolts_dir)
     db = _guard(wolts_dir, wolts_dir / LODGE_DB)
     for companion in SQLITE_COMPANIONS:
@@ -1405,7 +1406,7 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
                     continue
                 if not isinstance(record, dict):
                     continue
-                rebased, outside = _disarm_session(record, source, wolts_dir, report)
+                rebased, outside = _disarm_session(record, source, rebase_to, report)
                 if outside:
                     rel = f"{_safe_name(rebased.get('wolt'))}/.state/sessions/{_safe_name(name)}.json"
                     aside = target / QUARANTINE_NAME / rel
@@ -1426,7 +1427,7 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
             rows = conn.execute(
                 "SELECT rowid, wolt_id, scope FROM grants WHERE kind='auto'").fetchall()
             for rowid, wolt_id, scope in rows:
-                moved = _rebase(scope, source, wolts_dir) if isinstance(scope, str) else None
+                moved = _rebase(scope, source, rebase_to) if isinstance(scope, str) else None
                 if moved is None:
                     conn.execute("DELETE FROM grants WHERE rowid=?", (rowid,))
                     report["grants_dropped"].append(scope)
@@ -1438,13 +1439,14 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
         conn.execute("COMMIT")
 
 
-def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dict) -> None:
+def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dict, rebase_to: Path | None = None) -> None:
     """The same disarm for the state files a release before lodge.db wrote.
 
     An older archive holds nothing else, and the copy's first boot imports
     them into its lodge.db. The `.imported` copies an import leaves behind
     are disarmed too: going back to an older release puts them back.
     """
+    rebase_to = rebase_to or wolts_dir
     apps_state = _guard(wolts_dir, wolts_dir / ".space" / "apps")
     if apps_state.is_dir():
         for path in sorted(apps_state.iterdir()):
@@ -1466,7 +1468,7 @@ def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dic
                 record = _read_json(_guard(wolts_dir, path)) if path.is_file() else None
                 if not isinstance(record, dict):
                     continue
-                rebased, outside = _disarm_session(record, source, wolts_dir, report)
+                rebased, outside = _disarm_session(record, source, rebase_to, report)
                 rel = _rel(wolts_dir, path)
                 if outside:
                     aside = target / QUARANTINE_NAME / rel
@@ -1487,7 +1489,7 @@ def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dic
         kept = []
         for grant in grants["grants"]:
             workdir = grant.get("canonical_workdir") if isinstance(grant, dict) else None
-            moved = _rebase(workdir, source, wolts_dir) if isinstance(workdir, str) else None
+            moved = _rebase(workdir, source, rebase_to) if isinstance(workdir, str) else None
             if moved is None:
                 report["grants_dropped"].append(workdir)
                 continue  # approval for a folder the copy does not hold: ask again
@@ -1497,7 +1499,7 @@ def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dic
         _write_json(grants_path, grants)
 
 
-def disarm(wolts_dir: Path, source: str, target: Path) -> dict:
+def disarm(wolts_dir: Path, source: str, target: Path, *, rebase_to: Path | None = None) -> dict:
     """Make a restored lodge a copy that cannot reach the lodge it came from.
 
     A copy restored on the machine that made it shares that machine's process
@@ -1525,8 +1527,9 @@ def disarm(wolts_dir: Path, source: str, target: Path) -> dict:
         if path.is_file():
             path.unlink()
             report["runtime_records"].append(rel)
-    _disarm_lodge_db(wolts_dir, source, target, report)
-    _disarm_legacy_files(wolts_dir, source, target, report)
+    destination = rebase_to or wolts_dir
+    _disarm_lodge_db(wolts_dir, source, target, report, destination)
+    _disarm_legacy_files(wolts_dir, source, target, report, destination)
 
     marker = _guard(wolts_dir, wolts_dir / RESTORED_MARKER)
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -1542,6 +1545,7 @@ def disarm(wolts_dir: Path, source: str, target: Path) -> dict:
 
 def restore_backup(
     archive: Path | str, *, to: Path | str | None = None, identity: bytes | None = None,
+    rebase_to: Path | None = None,
 ) -> RestoreResult:
     """Extract a snapshot into a NEW directory. Never over a populated one.
 
@@ -1586,7 +1590,8 @@ def restore_backup(
     manifest = json.loads((target / MANIFEST_NAME).read_text())
     wolts_dir = target / manifest.get("archive_root", ARCHIVE_ROOT)
     _inspect_root(target, wolts_dir)  # before is_dir() can pass over an unsafe root
-    disarmed = disarm(wolts_dir, manifest.get("source") or "", target) if wolts_dir.is_dir() else {}
+    disarmed = disarm(wolts_dir, manifest.get("source") or "", target,
+                      rebase_to=rebase_to) if wolts_dir.is_dir() else {}
     return RestoreResult(
         target=target,
         wolts_dir=wolts_dir,

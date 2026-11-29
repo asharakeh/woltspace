@@ -7,8 +7,8 @@ wheel ships no bash: what used to be `container/entrypoint.sh` (root) →
 command with two phases, dispatched on uid.
 
 Phase 1 (root) moves the `node` user onto the host's uid/gid, re-owns the two
-trees that mount and boot both write, and re-execs *this same command* as node
-through gosu.
+trees that mount and boot both write, and runs *this same command* as node
+through gosu while retaining the data-mount lease.
 
 Phase 2 (node) scaffolds the lodge and the wolt, seeds harness trust/settings
 into the per-wolt HOME (container-only by design — native reuses your own login
@@ -25,10 +25,13 @@ release ran that release's entrypoint. Now there is only one artifact.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -104,8 +107,29 @@ def run_root_phase() -> int:
     if enabled == "true":
         from .broker_startup import supervise
         return supervise([_root_tool("gosu"), *node[1:]])
-    os.execv(_root_tool("gosu"), node)
-    return 1  # unreachable — execv either replaces this process or raises
+    return _wait_for_node([_root_tool("gosu"), *node[1:]])
+
+
+def _wait_for_node(argv: list[str]) -> int:
+    child = None
+    pending = None
+
+    def forward(signum, _frame):
+        nonlocal pending
+        if child is None:
+            pending = signum
+        elif child.poll() is None:
+            child.send_signal(signum)
+
+    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        child = subprocess.Popen(argv, close_fds=True)
+        if pending is not None:
+            forward(pending, None)
+        return child.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def _root_tool(name: str) -> str:
@@ -600,5 +624,13 @@ def run_node_phase() -> int:
 def main() -> int:
     warn_legacy_once()
     if os.getuid() == 0:
-        return run_root_phase()
+        from .lodge_storage import data_lock
+
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(data_lock(DEFAULT_WOLTS_DIR, exclusive=False))
+            except BlockingIOError:
+                print("Lodge data is locked for offline recovery.", file=sys.stderr)
+                return 1
+            return run_root_phase()
     return run_node_phase()

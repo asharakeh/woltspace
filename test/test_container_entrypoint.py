@@ -346,12 +346,13 @@ class TestPhaseDispatch:
         monkeypatch.setenv("HOME", "/root")
 
     @pytest.fixture(autouse=True)
-    def _root_tools(self, monkeypatch):
+    def _root_tools(self, monkeypatch, tmp_path):
         """Tools resolve only through ROOT_PATH, never the image's PATH."""
+        monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
         monkeypatch.setattr(boot.shutil, "which", lambda name, path=None:
                             f"/root-path/{name}" if path == boot.ROOT_PATH else None)
 
-    def test_root_does_the_uid_fixup_then_re_execs_itself_as_node(self, monkeypatch):
+    def test_root_does_the_uid_fixup_then_runs_node_under_the_lease(self, monkeypatch):
         commands, paths = [], set()
         monkeypatch.setattr(boot.os, "getuid", lambda: 0)
 
@@ -363,7 +364,7 @@ class TestPhaseDispatch:
         monkeypatch.setenv("HOST_GID", "20")
         monkeypatch.setenv("PATH", "/node-owned/bin:/usr/bin")
         execs = []
-        monkeypatch.setattr(boot.os, "execv", lambda f, a: execs.append((f, a)))
+        monkeypatch.setattr(boot, "_wait_for_node", lambda argv: execs.append(argv) or 0)
 
         boot.main()
 
@@ -374,9 +375,7 @@ class TestPhaseDispatch:
         # ...and the bundle, which boot writes the derived worktui skill into
         assert commands[4][:3] == ["/root-path/chown", "-R", "node:node"]
         assert paths == {boot.ROOT_PATH}
-        assert execs == [("/root-path/gosu", [
-            "gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint",
-        ])]
+        assert execs == [["/root-path/gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint"]]
         # the node phase keeps the image's PATH
         assert boot.os.environ["PATH"] == "/node-owned/bin:/usr/bin"
 
@@ -395,7 +394,7 @@ class TestPhaseDispatch:
                             lambda command, **kw: commands.append(list(command)))
         monkeypatch.delenv("HOST_UID", raising=False)
         monkeypatch.delenv("HOST_GID", raising=False)
-        monkeypatch.setattr(boot.os, "execv", lambda f, a: None)
+        monkeypatch.setattr(boot, "_wait_for_node", lambda _: 0)
 
         boot.main()
 
@@ -405,7 +404,7 @@ class TestPhaseDispatch:
         """gosu leaves the environment alone; root's HOME is /root."""
         monkeypatch.setattr(boot.os, "getuid", lambda: 0)
         monkeypatch.setattr(boot.subprocess, "run", lambda command, **kw: None)
-        monkeypatch.setattr(boot.os, "execv", lambda f, a: None)
+        monkeypatch.setattr(boot, "_wait_for_node", lambda _: 0)
 
         boot.main()
 
@@ -444,3 +443,51 @@ def test_the_image_boots_through_tini():
     ]
     apt_list = "\n".join(lines).split("apt-get install -y \\\n", 1)[1].split("&&", 1)[0]
     assert "tini" in apt_list.split()
+
+
+
+@pytest.mark.parametrize("isolation", ["true", "false"])
+def test_offline_data_lock_excludes_common_entry(tmp_path, monkeypatch, isolation):
+    from woltspace.lodge_storage import data_lock
+
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", isolation)
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
+    monkeypatch.setattr(boot.os, "getuid", lambda: 0)
+
+    def admitted():
+        with pytest.raises(BlockingIOError):
+            with data_lock(tmp_path, exclusive=True):
+                pytest.fail("entry released its shared lock")
+        return 7
+
+    monkeypatch.setattr(boot, "run_root_phase", admitted)
+    with data_lock(tmp_path, exclusive=True):
+        assert boot.main() == 1
+    assert boot.main() == 7
+
+
+def test_flag_off_supervisor_forwards_drain_signal(monkeypatch):
+    import signal
+
+    sent = []
+    real_handler = signal.getsignal(signal.SIGTERM)
+
+    class Child:
+        def poll(self):
+            return None
+
+        def send_signal(self, number):
+            sent.append(number)
+
+        def wait(self):
+            signal.raise_signal(signal.SIGTERM)
+            return 9
+
+    def spawn(argv, *, close_fds):
+        assert argv == ["node"]
+        assert close_fds
+        return Child()
+
+    monkeypatch.setattr(boot.subprocess, "Popen", spawn)
+    assert boot._wait_for_node(["node"]) == 9
+    assert sent == [signal.SIGTERM] and signal.getsignal(signal.SIGTERM) == real_handler

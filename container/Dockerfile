@@ -209,7 +209,7 @@ RUN set -eux; \
     BUNDLE="$(/usr/local/bin/woltspace paths --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["install_root"])')"; \
     test -d "$BUNDLE/container/lib"; \
     ln -s "$BUNDLE" /workspace/woltspace; \
-    ln -s "${UV_TOOL_DIR}/woltspace/bin/python" /usr/local/bin/woltspace-python; \
+    install -m 0755 "$BUNDLE/container/config/woltspace-python" /usr/local/bin/woltspace-python; \
     chmod +x "$BUNDLE"/container/bin/*; \
     /usr/local/bin/woltspace --version | awk '{print $2}' > "$BUNDLE/.version"; \
     gosu node /usr/local/bin/woltspace --version; \

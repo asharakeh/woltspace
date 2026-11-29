@@ -1366,3 +1366,118 @@ def test_successor_rollback_restores_edit_from_fresh_ordinary_pair(import_stage_
         assert edited.read_text() == "ordinary edit between attempts"
         assert gate(earlier1, isolated) is guard.Admission.UNAVAILABLE
         assert gate(earlier2, isolated, expected_roots=()) is guard.Admission.UNAVAILABLE
+
+
+@pytest.mark.usefixtures("fake_age")
+@pytest.mark.parametrize("with_workspace", [True, False])
+def test_native_archive_validates_source_roles_and_maps_destination(
+    workspace_source, pair_paths, monkeypatch, with_workspace,
+):
+    from types import SimpleNamespace
+
+    p = pair_paths
+    store, work, _ = workspace_source
+    note = work / "note"
+    note.write_bytes(b"portable workspace")
+    link = work / "note-link"
+    link.symlink_to("note")
+    source_service, source_worker = (2010, 2110), (2011, 2111)
+    target_service, target_worker = (3010, 3110), (3011, 3111)
+
+    def enrollment(service, worker):
+        return SimpleNamespace(service=SimpleNamespace(uid=service[0], gid=service[1]),
+                               worker=SimpleNamespace(uid=worker[0], gid=worker[1]))
+
+    source = enrollment(source_service, source_worker)
+    destination = enrollment(target_service, target_worker)
+    worker_inodes = {(path.lstat().st_dev, path.lstat().st_ino) for path in (work, note, link)}
+    service_inodes = {(path.lstat().st_dev, path.lstat().st_ino) for path in (
+        store, work.parent, p["policy"], p["policy"] / protected.REGISTRY, p["folders"],
+        *p["folders"].rglob("*"),
+    )}
+    owner = protected._owner
+
+    def disk_owner(info):
+        inode = info.st_dev, info.st_ino
+        if inode in worker_inodes:
+            return source_worker
+        if inode in service_inodes:
+            return source_service
+        return owner(info)
+
+    monkeypatch.setattr(protected, "_owner", disk_owner)
+    tag = "native-roles"
+    archive, digest = protected._backup_pair(
+        p["wolts"], p["policy"], p["folders"], p["output"], tag, lambda label: ordinary(p, label),
+        workspace_store=store if with_workspace else None,
+        workspace_ids=(work.parent.name,) if with_workspace else (), source_enrollment=source,
+    )
+    normal = p["output"] / backup.archive_name(tag, encrypted=True)
+    observed = {}
+
+    def record_tar_owner(_tar, member, path, numeric_owner):
+        assert numeric_owner
+        observed[str(path)] = (member.uid, member.gid)
+
+    def record_owner(path, uid, gid, *, follow_symlinks=True):
+        if not follow_symlinks:
+            assert path.is_symlink()
+        observed[str(path)] = (uid, gid)
+
+    def record_file_owner(fd, uid, gid):
+        observed[os.readlink(f"/proc/self/fd/{fd}")] = (uid, gid)
+
+    monkeypatch.setattr(tarfile.TarFile, "chown", record_tar_owner)
+    monkeypatch.setattr(os, "chown", record_owner)
+    monkeypatch.setattr(os, "fchown", record_file_owner)
+
+    with pytest.raises(ValueError, match="unsupported protected archive format"), stage(p, normal, archive, digest):
+        pytest.fail("native archive staged without destination enrollment")
+    with protected.stage_restore(p["data"], p["new-policy"], p["new-folders"], p["new-normal"],
+                                 normal, archive, digest, FAKE_KEY, destination_enrollment=destination) as received:
+        assert observed[str(received.registry)] == target_service
+        assert observed[str(received.folders)] == target_service
+        if with_workspace:
+            assert received.workspaces is not None
+            assert observed[str(received.workspaces)] == target_service
+            private = received.workspaces / work.parent.name / "w"
+            assert (private / "note").read_bytes() == b"portable workspace"
+            assert observed[str(private)] == observed[str(private / "note")] == target_worker
+            assert observed[str(private / "note-link")] == target_worker
+            assert os.readlink(private / "note-link") == "note"
+        else:
+            assert received.workspaces is None
+    empty_targets(p)
+
+    defects = ("helper", "workspace", "roles") if with_workspace else ("helper", "roles")
+    for defect in defects:
+        changed = p["output"] / f"invalid-native-{defect}.age"
+        with (
+            backup._decrypted(archive, FAKE_KEY) as plain,
+            tarfile.open(fileobj=plain, mode="r|gz") as read,
+            backup.sealed_file(changed, backup._encryption()) as sealed,
+            tarfile.open(fileobj=sealed, mode="w|gz") as out,
+        ):
+            for member in read:
+                payload = read.extractfile(member) if member.isfile() else None
+                if defect == "helper" and member.name == protected.REGISTRY:
+                    member.uid = source_worker[0]
+                elif defect == "workspace" and member.name.endswith("/w/note"):
+                    member.gid = source_service[1]
+                elif defect == "roles" and member.name == protected.MANIFEST:
+                    assert payload is not None
+                    manifest = json.load(payload)
+                    assert manifest["format"] == 3
+                    assert manifest["source_roles"] == {"service": list(source_service), "worker": list(source_worker)}
+                    manifest["source_roles"]["worker"] = list(source_service)
+                    payload = io.BytesIO(json.dumps(manifest).encode())
+                    member.size = payload.getbuffer().nbytes
+                out.addfile(member, payload)
+        with (
+            pytest.raises(ValueError, match="owner|distinct"),
+            protected.stage_restore(p["data"], p["new-policy"], p["new-folders"], p["new-normal"],
+                                    normal, changed, protected._digest(changed), FAKE_KEY,
+                                    destination_enrollment=destination),
+        ):
+            pytest.fail("mismatched source ownership reached staging")
+        empty_targets(p)

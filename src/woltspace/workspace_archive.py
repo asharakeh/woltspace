@@ -138,7 +138,7 @@ def validate_workspace_manifest(manifest, principal_ids):
     return entries
 
 
-def validate_workspace_members(members, manifest, principal_ids, open_file):
+def validate_workspace_members(members, manifest, principal_ids, open_file, *, source_roles=None):
     """Return a canonical immutable staging plan after validating headers, bytes and links.
 
     Manifest is a sequence of typed records so duplicates remain observable.
@@ -153,6 +153,8 @@ def validate_workspace_members(members, manifest, principal_ids, open_file):
         if entry is None or member.name in seen:
             raise ValueError("unexpected or duplicate workspace archive path")
         _match_member(member, entry)
+        if source_roles is not None and (member.uid, member.gid) != source_roles[entry.role]:
+            raise ValueError("workspace archive owner differs from source role")
         if entry.kind == "file":
             digest, size = hashlib.sha256(), 0
             with open_file(member) as stream:

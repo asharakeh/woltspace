@@ -47,6 +47,25 @@ class StagedPair:
     workspaces: Path | None = None
 
 
+def _role_owners(enrollment):
+    owners = {role: (account.uid, account.gid) for role, account in
+              (("service", enrollment.service), ("worker", enrollment.worker))}
+    return _source_roles({role: list(pair) for role, pair in owners.items()})
+
+
+def _source_roles(roles):
+    if not isinstance(roles, dict) or roles.keys() != {"service", "worker"}:
+        raise ValueError("invalid protected archive roles")
+    if any(not isinstance(pair, list) or len(pair) != 2
+           or any(type(value) is not int or not 0 < value < 2**32 - 1 for value in pair)
+           for pair in roles.values()):
+        raise ValueError("invalid protected archive role owner")
+    service, worker = roles["service"], roles["worker"]
+    if service[0] == worker[0] or service[1] == worker[1]:
+        raise ValueError("protected archive roles must be distinct")
+    return {role: (pair[0], pair[1]) for role, pair in roles.items()}
+
+
 def _owner(info):
     return info.st_uid, info.st_gid
 
@@ -106,16 +125,17 @@ def _registry(path):
         return version
 
 
-def _member(member):
+def _member(member, service=None):
+    service = SERVICE if service is None else service
     name = PurePosixPath(member.name)
     if member.name != name.as_posix() or name.is_absolute() or ".." in name.parts:
         raise ValueError("invalid protected member path")
     owner = member.uid, member.gid
     if member.mode & 0o6000 or member.type not in {tarfile.REGTYPE, tarfile.DIRTYPE} or member.sparse:
         raise ValueError("invalid protected member type or mode")
-    if member.name == REGISTRY and member.isfile() and owner == SERVICE and member.mode == 0o600:
+    if member.name == REGISTRY and member.isfile() and owner == service and member.mode == 0o600:
         return
-    if name.parts[0] == FOLDERS and owner == SERVICE:
+    if name.parts[0] == FOLDERS and owner == service:
         if member.isdir() and member.mode == 0o700:
             return
         if len(name.parts) > 1 and member.isfile() and member.mode == 0o600:
@@ -123,7 +143,7 @@ def _member(member):
     raise ValueError("invalid protected member ownership or layout")
 
 
-def _entries(tar, folders, registry):
+def _entries(tar, folders, registry, *, service=None):
     pending = [(registry, REGISTRY), (folders, FOLDERS)]
     while pending:
         path, name = pending.pop()
@@ -134,7 +154,8 @@ def _entries(tar, folders, registry):
             raise ValueError("protected tree has an unsupported entry")
         entry = tar.gettarinfo(str(path), name)
         entry.mode = stat.S_IMODE(entry.mode)
-        _member(entry)
+        entry.uid, entry.gid = _owner(info)
+        _member(entry, service)
         yield path, entry
         if entry.isdir():
             pending.extend((child, f"{name}/{child.name}") for child in sorted(path.iterdir(), reverse=True))
@@ -164,9 +185,10 @@ def _workspace_identity(info):
             info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _write_workspace_members(tar, store, principals, *, selected=None, source_owner=None):
+def _write_workspace_members(tar, store, principals, *, selected=None, source_owner=None, roles=None):
     """Stream the selected, stopped store into a still-private protected archive."""
     contents, root = [], workspace_archive.ROOT
+    roles = {"service": SERVICE, "worker": WORKER} if roles is None else roles
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME | os.O_CLOEXEC
 
     def write(parent, name, path, mount):
@@ -181,7 +203,7 @@ def _write_workspace_members(tar, store, principals, *, selected=None, source_ow
                 raise ValueError("workspace crosses a mount")
             mode = stat.S_IMODE(info.st_mode)
             service = path.count("/") <= 1
-            owner = SERVICE if service else WORKER
+            owner = roles["service" if service else "worker"]
             physical_owner = source_owner if selected is not None else owner
             if (_owner(info) != physical_owner or mode & 0o7000
                     or (service and (mode != 0o700 or not stat.S_ISDIR(info.st_mode)))
@@ -238,7 +260,7 @@ def _write_workspace_members(tar, store, principals, *, selected=None, source_ow
         def ancestor(path):
             member = tarfile.TarInfo(path)
             member.type, member.mode = tarfile.DIRTYPE, 0o700
-            member.uid, member.gid = SERVICE
+            member.uid, member.gid = roles["service"]
             tar.addfile(member)
             contents.append({"path": path, "type": "directory", "mode": 0o700, "role": "service"})
 
@@ -268,13 +290,14 @@ def _workspace_principals(registry, requested):
     return ids
 
 
-def _stopped_registry(policy, members):
+def _stopped_registry(policy, members, *, service=None):
+    service = SERVICE if service is None else service
     if set(members) - {REGISTRY, "action.key"}:
         raise ValueError("protected registry has a sidecar or unexpected member")
     registry = policy / REGISTRY
     info = registry.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or _owner(info) != SERVICE or stat.S_IMODE(info.st_mode) != 0o600):
+            or _owner(info) != service or stat.S_IMODE(info.st_mode) != 0o600):
         raise ValueError("unsafe protected registry")
     return registry
 
@@ -285,22 +308,24 @@ def backup_pair(data_root, policy, folders, output, pair_id, normal_backup, *, w
 
 
 def _backup_pair(data_root, policy, folders, output, pair_id, normal_backup, *, wolts_dir=None,
-                 workspace_store=None, workspace_ids=()):
-    """Internal candidate writer. Workspaces require an explicit trusted call."""
+                 workspace_store=None, workspace_ids=(), source_enrollment=None):
+    """Write a candidate pair using the trusted caller's verified source enrollment, if supplied."""
     with offline_lock(data_root, wolts_dir=wolts_dir):
         return _backup_pair_locked(data_root, policy, folders, output, pair_id, normal_backup,
-                                   workspace_store=workspace_store, workspace_ids=workspace_ids)
+                                   workspace_store=workspace_store, workspace_ids=workspace_ids, source_enrollment=source_enrollment)
 
 
 def _backup_pair_locked(data_root, policy, folders, output, pair_id, normal_backup, *,
-                        workspace_store=None, workspace_ids=()):
+                        workspace_store=None, workspace_ids=(), source_enrollment=None):
     """Write a pair within the trusted caller's already held stopped lease."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pair_id):
         raise ValueError("invalid backup pair ID")
-    _directory(policy, {SERVICE}, 0o700)
+    roles = _role_owners(source_enrollment) if source_enrollment is not None else None
+    service = SERVICE if roles is None else roles["service"]
+    _directory(policy, {service}, 0o700)
     _directory(output, {ROOT}, 0o700)
-    _directory(folders, {SERVICE}, 0o700)
-    registry = _stopped_registry(policy, (entry.name for entry in policy.iterdir()))
+    _directory(folders, {service}, 0o700)
+    registry = _stopped_registry(policy, (entry.name for entry in policy.iterdir()), service=service)
     encryption = backup._encryption()
     if encryption is None:
         raise ValueError("protected backup needs an age recipient")
@@ -314,7 +339,7 @@ def _backup_pair_locked(data_root, policy, folders, output, pair_id, normal_back
             for root in (data_root.resolve(), policy.resolve(), folders.resolve(), output.resolve())
         ):
             raise ValueError("workspace archive requires a separate protected store")
-        _directory(workspace_store, {SERVICE}, 0o700)
+        _directory(workspace_store, {service}, 0o700)
         workspace_ids = _workspace_principals(registry, workspace_ids)
     elif workspace_ids:
         raise ValueError("workspace archive selection needs a store")
@@ -324,7 +349,7 @@ def _backup_pair_locked(data_root, policy, folders, output, pair_id, normal_back
     normal = Path(normal_backup(pair_id))
     manifest = {"pair": pair_id, "schema": version, "normal_sha256": _digest(normal), "files": {}}
     with backup.sealed_file(archive, encryption) as sink, tarfile.open(fileobj=sink, mode="w|gz") as tar:
-        for path, member in _entries(tar, folders, registry):
+        for path, member in _entries(tar, folders, registry, service=service):
             if member.isfile():
                 with _archive_input(path) as data:
                     reader = HashingReader(data)
@@ -332,9 +357,13 @@ def _backup_pair_locked(data_root, policy, folders, output, pair_id, normal_back
                 manifest["files"][member.name] = reader.digest.hexdigest()
             else:
                 tar.addfile(member)
+        if roles is not None:
+            manifest["format"] = 3
+            manifest["source_roles"] = {role: list(pair) for role, pair in roles.items()}
+            manifest["workspaces"] = []
         if workspace_store is not None:
-            manifest["format"] = 2
-            manifest["workspaces"] = _write_workspace_members(tar, workspace_store, workspace_ids)
+            manifest.setdefault("format", 2)
+            manifest["workspaces"] = _write_workspace_members(tar, workspace_store, workspace_ids, roles=roles)
         data = json.dumps(manifest).encode()
         meta = tarfile.TarInfo(MANIFEST)
         meta.mode, meta.size = 0o600, len(data)
@@ -369,13 +398,13 @@ def _manifest_header(member):
         raise ValueError("invalid protected manifest member")
 
 
-def _protected_members(members, policy_stage):
+def _protected_members(members, policy_stage, *, service=None):
     backup.audit_members(members, policy_stage)
     for member in members:
         if member.name == MANIFEST:
             _manifest_header(member)
         else:
-            _member(member)
+            _member(member, service)
     names = {member.name: member for member in members}
     if not {MANIFEST, REGISTRY, FOLDERS} <= names.keys() or any(
         not names.get(str(parent)) or not names[str(parent)].isdir()
@@ -389,14 +418,15 @@ def _destination(name, policy_stage, folder_stage):
     return folder_stage if PurePosixPath(name).parts[0] == FOLDERS else policy_stage
 
 
-def _extract_legacy_tree(tar, members, policy_stage, folder_stage):
+def _extract_helper_tree(tar, members, policy_stage, folder_stage, *, service=None):
     directories = []
     for member in members:
         parent = _destination(member.name, policy_stage, folder_stage)
-        tar.extract(member, path=parent, set_attrs=not member.isdir(),
+        staged = member.replace(uid=service[0], gid=service[1]) if service is not None and member.name != MANIFEST else member
+        tar.extract(staged, path=parent, set_attrs=not staged.isdir(),
                     numeric_owner=True, filter="fully_trusted")
-        if member.isdir():
-            directories.append((member, str(parent / member.name)))
+        if staged.isdir():
+            directories.append((staged, str(parent / staged.name)))
     for member, path in reversed(directories):
         tar.chown(member, path, numeric_owner=True)
         tar.chmod(member, path)
@@ -422,17 +452,17 @@ def _restore_legacy_protected(archive, identity, policy_stage, folder_stage, mem
             yield member
 
     with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
-        _extract_legacy_tree(tar, audited(tar), policy_stage, folder_stage)
+        _extract_helper_tree(tar, audited(tar), policy_stage, folder_stage)
     manifest = json.loads((policy_stage / MANIFEST).read_text(), object_pairs_hook=dummy_broker._unique)
     _validate_protected_manifest(manifest, names, policy_stage, folder_stage,
                                  fields={"pair", "schema", "normal_sha256", "files"})
     return manifest
 
 
-def _stage_workspace(tar, members, plan, stage):
+def _stage_workspace(tar, members, plan, stage, *, roles=None):
     stage.mkdir(mode=0o700)
     members_by_name = {member.name: member for member in members}
-    roles = {"service": SERVICE, "worker": WORKER}
+    roles = {"service": SERVICE, "worker": WORKER} if roles is None else roles
     directories = []
     for entry in plan:
         path = stage / entry.path
@@ -461,7 +491,7 @@ def _read_manifest(tar, member):
         return json.load(stream, object_pairs_hook=dummy_broker._unique)
 
 
-def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, dispatch_manifest):
+def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, dispatch_manifest, destination_roles):
     # Decrypt into an unnamed root-private file. Every v2 header and payload
     # check and both staging passes use this one authenticated byte stream.
     with tempfile.TemporaryFile(dir=policy_stage) as plain:
@@ -475,14 +505,17 @@ def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, 
                     workspaces.append(member)
                 else:
                     legacy.append(member)
-            names = _protected_members(legacy, policy_stage)
-            manifest = _read_manifest(tar, names[MANIFEST])
             fields = {"pair", "schema", "normal_sha256", "files", "format", "workspaces"}
+            if destination_roles is not None:
+                fields.add("source_roles")
+            source_roles = _source_roles(dispatch_manifest.get("source_roles")) if destination_roles is not None else None
+            names = _protected_members(legacy, policy_stage, service=None if source_roles is None else source_roles["service"])
+            manifest = _read_manifest(tar, names[MANIFEST])
             if (manifest != dispatch_manifest or set(manifest) != fields
-                    or type(manifest["format"]) is not int or manifest["format"] != 2
                     or type(manifest["schema"]) is not int or not isinstance(manifest["workspaces"], list)):
                 raise ValueError("invalid protected workspace manifest")
-            _extract_legacy_tree(tar, legacy, policy_stage, folder_stage)
+            _extract_helper_tree(tar, legacy, policy_stage, folder_stage,
+                                 service=None if destination_roles is None else destination_roles["service"])
             _validate_protected_manifest(manifest, names, policy_stage, folder_stage, fields=fields)
             registry = policy_stage / REGISTRY
             with closing(sqlite3.connect(registry.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
@@ -490,14 +523,15 @@ def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, 
                     "SELECT id FROM principals WHERE retired = 0 AND name IS NOT NULL"
                 )}
             plan = workspace_archive.validate_workspace_members(
-                workspaces, manifest["workspaces"], principals, tar.extractfile)
-            if not any(entry.role == "worker" for entry in plan):
-                raise ValueError("protected workspace archive has no workspace")
-            _stage_workspace(tar, workspaces, plan, policy_stage / WORKSPACE_STAGE)
+                workspaces, manifest["workspaces"], principals, tar.extractfile, source_roles=source_roles)
+            if plan or destination_roles is None:
+                if not any(entry.role == "worker" for entry in plan):
+                    raise ValueError("protected workspace archive has no workspace")
+                _stage_workspace(tar, workspaces, plan, policy_stage / WORKSPACE_STAGE, roles=destination_roles)
             return manifest
 
 
-def _restore_protected(archive, identity, policy_stage, folder_stage):
+def _restore_protected(archive, identity, policy_stage, folder_stage, *, destination_roles=None):
     with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
         members, manifest = [], None
         for member in tar:
@@ -505,9 +539,12 @@ def _restore_protected(archive, identity, policy_stage, folder_stage):
             if member.name == MANIFEST:
                 manifest = _read_manifest(tar, member)
     if isinstance(manifest, dict) and "format" in manifest:
-        if type(manifest["format"]) is not int or manifest["format"] != 2:
-            raise ValueError("unsupported protected archive format")
-        return _restore_workspace_protected(archive, identity, policy_stage, folder_stage, manifest)
+        expected_format = 2 if destination_roles is None else 3
+        if type(manifest["format"]) is not int or manifest["format"] != expected_format:
+            raise ValueError("unsupported protected archive format for this enrollment")
+        return _restore_workspace_protected(archive, identity, policy_stage, folder_stage, manifest, destination_roles)
+    if destination_roles is not None:
+        raise ValueError("native enrollment requires a role-mapped protected archive")
     return _restore_legacy_protected(archive, identity, policy_stage, folder_stage, members)
 
 
@@ -531,11 +568,13 @@ def _sync_tree(root):
 
 
 @contextmanager
-def stage_restore(data_root, policy, folders, normal_target, normal, protected, expected_sha256, identity):
-    """Validate the pair in private per-volume staging under the exclusive lease."""
+def stage_restore(data_root, policy, folders, normal_target, normal, protected, expected_sha256, identity, *,
+                  destination_enrollment=None):
+    """Stage a pair under the exclusive lease using a separately verified destination enrollment."""
     with offline_lock(data_root):
+        roles = _role_owners(destination_enrollment) if destination_enrollment is not None else None
         _directory(policy, {ROOT}, 0o700)
-        _directory(folders, {ROOT, SERVICE}, 0o700)
+        _directory(folders, {ROOT, SERVICE if roles is None else roles["service"]}, 0o700)
         if (normal_target.parent != data_root or normal_target.name == STAGE
                 or len({data_root.resolve(), policy.resolve(), folders.resolve()}) != 3):
             raise ValueError("invalid protected restore destinations")
@@ -560,7 +599,7 @@ def stage_restore(data_root, policy, folders, normal_target, normal, protected, 
                 raise ValueError("protected archive digest mismatch")
             with _archive_input(normal) as source, normal_copy.open("xb") as copy:
                 shutil.copyfileobj(source, copy)
-            manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage)
+            manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage, destination_roles=roles)
             if _digest(normal_copy) != manifest["normal_sha256"]:
                 raise ValueError("normal archive digest mismatch")
             pair = manifest["pair"]
@@ -568,7 +607,7 @@ def stage_restore(data_root, policy, folders, normal_target, normal, protected, 
             staged = StagedPair(pair, normal_copy, policy_stage / REGISTRY, folder_stage / FOLDERS,
                                 data_stage / "ordinary",
                                 workspaces=(policy_stage / WORKSPACE_STAGE / workspace_archive.ROOT
-                                            if manifest.get("format") == 2 else None))
+                                            if manifest.get("workspaces") else None))
             yield staged
         finally:
             if staged is None or not staged.promoting:

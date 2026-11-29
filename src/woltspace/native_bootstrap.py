@@ -58,7 +58,9 @@ def verify_tree(root=INSTALL_ROOT, system_python=SYSTEM_PYTHON):
                         and (path not in allowed_links or direct not in {system_python, interpreter})):
                     raise _UnsafeInstallation("link-escape")
                 target = path.resolve(strict=True)
-                if not target.is_relative_to(root) and (path not in allowed_links or target != interpreter):
+                interpreter_alias = path.parent == bin_dir and direct in allowed_links
+                if (not target.is_relative_to(root)
+                        and (target != interpreter or (path not in allowed_links and not interpreter_alias))):
                     raise _UnsafeInstallation("link-target")
             elif not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                 raise _UnsafeInstallation("tree-type")

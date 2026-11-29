@@ -199,6 +199,9 @@ echo 'PASS group-writable installed Python tree refuses before service setup'
 phase=installed-tree-inventory
 /usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py
 run /usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py installed-tree
+if [[ -L $install_root/bin/𝜋thon ]]; then
+    printf '::notice::broker-smoke phase=venv-python-alias line=%s\n' "$LINENO"
+fi
 if [[ $scenario == inventory ]]; then exit 0; fi
 
 phase=bootstrap-check

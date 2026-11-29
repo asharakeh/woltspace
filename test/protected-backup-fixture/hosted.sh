@@ -15,7 +15,7 @@ trap 'line=$LINENO' ERR
 cleanup() {
     local status=$? failed=0
     trap - EXIT
-    if (( status )); then printf '::error::protected-pair phase=%s line=%s\n' "$phase" "$line" >&3; fi
+    if (( status )); then printf '::error::broker-smoke phase=%s line=%s\n' "$phase" "$line" >&3; fi
     if (( owned )); then
         for container in source peer lease flag-on flag-off interrupted restored; do
             if docker container inspect "$prefix-$container"; then docker rm -f "$prefix-$container" || failed=1; fi
@@ -28,7 +28,7 @@ cleanup() {
         done
     fi
     rm -rf -- "$root" || failed=1
-    if (( failed )); then printf '::error::protected-pair phase=cleanup line=%s\n' "$LINENO" >&3; status=1; fi
+    if (( failed )); then printf '::error::broker-smoke phase=cleanup line=%s\n' "$LINENO" >&3; status=1; fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -46,10 +46,16 @@ mkdir -p "$HOME" "$WOLTSPACE_WOLTS_DIR"
 WOLTSPACE_IMAGE="$base" ./woltspace build --local
 cat >"$root/Dockerfile" <<DOCKER
 FROM $base
-RUN apt-get update && apt-get install -y --no-install-recommends age && rm -rf /var/lib/apt/lists/* \\
+RUN grep -Fx 'VERSION_CODENAME=bookworm' /etc/os-release \\
+    && apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- update \\
+    && apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- install -y --no-install-recommends age=1.1.1-1+b3 \\
+    && rm -rf /var/lib/apt/lists/* \\
     && install -d -m 0755 /etc/woltspace && printf 'dummy\\n' >/etc/woltspace/broker-dummy
 DOCKER
 docker build --tag "$image" "$root"
+age_package=$(docker run --rm --network none --entrypoint /usr/bin/dpkg-query "$image" -W -f='${Version} ${Architecture}' age)
+[[ $age_package == '1.1.1-1+b3 amd64' ]]
+printf '%s\n' 'PASS age provenance Debian bookworm 1.1.1-1+b3 amd64' >&3
 py=/opt/woltspace/tools/woltspace/bin/python
 data=/workspace/wolts
 policy=/var/lib/woltspace-secrets

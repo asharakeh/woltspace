@@ -1,5 +1,6 @@
 """Root supervisor for the installed, credential-free stock fixture."""
 import ctypes
+import fcntl
 from http.server import HTTPServer
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import select
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -17,6 +19,33 @@ from . import dummy_broker, protected_launcher as launcher, protected_chat, prot
 from .broker_startup import protected
 
 NOTICE_WORDS = ("ok", "denied", "unavailable", "unknown")  # anything else the helper sees is "refused"
+NEWNET = 0x40000000
+GET_FLAGS, SET_FLAGS = 0x8913, 0x8914
+IFF_UP, IFF_LOOPBACK = 1, 8
+IFREQ = struct.Struct("16sh22x")  # Linux x86_64 interface name, flags and remaining union space
+
+
+def _interfaces():
+    devices = Path("/proc/net/dev").read_text().splitlines()[2:]
+    return [line.partition(":")[0].strip() for line in devices]
+
+
+def _isolated_network():
+    """Create an anonymous namespace before any fixture thread or TCP listener starts."""
+    inherited = os.readlink("/proc/self/ns/net")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(ctypes.c_int(NEWNET)) or os.readlink("/proc/self/ns/net") == inherited:
+        return False
+    if _interfaces() != ["lo"]:
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+        device = IFREQ.pack(b"lo", 0)
+        _, flags = IFREQ.unpack(fcntl.ioctl(control, GET_FLAGS, device))
+        if not flags & IFF_LOOPBACK:
+            return False
+        fcntl.ioctl(control, SET_FLAGS, IFREQ.pack(b"lo", flags | IFF_UP))
+        _, current = IFREQ.unpack(fcntl.ioctl(control, GET_FLAGS, device))
+    return (current & (IFF_UP | IFF_LOOPBACK)) == (IFF_UP | IFF_LOOPBACK) and _interfaces() == ["lo"]
 
 
 class Channel:
@@ -144,7 +173,7 @@ def retire(finished, bound, relay, action, pipes):
     remove_endpoint(action, pipes)
 
 
-def serve(fd, state, principal):
+def serve(fd, state, principal, *, native=False):
     for name in ("codex", "codex-code-mode-host", "worker.py", "lane.py", "fence.py"):
         protected(launcher.STOCK / name)
     sys.dont_write_bytecode = True
@@ -153,9 +182,11 @@ def serve(fd, state, principal):
     import lane
     import worker
 
-    devices = Path("/proc/net/dev").read_text().splitlines()[2:]
-    if [line.partition(":")[0].strip() for line in devices] != ["lo"]:
-        return 1
+    try:
+        if not (_isolated_network() if native else _interfaces() == ["lo"]):
+            return 1
+    except OSError:
+        return 1  # Fixed non-start if the native namespace or interface cannot be set up.
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
     stopped = threading.Event()
 

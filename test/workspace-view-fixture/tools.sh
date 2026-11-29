@@ -5,6 +5,7 @@ set -euo pipefail
 secret=$1
 cd "$HOME"
 exec >"$HOME/out" 2>&1  # our own log in w (B probes it through /proc/<pid>/fd/1)
+[[ $(pwd -P) == "$HOME" && ! -e ../host-only ]]
 await() { for _ in $(seq 600); do [[ -e stop ]] && exit 0; [[ -e $1 ]] && return; sleep 0.1; done; exit 1; }
 export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.invalid GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.invalid
 git init -q repo

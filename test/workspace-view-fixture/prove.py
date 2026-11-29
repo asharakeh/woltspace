@@ -78,13 +78,19 @@ def snapshot():  # every name under the store with owner, mode, mtime and identi
                   for s in [p.lstat()]), Path("/proc/self/mountinfo").read_text()
 
 
+def host_view():
+    return [(p.name, p.read_bytes(), p.stat().st_ino) for p in sorted(VIEW.iterdir())]
+
+
 def setup():
     assert os.geteuid() == 0 and not any(ROOT.iterdir())
     ROOT.chmod(0o711)
     for path, uid, mode in [(STORE, BROKER, 0o700), (STORE / IDS["a"], BROKER, 0o700), (STORE / IDS["b"], BROKER, 0o700),
                             (W["a"], WORKER, 0o755), (W["b"], WORKER, 0o755), (SEC, BROKER, 0o700), (BIN, 0, 0o755),
-                            (VIEW, 0, 0o755), (VIEW / "a", 0, 0o755), (VIEW / "b", 0, 0o755)]:
+                            (VIEW, NODE, 0o755)]:
         make(path, uid, mode)  # id dirs: approved provisioning; w: the root launcher; "other" bits let the broker read
+    (VIEW / "host-only").write_text("ordinary node view\n")
+    os.chown(VIEW / "host-only", NODE, NODE)
     for name in ("tools.sh", "probe.py", "reader.py"):
         shutil.copy(HERE / name, BIN / name)
     for path, text in [(SEC / "f", "reader secret\n"), (STORE / "grants", "".join(
@@ -117,6 +123,7 @@ def positive():
     lines = (W["b"] / "probe.log").read_text().splitlines()
     failures = peer_failures(lines)
     failures.extend(proc_failures((W["b"] / "probe.log.proc").read_text().splitlines()))
+    assert (W["b"] / "probe.log.path").read_text().splitlines() == ["ok", "ok"]
     for category in failures:
         print(f"::error::broker-smoke phase={category} line=0")
     assert not failures
@@ -150,6 +157,16 @@ def positive():
     assert as_uid(NODE, "/bin/ls", str(STORE)).returncode and as_uid(NODE, "/usr/bin/stat", str(W["a"])).returncode
     assert not as_uid(NODE, "/usr/bin/stat", str(ROOT)).returncode  # control: that uid runs at all
     print("PASS 5 a node stand-in cannot enter the store")
+
+    phase = "resume"
+    (W["a"] / "stop").touch()
+    assert os.waitstatus_to_exitcode(os.waitpid(a, 0)[1]) == 0
+    command = 'test "$(pwd -P)" = "$HOME" && test ! -e ../host-only && test "$(cat note)" = v2'
+    restored = start("a", "/bin/sh", "-c", command)
+    assert os.waitstatus_to_exitcode(os.waitpid(restored, 0)[1]) == 0
+    denied = launch.start(W["a"], VIEW / "a", ["/usr/bin/true"], {}, saved_work=VIEW / "b")
+    assert os.waitstatus_to_exitcode(os.waitpid(denied, 0)[1]) == 127
+    print("PASS exact working path on restart, prior edit retained, mismatched saved path refused before exec")
 
 
 def nocap():
@@ -206,7 +223,7 @@ def main():
             assert not users(uid)
     if MODE != "nocap":
         setup()
-    before, failure = snapshot(), None
+    before, view_before, failure = snapshot(), host_view(), None
     try:
         nocap() if MODE == "nocap" else positive()
     except BaseException as exc:  # noqa: BLE001  reported only after the teardown and its checks below
@@ -219,6 +236,7 @@ def main():
     assert not users(WORKER)
     after = snapshot()
     assert after[1] == before[1] and str(ROOT) not in after[1]  # no mount here, none under ROOT
+    assert host_view() == view_before
     assert (after[0] == before[0]) if MODE == "nocap" else [x[4] for x in after[0] if x[0].endswith("/w")] == [
         x[4] for x in before[0] if x[0].endswith("/w")]  # the store untouched, or at least every w the same inode
     print("PASS host mounts unchanged, w identity kept, store untouched where nothing ran; no worker left")

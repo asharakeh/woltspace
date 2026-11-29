@@ -26,7 +26,7 @@ diagnose_forced() {
     while IFS= read -r entry; do
         if [[ $entry =~ ^::error::broker-smoke\ phase=([a-z]+)\ line=([0-9]{1,6})$ ]]; then
             case ${BASH_REMATCH[1]} in
-                setup|tools|peer|reader|plants|node|nocap|teardown|cleanup|forced)
+                setup|tools|peer|reader|plants|node|resume|nocap|teardown|cleanup|forced)
                     inner_phase=${BASH_REMATCH[1]} inner_line=${BASH_REMATCH[2]} ;;
             esac
         elif [[ $entry =~ ^launch\ refused\ step=([a-z]+)$ ]]; then

@@ -12,7 +12,7 @@ sys.path.insert(0, str(FIXTURE.parent.parent / "src"))
 sys.path.insert(0, str(FIXTURE.parent / "ordinary-stock-fixture"))
 import fence as F  # noqa: E402  the shipped fixture fence: same Landlock structures and seccomp table
 
-from woltspace.native_workspace import enter  # noqa: E402
+from woltspace.native_workspace import enter_managed  # noqa: E402
 
 WORKER = 61991  # synthetic for the proof (the product worker is 991); refused if the host uses it
 SERVICE = 61992
@@ -44,7 +44,7 @@ def own_fence(own, reads=()):
     F.checked(F.LIB.prctl(22, 2, C.byref(F.Program(len(F.SECCOMP), table)), 0, 0))
 
 
-def start(w, work, argv, env, reads=()) -> int:
+def start(w, work, argv, env, reads=(), *, saved_work=None) -> int:
     """Fork one worker on its own view of w; the parent gets the pid."""
     pid = os.fork()
     if pid:
@@ -52,7 +52,9 @@ def start(w, work, argv, env, reads=()) -> int:
     step = "view"
     try:
         workspace = Path(w)
-        enter(workspace.parent.parent, workspace.parent.name, Path(work), service_uid=SERVICE, worker_uid=WORKER)
+        working_path = Path(work)
+        enter_managed(workspace.parent.parent, workspace.parent.name, working_path.parent, working_path.name,
+                      working_path if saved_work is None else saved_work, service_uid=SERVICE, worker_uid=WORKER)
         step = "uid"
         os.setgroups([])
         os.setgid(WORKER)

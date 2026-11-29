@@ -37,6 +37,11 @@ def probe(who):
             results.append(False)
     with open(f"{OUT}.proc", "a") as f:
         f.writelines("ok\n" if result else "fail\n" for result in results)
+    parent = os.path.dirname(os.getcwd())
+    path_ok = (os.getcwd() == os.environ["HOME"] and not os.path.lexists(os.path.join(parent, "host-only"))
+               and bool(os.statvfs(parent).f_flag & os.ST_RDONLY))
+    with open(f"{OUT}.path", "a") as f:
+        f.write("ok\n" if path_ok else "fail\n")
 
 
 probe("child")

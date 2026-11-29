@@ -40,7 +40,7 @@ cleanup() {
     if (( files )); then
         control stop "$unit" >/dev/null 2>&1
         if control is-active --quiet "$unit"; then
-            echo '::error::native-service phase=cleanup-active'
+            printf '::error::broker-smoke phase=cleanup-active line=%s\n' "$LINENO"
             exit 1
         fi
         control disable "$unit" >/dev/null 2>&1
@@ -61,7 +61,7 @@ cleanup() {
         if [[ -e $fixture || -L $fixture ]]; then status=1; fi
     fi
     if (( status )); then
-        printf '::error::native-service phase=%s line=%s\n' "$phase" "$line"
+        printf '::error::broker-smoke phase=%s line=%s\n' "$phase" "$line"
     else
         echo 'PASS native service fixture cleanup'
     fi
@@ -71,14 +71,18 @@ trap 'line=$LINENO' ERR
 trap cleanup EXIT
 trap 'line=$LINENO; exit 1' INT TERM
 
-phase=python
+phase=build-directories
 fixture=$(run mktemp -d /var/lib/native-service-fixture.XXXXXX)
 run chmod 0755 "$fixture"
 run install -d -m 0755 -o runner "$fixture/build"
+phase=build-venv
 /usr/bin/python3 -m venv "$fixture/build/venv"
+phase=build-wheel
 "$fixture/build/venv/bin/python" -m pip --disable-pip-version-check wheel --wheel-dir "$fixture/build/wheels" .
 files=1
+phase=install-venv
 run /usr/bin/python3 -m venv "$install_root"
+phase=install-wheel
 run "$python" -IB -m pip --disable-pip-version-check install --no-index --find-links "$fixture/build/wheels" woltspace
 
 phase=enrollment
@@ -113,8 +117,17 @@ if product setup; then false; fi
 run rm -- "$unsafe"
 echo 'PASS group-writable installed Python tree refuses before service setup'
 
-phase=disabled
+phase=bootstrap-check
+mode_status=0
+product check-mode || mode_status=$?
+[[ $mode_status == 1 ]]
+
+phase=host-check
+run "$python" -IB -m woltspace isolation-host-check
+
+phase=install-service
 product setup
+phase=disabled
 control is-enabled --quiet "$unit"
 control start "$unit"
 if control is-active --quiet "$unit"; then false; fi

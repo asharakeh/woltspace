@@ -76,14 +76,14 @@ def fresh_store() -> None:
     os.chown(STORE.parent, SERVICE, SERVICE)
 
 
-def prepare_policy() -> None:
+def prepare_policy(*, require_mount=True) -> None:
     """The opt-in policy volume: a real mount, root-owned and empty on first use, then service-only."""
     path, run = dummy_broker.POLICY_DIR, dummy_broker.SOCKET.parent
     protected(path.parent)
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or not os.path.ismount(path):
+    if not stat.S_ISDIR(info.st_mode) or (require_mount and not os.path.ismount(path)):
         raise ValueError("broker policy volume missing")
-    if (info.st_uid, info.st_gid) == (0, 0) and not any(path.iterdir()):
+    if require_mount and (info.st_uid, info.st_gid) == (0, 0) and not any(path.iterdir()):
         os.chmod(path, 0o700)  # tighten first: an interrupted start stays root's, private and retryable
         os.chown(path, SERVICE, SERVICE)
     info = path.lstat()
@@ -97,15 +97,15 @@ def prepare_policy() -> None:
     os.chown(run, SERVICE, SERVICE)
 
 
-def prepare_folders() -> list[str]:
+def prepare_folders(*, require_mount=True) -> list[str]:
     """The opt-in private folder volume, prepared like the policy volume and handed to the broker only."""
     protected(FOLDERS.parent)
     if not os.path.lexists(FOLDERS):
         return []  # unconfigured: no private storage at all
     info = FOLDERS.lstat()
-    if not stat.S_ISDIR(info.st_mode) or not os.path.ismount(FOLDERS):
+    if not stat.S_ISDIR(info.st_mode) or (require_mount and not os.path.ismount(FOLDERS)):
         raise ValueError("private folder volume missing")
-    if (info.st_uid, info.st_gid) == (0, 0) and not any(FOLDERS.iterdir()):
+    if require_mount and (info.st_uid, info.st_gid) == (0, 0) and not any(FOLDERS.iterdir()):
         os.chmod(FOLDERS, 0o700)
         os.chown(FOLDERS, SERVICE, SERVICE)
     info = FOLDERS.lstat()
@@ -114,8 +114,40 @@ def prepare_folders() -> list[str]:
     return [f"folders={FOLDERS}"]
 
 
-def supervise(node_argv: list[str]) -> int:
-    telegram = CONFIG.read_text() == "dummy\ntelegram\n"
+def _ready(child, stopping):
+    deadline = time.monotonic() + READY_SECONDS
+    reply = b""
+    while b"\n" not in reply:
+        remaining = deadline - time.monotonic()
+        if stopping() or child.poll() is not None or remaining <= 0:
+            return b""
+        if not select.select([child.stdout], [], [], min(.05, remaining))[0]:
+            continue
+        chunk = os.read(child.stdout.fileno(), 128)
+        if not chunk or len(reply) + len(chunk) > 128:
+            return b""
+        reply += chunk
+    return reply if not stopping() and child.poll() is None else b""
+
+
+def _native_node(native):
+    account = pwd.getpwuid(native.node.uid)
+    if account.pw_gid != native.node.gid:
+        raise ValueError("protected node is unavailable")
+    env = {
+        "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": account.pw_dir,
+        "WOLTSPACE_WOLTS_DIR": str(native.managed_prefix), "WOLTSPACE_ENTRYPOINT": "1",
+        "WOLTSPACE_FEATURE_ISOLATION": "true", "WOLTSPACE_PROTECTED_NATIVE": "1",
+    }
+    return subprocess.Popen([sys.executable, "-I", "-m", "woltspace", "serve", "--no-doctor"],
+                            env=env, cwd="/", user=native.node.uid, group=native.node.gid,
+                            extra_groups=[], close_fds=True)
+
+
+def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
+    if native is not None and admitted is not True:
+        return 1
+    telegram = native is None and CONFIG.read_text() == "dummy\ntelegram\n"
     children = []
     stopping = False
 
@@ -128,40 +160,35 @@ def supervise(node_argv: list[str]) -> int:
     try:
         fresh_store()
         created = True
-        prepare_policy()
-        folders = prepare_folders()
-        served = True
+        if native is None:
+            prepare_policy()
+            served = True
+            folders = prepare_folders()
+        else:
+            prepare_policy(require_mount=False)
+            served = True
+            folders = prepare_folders(require_mount=False)
+            if not folders:
+                return 1
 
         broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(STORE),
                                    str(dummy_broker.POLICY_DIR), str(dummy_broker.SOCKET),
-                                   *(["telegram"] if telegram else []), *folders],
+                                   *(["telegram"] if telegram else []), *folders,
+                                   *([f"node={native.node.uid}"] if native is not None else [])],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/",
             user=SERVICE, group=SERVICE, extra_groups=[],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
         children.append(broker)
-        assert broker.stdout is not None
-        deadline = time.monotonic() + READY_SECONDS
-        ready = b""
-        while b"\n" not in ready:
-            if stopping or broker.poll() is not None or time.monotonic() >= deadline:
-                return 1
-            if select.select([broker.stdout], [], [], min(.05, deadline - time.monotonic()))[0]:
-                chunk = os.read(broker.stdout.fileno(), 128)
-                if not chunk:
-                    return 1
-                ready += chunk
-                if len(ready) > 128:
-                    return 1
-        if stopping or json.loads(ready) != {"result": "accepted"} or broker.poll() is not None:
+        ready = _ready(broker, lambda: stopping)
+        if not ready or json.loads(ready) != {"result": "accepted"}:
             return 1
         launcher = subprocess.Popen(
-            [sys.executable, "-I", "-m", "woltspace.protected_launcher", "serve"],
+            [sys.executable, "-I", "-m", "woltspace.protected_launcher", "serve" if native is None else "serve-native"],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/",
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
         )
         children.append(launcher)
-        if (not select.select([launcher.stdout], [], [], READY_SECONDS)[0]
-                or launcher.stdout.readline() != b"accepted\n" or stopping):
+        if _ready(launcher, lambda: stopping) != b"accepted\n":
             return 1
         node_env = os.environ.copy()
         node_env.pop("WOLTSPACE_BROKER_TELEGRAM", None)
@@ -169,7 +196,7 @@ def supervise(node_argv: list[str]) -> int:
             effect = dummy_broker.SOCKET.with_name(dummy_broker.EFFECT)
             os.chown(effect, SERVICE, pwd.getpwnam("node").pw_gid)
             node_env["WOLTSPACE_BROKER_TELEGRAM"] = "1"
-        node = subprocess.Popen(node_argv, env=node_env, close_fds=True)
+        node = subprocess.Popen(node_argv, env=node_env, close_fds=True) if native is None else _native_node(native)
         children.append(node)
         while not stopping and all(child.poll() is None for child in children):
             time.sleep(.05)

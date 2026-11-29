@@ -118,7 +118,8 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
     class Child:
         def __init__(self, role):
             self.role, self.returncode = role, None
-            self.stdout = SimpleNamespace(fileno=lambda: 42, close=lambda: None, readline=lambda: b"accepted\n") if role != "node" else None
+            self.stdout = SimpleNamespace(fileno=lambda: 42 if role == "broker" else 43,
+                                          close=lambda: None) if role != "node" else None
         def poll(self):
             return self.returncode
         def terminate(self):
@@ -170,7 +171,9 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
         return old
     monkeypatch.setattr(boot.signal, "signal", handler)
     monkeypatch.setattr(boot.select, "select", lambda *args: (args[0], [], []))
-    def read(*args):
+    def read(fd, _size):
+        if fd == 43:
+            return b"accepted\n"
         if mode == "startup-stop":
             handlers[signal.SIGTERM](signal.SIGTERM, None)
         return b"" if mode == "missing-ready" else (b"{}\n" if mode == "bad-ready" else b'{"result":"accepted"}\n')
@@ -194,6 +197,29 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
         assert ("node", "kill") in events and ("broker", "wait") in events
     assert not boot.STORE.parent.exists() and not dummy_broker.SOCKET.parent.exists()
     assert handlers == {signal.SIGTERM: signal.SIG_DFL, signal.SIGINT: signal.SIG_DFL}
+
+
+def test_native_node_spawns_as_the_enrolled_account_with_the_flag(monkeypatch):
+    native = SimpleNamespace(node=SimpleNamespace(uid=980, gid=981), managed_prefix=Path("/home/operator/lodge/wolts"))
+    config = SimpleNamespace(pw_gid=981, pw_dir="/var/lib/woltspace-node")
+    monkeypatch.setattr(boot.pwd, "getpwuid", lambda uid: config if uid == 980 else None)
+    monkeypatch.setattr(boot.subprocess, "Popen", lambda argv, **options: (argv, options))
+    argv, options = boot._native_node(native)
+    assert argv == [sys.executable, "-I", "-m", "woltspace", "serve", "--no-doctor"]
+    assert (options["user"], options["group"], options["extra_groups"], options["close_fds"]) == (980, 981, [], True)
+    assert options["env"] == {
+        "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": config.pw_dir,
+        "WOLTSPACE_WOLTS_DIR": str(native.managed_prefix), "WOLTSPACE_ENTRYPOINT": "1",
+        "WOLTSPACE_FEATURE_ISOLATION": "true", "WOLTSPACE_PROTECTED_NATIVE": "1",
+    }
+    config.pw_gid = 1
+    with pytest.raises(ValueError, match="protected node is unavailable"):
+        boot._native_node(native)
+
+
+def test_native_supervisor_requires_affirmative_admission_before_work(monkeypatch):
+    monkeypatch.setattr(boot, "fresh_store", lambda: pytest.fail("refused start changed the store"))
+    assert boot.supervise([], native=object()) == 1
 
 
 @pytest.mark.parametrize("state", ["fresh", "empty", "stale", "mode", "owner", "extra", "dir-link", "file-link", "file-dir", "hardlink"])

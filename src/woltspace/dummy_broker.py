@@ -1415,10 +1415,15 @@ if __name__ == "__main__":
         action(store)
         options = sys.argv[4:]
         folders = [Path(o[8:]) for o in options if o.startswith("folders=")]
-        if set(options) - {"telegram", *(f"folders={f}" for f in folders)} or len(folders) > 1:
+        nodes = [o[5:] for o in options if o.startswith("node=")]
+        if (set(options) - {"telegram", *(f"folders={f}" for f in folders), *(f"node={n}" for n in nodes)}
+                or len(folders) > 1 or len(nodes) > 1):
             raise ValueError("unknown broker option")
+        if nodes and (not re.fullmatch(r"[1-9][0-9]{0,9}", nodes[0]) or int(nodes[0]) >= (1 << 32) - 1):
+            raise ValueError("unsafe node identity")
+        node_uid = int(nodes[0]) if nodes else pwd.getpwnam("node").pw_uid
         effect = "telegram" in options
-        broker = Broker(policy_dir, pwd.getpwnam("node").pw_uid, effect, folders[0] if folders else None)
+        broker = Broker(policy_dir, node_uid, effect, folders[0] if folders else None)
         server, ordinary = listen(path), listen(path.with_name(CREATE), 0o666)
         launch = listen(path.with_name(LAUNCH), 0o666)
         if effect:

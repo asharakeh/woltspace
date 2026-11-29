@@ -512,38 +512,38 @@ def ensure_folder(db, pid: str, store: FolderStore) -> None:
         db.execute("INSERT INTO folders VALUES (?)", (pid,))
 
 
-def folder_mutation(db, op: str, pid: str, to: str, path: str, store: "FolderStore | None" = None) -> tuple:
+def folder_mutation(db, op: str, pid: str, to: str, path: str, store: "FolderStore | None" = None, caller="host-admin") -> tuple:
     """Folder policy by stable id; names were resolved now, at administration time."""
     if store is None:
-        return audit(db, "host-admin", op, pid, "other", "unavailable")  # no private folder volume
+        return audit(db, caller, op, pid, "other", "unavailable")  # no private folder volume
     if op == "provision":
         try:
             ensure_folder(db, pid, store)
         except OSError:
-            return audit(db, "host-admin", op, pid, "other", "unavailable")
-        reply, _ = audit(db, "host-admin", op, pid, "other", "ok")
+            return audit(db, caller, op, pid, "other", "unavailable")
+        reply, _ = audit(db, caller, op, pid, "other", "ok")
         return {**reply, "id": pid}, None
     row = db.execute("SELECT id FROM principals WHERE name = ?", (to,)).fetchone()
     if row is None or row[0] == pid:
-        return audit(db, "host-admin", op, pid, "other", "unknown-wolt" if row is None else "invalid")
+        return audit(db, caller, op, pid, "other", "unknown-wolt" if row is None else "invalid")
     key = (pid, path, row[0])
     if op == "share":
         if not db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone():
-            return audit(db, "host-admin", op, pid, "other", "not-provisioned")
+            return audit(db, caller, op, pid, "other", "not-provisioned")
         counts = db.execute("SELECT count(*), sum(source = ?), sum(recipient = ?) FROM shares", key[::2]).fetchone()
         if (not db.execute("SELECT 1 FROM shares WHERE source = ? AND path = ? AND recipient = ?", key).fetchone()
                 and (counts[0] >= SHARES or (counts[1] or 0) >= OUTGOING or (counts[2] or 0) >= INCOMING)):
-            return audit(db, "host-admin", op, pid, "other", "full")
+            return audit(db, caller, op, pid, "other", "full")
         if not store.is_dir(pid, path):  # checked in the writer, so no move or remove can interleave
-            return audit(db, "host-admin", op, pid, "other", "missing")
+            return audit(db, caller, op, pid, "other", "missing")
         db.execute("INSERT OR IGNORE INTO shares VALUES (?, ?, ?, ?)", (*key, "g-" + secrets.token_hex(16)))
-        reply, _ = audit(db, "host-admin", op, pid, "other", "ok")
+        reply, _ = audit(db, caller, op, pid, "other", "ok")
         return {**reply, "id": pid}, None
     db.execute("DELETE FROM shares WHERE source = ? AND path = ? AND recipient = ?", key)
-    return audit(db, "host-admin", op, pid, "other", "ok")
+    return audit(db, caller, op, pid, "other", "ok")
 
 
-def folder_status(db, pid: str) -> tuple:
+def folder_status(db, pid: str, caller="host-admin") -> tuple:
     provisioned = db.execute("SELECT 1 FROM folders WHERE principal = ?", (pid,)).fetchone() is not None
     grants = db.execute(
         "SELECT shares.path, principals.name FROM shares JOIN principals ON principals.id = shares.recipient "
@@ -553,8 +553,8 @@ def folder_status(db, pid: str) -> tuple:
     if len(grants) > OUTGOING or any(
         not valid_path(path) or not isinstance(name, str) or not NAME.fullmatch(name) for path, name in grants
     ):
-        return audit(db, "host-admin", "folder-status", pid, "other", "unavailable")
-    reply, _ = audit(db, "host-admin", "folder-status", pid, "other", "ok")
+        return audit(db, caller, "folder-status", pid, "other", "unavailable")
+    reply, _ = audit(db, caller, "folder-status", pid, "other", "ok")
     return {**reply, "provisioned": provisioned, "grants": [
         {"path": path, "to": name} for path, name in grants
     ]}, None
@@ -567,7 +567,7 @@ def folder_snapshot(db, pid: str) -> tuple:
     return {"own": own, "incoming": [list(row) for row in incoming]}, None
 
 
-def mutate(db, op: str, wolt: str, name: str, to: str, path: str = "", store=None) -> tuple:
+def mutate(db, op: str, wolt: str, name: str, to: str, path: str = "", store=None, *, caller="host-admin") -> tuple:
     """One policy mutation and its audit row, validated against the durable registry."""
     row = db.execute("SELECT id FROM principals WHERE name = ?", (wolt,)).fetchone()
     pid, change, label = row[0] if row else None, None, name if "action" in FIELDS[op] else "other"
@@ -585,7 +585,7 @@ def mutate(db, op: str, wolt: str, name: str, to: str, path: str = "", store=Non
     elif op == "enroll":
         pass
     elif pid is None:
-        return audit(db, "host-admin", op, None, label, "unknown-wolt")
+        return audit(db, caller, op, None, label, "unknown-wolt")
     elif op == "rename":
         if db.execute("SELECT 1 FROM principals WHERE name = ?", (to,)).fetchone():  # keep the old name
             return audit(db, "host-admin", op, pid, label, "exists", lambda authz: authz.widen({wolt: pid}))
@@ -595,9 +595,9 @@ def mutate(db, op: str, wolt: str, name: str, to: str, path: str = "", store=Non
         db.execute("UPDATE principals SET name = ? WHERE id = ?", (to, pid))
         change = lambda authz: (authz.drop(op, pid, wolt), authz.widen({to: pid}))
     elif op == "folder-status":
-        return folder_status(db, pid)
+        return folder_status(db, pid, caller)
     elif op in FOLDER_OPS:
-        return folder_mutation(db, op, pid, to, path, store)
+        return folder_mutation(db, op, pid, to, path, store, caller)
     elif op == "retire":  # its folder row and data stay; every share to or from it ends
         db.execute("DELETE FROM shares WHERE source = ? OR recipient = ?", (pid, pid))
         db.execute("DELETE FROM grants WHERE principal = ?", (pid,))
@@ -1197,8 +1197,69 @@ class LaunchAttempts:
             return reply
 
 
+class FolderPairing:
+    """One pending desktop code and one bridge session, held only by this broker."""
+
+    PAIR_TIME, SESSION_TIME = 5 * 60, 30 * 60
+    CODE = re.compile(r"[0-9a-f]{32}")
+    TOKEN = re.compile(r"[0-9a-f]{64}")
+    OPS = {op: FIELDS[op] for op in ("folder-status", "share", "unshare")}
+
+    def __init__(self, owner_uid: int, bridge_uid: int, node_uid: int):
+        # Neither peer can be root, the node, the broker, or a stock worker.
+        excluded = {0, node_uid, os.geteuid(), 990, 991}
+        if (owner_uid == bridge_uid or any(type(uid) is not int or uid <= 0 or uid in excluded
+                                           for uid in (owner_uid, bridge_uid))):
+            raise ValueError("invalid folder owner identities")
+        self.owner_uid, self.bridge_uid = owner_uid, bridge_uid
+        self.lock = threading.Lock()
+        self.code = self.session = None
+
+    @staticmethod
+    def issue(length, now, lifetime):
+        value = secrets.token_hex(length)
+        return value, (hashlib.sha256(value.encode()).digest(), now + lifetime)
+
+    @staticmethod
+    def current(receipt, value, pattern, now):
+        return (receipt is not None and now < receipt[1] and isinstance(value, str) and pattern.fullmatch(value)
+                and secrets.compare_digest(receipt[0], hashlib.sha256(value.encode()).digest()))
+
+    def handle(self, route, uid, request, apply):
+        denied = {"result": "denied"}
+        expected = self.owner_uid if route == "owner-pair" else self.bridge_uid
+        if uid != expected or not isinstance(request, dict):
+            return denied
+        op = request.get("op")
+        with self.lock:
+            now = time.monotonic()
+            if route == "owner-pair":
+                if request != {"op": "pair-issue"}:
+                    return denied
+                code, self.code = self.issue(16, now, self.PAIR_TIME)
+                return {"result": "ok", "code": code}
+            if op == "pair-redeem" and request.keys() == {"op", "code"}:
+                if not self.current(self.code, request["code"], self.CODE, now):
+                    return denied
+                self.code = None
+                token, self.session = self.issue(32, now, self.SESSION_TIME)
+                return {"result": "ok", "token": token}
+            if not self.current(self.session, request.get("token"), self.TOKEN, now):
+                return denied
+            if op == "pair-end" and request.keys() == {"op", "token"}:
+                self.code = self.session = None
+                return {"result": "ok"}
+            if not isinstance(op, str) or op not in self.OPS or request.keys() != {"op", "token", *self.OPS[op]}:
+                return denied
+            return apply({key: value for key, value in request.items() if key != "token"}, caller="owner-ui")
+
+
 class Broker:
-    def __init__(self, policy_dir: Path, node_uid: int | None = None, effect=False, folders: Path | None = None):
+    def __init__(self, policy_dir: Path, node_uid: int | None = None, effect=False, folders: Path | None = None,
+                 *, folder_peers: tuple[int, int] | None = None):
+        if folder_peers is not None and (node_uid is None or folders is None):
+            raise ValueError("folder owner pairing requires protected folder storage and a node identity")
+        self.folder_pairing = FolderPairing(*folder_peers, node_uid) if folder_peers is not None else None
         self.node_uid = node_uid
         self.folders = FolderStore(folders) if folders else None  # opt-in: only a prepared volume
         self.policy_dir, db = policy_dir, open_registry(policy_dir)
@@ -1220,7 +1281,7 @@ class Broker:
         self.denials = DenialBudget()
         self.launch_attempts = LaunchAttempts(self.authz, self.worker_channels, self.denials)
 
-    def apply(self, request) -> dict:
+    def apply(self, request, *, caller="host-admin") -> dict:
         op = request.get("op") if isinstance(request, dict) else None
         if not isinstance(op, str) or op not in FIELDS or set(request) != {"op", *FIELDS[op]}:
             return {"result": "invalid"}
@@ -1239,7 +1300,7 @@ class Broker:
             return self.record("host-admin", op, self.authz.admit(wolt, name), wolt)
         if op in {"revoke", "retire", "rename"}:
             self.authz.narrow(op, wolt, name)  # before it is durable or acknowledged
-        return self.writer.submit(lambda db: mutate(db, op, wolt, name, to, path, self.folders))
+        return self.writer.submit(lambda db: mutate(db, op, wolt, name, to, path, self.folders, caller=caller))
 
     def record(self, caller: str, op: str, result: str, wolt: str | None = None) -> dict:
         with self.authz.lock:
@@ -1264,7 +1325,12 @@ class Broker:
                 pass  # a silent or slow caller is malformed too
             op = request.get("op") if isinstance(request, dict) else None
             op = op if isinstance(op, str) else None
-            if route == "launch":
+            if route in {"owner-pair", "owner"}:
+                reply = (self.folder_pairing.handle(route, uid, request, self.apply)
+                         if self.folder_pairing is not None and not descriptors else {"result": "denied"})
+                if reply == {"result": "denied"}:
+                    reply = self.record("worker", "folder-owner", "denied")
+            elif route == "launch":
                 reply = (self.launch_control(request) if uid == self.node_uid and not descriptors
                          else self.launch_attempts.decision("worker", "launch-control", "denied"))
             elif route == "admin" and op == "launch-redeem":

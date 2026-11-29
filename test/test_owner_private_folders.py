@@ -481,3 +481,94 @@ def test_startup_hands_over_only_a_prepared_folder_volume(tmp_path, monkeypatch)
     (tmp_path / "absent").mkdir()
     with pytest.raises(ValueError):  # a plain directory is not the dedicated volume
         broker_startup.prepare_folders()
+
+
+def folder_peer(b, route, request, uid=None):
+    """Use a real frame and default peer credentials. Synthetic UIDs exercise the enrolled roles."""
+    server, client = socket.socketpair()
+    with server, client:
+        class Peer:
+            def __getattr__(self, name):
+                return getattr(server, name)
+
+            def getsockopt(self, *args):
+                assert args == (socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                return broker.struct.pack("3i", os.getpid(), uid, os.getgid())
+
+        client.sendall(json.dumps(request).encode() + b"\n")
+        b.answer(server if uid is None else Peer(), route)
+        return json.loads(client.makefile("rb").readline(broker.MAX_REPLY))
+
+
+@pytest.mark.parametrize("peers", [(0, 12302), (12301, 12301), (12301, 990), (991, 12302), (12301, 12303)])
+def test_folder_pairing_rejects_overlapping_identities(store, folders, peers):
+    with pytest.raises(ValueError, match="invalid folder owner identities"):
+        broker.Broker(store, node_uid=12303, folders=folders, folder_peers=peers)
+
+
+def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credentials(store, folders, monkeypatch):
+    owner_uid, bridge_uid = 12301, 12302
+    now = [1000]
+    monkeypatch.setattr(broker, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
+    config = {"node_uid": 12303, "folders": folders, "folder_peers": (owner_uid, bridge_uid)}
+    b = broker.Broker(store, **config)
+    alpha, beta = enrolled(b, "alpha"), enrolled(b, "beta")
+    assert admin(b, "provision", "alpha")["result"] == "ok"
+    (folders / alpha / "notes").mkdir()
+    denied = {"result": "denied"}
+    issue = {"op": "pair-issue"}
+    status = {"op": "folder-status", "wolt": "alpha"}
+    assert folder_peer(b, "owner-pair", issue) == denied  # actual kernel peer is not enrolled
+    assert folder_peer(b, "owner-pair", issue, bridge_uid) == denied
+    assert folder_peer(b, "owner", issue, bridge_uid) == denied
+    assert folder_peer(b, "create", issue, owner_uid) == denied
+
+    def code():
+        return folder_peer(b, "owner-pair", issue, owner_uid)["code"]
+
+    def redeem(value, uid=bridge_uid):
+        return folder_peer(b, "owner", {"op": "pair-redeem", "code": value}, uid)
+
+    def bridge(request, token):
+        return folder_peer(b, "owner", {**request, "token": token}, bridge_uid)
+
+    first_code = code()
+    assert redeem(first_code, owner_uid) == denied
+    assert folder_peer(b, "owner", {"op": "pair-redeem", "code": first_code}) == denied
+    now[0] += 5 * 60
+    assert redeem(first_code) == denied
+    second_code = code()
+    token = redeem(second_code)["token"]
+    assert redeem(second_code) == denied
+    assert folder_peer(b, "owner", status, bridge_uid) == denied
+    assert folder_peer(b, "owner", {**status, "token": token}) == denied
+    assert folder_peer(b, "owner", {**status, "token": token}, owner_uid) == denied
+    assert bridge({"op": "provision", "wolt": "beta"}, token) == denied
+    assert bridge({**status, "path": "notes"}, token) == denied
+
+    grant = {"op": "share", "wolt": "alpha", "path": "notes", "to": "beta"}
+    assert bridge(grant, token)["result"] == "ok"
+    reply = {"result": "ok", "provisioned": True, "grants": [{"path": "notes", "to": "beta"}]}
+    assert bridge(status, token) == reply
+    assert bridge({**grant, "op": "unshare"}, token)["result"] == "ok"
+    assert bridge(status, token) == {**reply, "grants": []}
+    assert bridge(grant, token)["result"] == "ok"
+    assert bridge({"op": "pair-end"}, token) == {"result": "ok"}
+    assert bridge(status, token) == denied
+    third_code = code()
+    fresh_token = redeem(third_code)["token"]
+    now[0] += 30 * 60
+    assert bridge(status, fresh_token) == denied
+    live_code = code()
+    live_token = redeem(live_code)["token"]
+    pending_code = code()
+
+    assert rows(store, "SELECT source, recipient FROM shares") == [(alpha, beta)]
+    persisted = str(rows(store, "SELECT * FROM audit"))
+    assert all(secret not in persisted for secret in (first_code, second_code, token, third_code,
+                                                      fresh_token, live_code, live_token, pending_code))
+    for clean_config in (config, {"node_uid": 12303, "folders": folders}):
+        restarted = broker.Broker(store, **clean_config)
+        assert folder_peer(restarted, "owner", {**status, "token": live_token}, bridge_uid) == denied
+        assert folder_peer(restarted, "owner", {"op": "pair-redeem", "code": pending_code}, bridge_uid) == denied
+        assert rows(store, "SELECT source, recipient FROM shares") == [(alpha, beta)]

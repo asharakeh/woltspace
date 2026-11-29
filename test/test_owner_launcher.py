@@ -15,18 +15,12 @@ DESKTOP = {"DISPLAY": ":0", "HOME": "/home/owner"}
 
 
 @pytest.fixture
-def enrolled(tmp_path, monkeypatch):
-    """A protected-looking enrollment for this login on privileged port 80."""
-    config, threshold = tmp_path / "owner-folders", tmp_path / "threshold"
-    config.write_text(f"{ME} {ME + 1} 80\n")
-    threshold.write_text("1024\n")
-    real = owner_startup.read_config
-    monkeypatch.setattr(owner_startup, "read_config",
-                        lambda path=config: real(path, check=lambda p: None, threshold=threshold))
-    return config
+def enrolled():
+    """The supervisor's published origin for this login on privileged port 80 (read_origin is tested separately)."""
+    return {"origin": lambda: (ME, 80)}
 
 
-def run(env=DESKTOP, *, code=CODE, toolkit=SimpleNamespace(), **kw):
+def run(env=DESKTOP, *, code=CODE, toolkit=SimpleNamespace(), origin=lambda: (ME, 80), **kw):
     calls = []
 
     def request():
@@ -40,8 +34,8 @@ def run(env=DESKTOP, *, code=CODE, toolkit=SimpleNamespace(), **kw):
         calls.append(("browse", url, environment))
         return True
 
-    result = owner_launcher.launch(dict(env), request=kw.pop("request", request), show=kw.pop("show", show),
-                                   browse=kw.pop("browse", browse), toolkit=toolkit, **kw)
+    result = owner_launcher.launch(dict(env), origin=origin, request=kw.pop("request", request),
+                                   show=kw.pop("show", show), browse=kw.pop("browse", browse), toolkit=toolkit, **kw)
     return result, calls
 
 
@@ -62,12 +56,11 @@ def test_every_refusal_comes_before_any_code_is_requested(enrolled, monkeypatch,
     kw = {}
     env = DESKTOP
     if case == "absent":
-        monkeypatch.setattr(owner_startup, "read_config", lambda path=None: None)
+        kw["origin"] = lambda: (_ for _ in ()).throw(FileNotFoundError())  # nothing published: not running
     elif case == "unprotected":
-        monkeypatch.undo()  # the real check: a test file is not root-owned
-        kw["config"] = enrolled
+        kw["origin"] = lambda: owner_startup.read_origin(tmp_path)  # the real check refuses a non-root directory
     elif case == "other-login":
-        enrolled.write_text(f"{ME + 2} {ME + 1} 80\n")
+        kw["origin"] = lambda: (ME + 2, 80)
     elif case == "no-display":
         env = {"HOME": "/home/owner"}
     else:

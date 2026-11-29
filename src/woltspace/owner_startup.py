@@ -22,8 +22,9 @@ from typing import NamedTuple
 CONFIG = Path("/etc/woltspace/owner-folders")  # "<owner uid> <bridge uid> <privileged loopback port>\n"
 RUN = Path("/run/woltspace-owner")
 THRESHOLD = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")  # this network namespace's value
-PAIR, OWNER = "pair.sock", "owner.sock"
+PAIR, OWNER, ORIGIN = "pair.sock", "owner.sock", "origin"  # origin: "<owner uid> <port>\n", root 0644
 READY_SECONDS = 5.0
+ROOT_UID = 0
 SHAPE = re.compile(r"([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,4})\n")
 
 
@@ -37,6 +38,7 @@ class Reservation(NamedTuple):
     http: socket.socket
     control: socket.socket  # the supervisor's end of the readiness channel
     control_child: socket.socket  # the broker's end
+    bridge_gid: int  # the bridge account's own primary group (Docker's synthetic ids use the uid)
 
     def broker_fds(self) -> tuple:
         return self.pair.fileno(), self.owner.fileno(), self.control_child.fileno()
@@ -94,7 +96,7 @@ def _unix(path: Path, uid: int) -> socket.socket:
 
 
 def reserve(owner_uid: int, bridge_uid: int, port: int, run: Path = RUN, check=None,
-            denied=ordinary_bind_denied) -> Reservation:
+            denied=ordinary_bind_denied, *, bridge_gid: "int | None" = None) -> Reservation:
     """Every listener exists before either child starts; any collision aborts with nothing left behind."""
     if check is None:
         from .broker_startup import protected as check
@@ -108,6 +110,12 @@ def reserve(owner_uid: int, bridge_uid: int, port: int, run: Path = RUN, check=N
         info = run.lstat()
         if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o755:
             raise ValueError("unsafe owner socket directory")
+        if not 0 < port < int(THRESHOLD.read_text(encoding="ascii")):  # this namespace, whatever the source
+            raise ValueError("the owner origin port is not privileged here")
+        fd = os.open(run / ORIGIN, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        with os.fdopen(fd, "w", encoding="ascii") as origin:  # what the enrolled launcher may read, nothing more
+            os.fchmod(origin.fileno(), 0o644)
+            origin.write(f"{owner_uid} {port}\n")
         opened.append(_unix(run / PAIR, owner_uid))
         opened.append(_unix(run / OWNER, bridge_uid))
         http = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # no SO_REUSEADDR: a taken port refuses
@@ -120,11 +128,11 @@ def reserve(owner_uid: int, bridge_uid: int, port: int, run: Path = RUN, check=N
             server.close()
         _remove(run)
         raise
-    return Reservation(owner_uid, bridge_uid, port, run, *opened)
+    return Reservation(owner_uid, bridge_uid, port, run, *opened, bridge_uid if bridge_gid is None else bridge_gid)
 
 
 def _remove(run: Path) -> None:
-    for name in (PAIR, OWNER):  # only the two names this start created
+    for name in (PAIR, OWNER, ORIGIN):  # only the names this start created
         (run / name).unlink(missing_ok=True)
     run.rmdir()
 
@@ -162,7 +170,7 @@ def start_bridge(reservation: Reservation, *, drop: bool = True) -> "subprocess.
     fd = reservation.http.fileno()
     code = ("import sys; sys.path.insert(0, sys.argv[1]); from woltspace.owner_bridge import main; "
             "sys.exit(main(sys.argv[2:]))")
-    identity = {"user": reservation.bridge_uid, "group": reservation.bridge_uid, "extra_groups": []} if drop else {}
+    identity = {"user": reservation.bridge_uid, "group": reservation.bridge_gid, "extra_groups": []} if drop else {}
     bridge = subprocess.Popen(
         [sys.executable, "-I", "-c", code, str(Path(__file__).resolve().parents[1]), str(fd), str(reservation.run / OWNER)],
         env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, cwd="/", pass_fds=(fd,), close_fds=True,
@@ -182,6 +190,24 @@ def _reap(child) -> None:
         child.kill()
     child.wait()
     child.stdout.close()
+
+
+def read_origin(run: Path = RUN, check=None, threshold: Path = THRESHOLD) -> "tuple[int, int]":
+    """The running supervisor's published origin: the enrolled owner uid and privileged loopback port."""
+    if check is None:
+        from .broker_startup import protected as check
+    check(run)
+    fd = os.open(run / ORIGIN, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != ROOT_UID
+                or stat.S_IMODE(info.st_mode) != 0o644):
+            raise ValueError("unsafe owner origin")
+        raw = stream.read(64)
+    match = re.fullmatch(rb"([1-9][0-9]{0,9}) ([1-9][0-9]{0,4})\n", raw)
+    if not match or not 0 < int(match[2]) < int(threshold.read_text(encoding="ascii")):
+        raise ValueError("unsafe owner origin")
+    return int(match[1]), int(match[2])
 
 
 def request_code(run: Path = RUN) -> "str | None":

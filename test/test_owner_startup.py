@@ -30,6 +30,15 @@ def free_port():
         return probe.getsockname()[1]
 
 
+@pytest.fixture(autouse=True)
+def privileged_below(tmp_path, monkeypatch):
+    """Model a host whose unprivileged threshold is above every test port; the real box reads 0."""
+    threshold = tmp_path / "threshold-all"
+    threshold.write_text("65536\n")
+    monkeypatch.setattr(owner_startup, "THRESHOLD", threshold)
+    return threshold
+
+
 @pytest.fixture
 def run():
     with tempfile.TemporaryDirectory(prefix="os-") as short:  # AF_UNIX path limit
@@ -75,7 +84,9 @@ def test_reserve_binds_every_listener_exactly_under_any_umask(run, monkeypatch):
         os.umask(old)
     try:
         assert owners == [("pair.sock", OWNER, -1), ("owner.sock", BRIDGE, -1)]  # each to exactly its own peer
-        assert oct(run.stat().st_mode & 0o777) == "0o755" and sorted(p.name for p in run.iterdir()) == ["owner.sock", "pair.sock"]
+        assert oct(run.stat().st_mode & 0o777) == "0o755"
+        assert sorted(p.name for p in run.iterdir()) == ["origin", "owner.sock", "pair.sock"]
+        assert oct((run / "origin").stat().st_mode & 0o777) == "0o644" and (run / "origin").read_text() == f"{OWNER} {port}\n"
         for name in ("pair.sock", "owner.sock"):
             assert oct((run / name).stat().st_mode & 0o777) == "0o600"
         assert held.http.getsockname() == ("127.0.0.1", port)
@@ -173,7 +184,7 @@ def test_broker_and_bridge_inherit_the_listeners_and_keep_kernel_peer_checks(tmp
         assert dummy_broker.call({"op": "pair-issue"}, run / "pair.sock") == {"result": "denied"}  # peer is not 12301
         assert dummy_broker.call({"op": "pair-redeem", "code": "a" * 32}, run / "owner.sock") == {"result": "denied"}
         assert owner_startup.request_code(run) is None
-        assert sorted(p.name for p in run.iterdir()) == ["owner.sock", "pair.sock"]  # the broker bound nothing here
+        assert sorted(p.name for p in run.iterdir()) == ["origin", "owner.sock", "pair.sock"]  # the broker bound nothing
         conn = http.client.HTTPConnection("127.0.0.1", held.port, timeout=10)
         conn.request("GET", "/")
         page = conn.getresponse()
@@ -279,12 +290,12 @@ def test_the_bridge_runs_as_its_own_identity_with_only_the_loopback_listener(run
 
     try:
         monkeypatch.setattr(owner_startup.subprocess, "Popen", spawn)
-        assert isinstance(owner_startup.start_bridge(held._replace(bridge_uid=BRIDGE)), Started)
+        assert isinstance(owner_startup.start_bridge(held._replace(bridge_uid=BRIDGE, bridge_gid=BRIDGE + 7)), Started)
         assert seen["pass_fds"] == (held.http.fileno(),) and str(held.http.fileno()) in seen["argv"]
     finally:
         Started.stdout.close()
         owner_startup.release(held)
-    assert (seen["user"], seen["group"], seen["extra_groups"]) == (BRIDGE, BRIDGE, [])
+    assert (seen["user"], seen["group"], seen["extra_groups"]) == (BRIDGE, BRIDGE + 7, [])  # the account's own gid
     assert seen["close_fds"] and seen["env"] == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"} and seen["cwd"] == "/"
     assert seen["argv"][1:3] == ["-I", "-c"] and seen["argv"][-1] == str(run / "owner.sock")
 
@@ -310,3 +321,33 @@ def test_the_code_request_is_typed_and_writes_nothing(run, capfd, reply, code):
         worker.join(5)
         server.close()
     assert capfd.readouterr() == ("", "")  # no terminal handoff: only the trusted launcher may show a code
+
+
+def test_a_port_at_or_above_this_namespaces_threshold_is_refused_before_anything_exists(run, privileged_below):
+    privileged_below.write_text("1024\n")
+    with pytest.raises(ValueError):
+        owner_startup.reserve(OWNER, BRIDGE, 1024, run, **OK)
+    assert not run.exists()
+
+
+@pytest.mark.parametrize("case", ["good", "not-root", "mode", "link", "shape", "port", "missing"])
+def test_the_published_origin_is_read_only_from_a_root_owned_exact_file(tmp_path, monkeypatch, privileged_below, case):
+    run = tmp_path / "owner"
+    run.mkdir()
+    origin = run / "origin"
+    origin.write_text({"shape": "12301 80 extra\n", "port": "12301 70000\n"}.get(case, "12301 80\n"))
+    origin.chmod(0o600 if case == "mode" else 0o644)
+    if case == "link":
+        origin.rename(run / "real")
+        origin.symlink_to(run / "real")
+    if case == "missing":
+        origin.unlink()
+    monkeypatch.setattr(owner_startup, "ROOT_UID", -1 if case == "not-root" else ME)  # this test's files stand in for root's
+    read = lambda: owner_startup.read_origin(run, check=lambda path: None, threshold=privileged_below)  # noqa: E731
+    if case == "good":
+        assert read() == (12301, 80)
+    else:
+        with pytest.raises((OSError, ValueError)):
+            read()
+    with pytest.raises(ValueError):
+        owner_startup.read_origin(run, threshold=privileged_below)  # the real check: this directory is not root's

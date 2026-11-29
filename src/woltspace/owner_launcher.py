@@ -1,6 +1,6 @@
 """The enrolled owner's desktop launcher for the folder sharing page.
 
-Run from the enrolled human login. It reads the host owner's root-owned enrollment, refuses any other login,
+Run from the enrolled human login. It reads the origin the running supervisor published root-owned from the host enrollment, refuses any other login,
 and refuses outright without a private graphical session, before any code exists. It asks the broker for one
 code (issued only while the reserved bridge is ready), shows it in a native dialog inside this process, and
 opens the browser with the fixed loopback URL as its only argument. The code never reaches a URL, argument,
@@ -67,15 +67,12 @@ def dialog(code: str, url: str, deadline: float, opened: bool, tk=None) -> None:
     root.mainloop()
 
 
-def launch(env=None, *, config=None, request=None, show=dialog, browse=open_browser, toolkit=None) -> int:
+def launch(env=None, *, origin=None, request=None, show=dialog, browse=open_browser, toolkit=None) -> int:
     env = dict(os.environ) if env is None else env
-    try:
-        settings = owner_startup.read_config(**({"path": config} if config else {}))
+    try:  # published root-owned by the running supervisor from the host enrollment
+        owner_uid, port = (origin or owner_startup.read_origin)()
     except (OSError, ValueError):
-        settings = None
-    if settings is None:
-        return _refuse("Folder sharing is not enrolled on this host.")
-    owner_uid, _, port = settings
+        return _refuse("Folder sharing is not running on this host.")
     if os.getuid() != owner_uid:
         return _refuse("Folder sharing pairing is only for the enrolled owner login.")
     if not private_display(env):

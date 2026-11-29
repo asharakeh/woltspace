@@ -193,9 +193,11 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             folders = prepare_folders(require_mount=False)
             if not folders:
                 return 1
-        settings = owner_startup.read_config()  # opt-in: absent means no owner page at all
+        # Docker: opt-in by its own file. Native: the enrolled operator, bridge and port, with the isolation flag.
+        settings = (owner_startup.read_config() if native is None
+                    else (native.operator.uid, native.bridge.uid, native.owner_port))
         if settings is not None:
-            owners = owner_startup.reserve(*settings)  # every listener before any child; a collision aborts
+            owners = owner_startup.reserve(*settings, bridge_gid=native.bridge.gid if native is not None else None)
         owner_fds = owners.broker_fds() if owners else ()
 
         broker = subprocess.Popen([sys.executable, "-I", "-S", dummy_broker.__file__, str(STORE),
@@ -273,7 +275,7 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
                 child.stdout.close()
         if owners:
             try:
-                owner_startup.release(owners)  # the three listeners and only the two names it created
+                owner_startup.release(owners)  # its listeners and channel, and only the names it created
             except OSError:
                 cleanup_failed = True
         if created:

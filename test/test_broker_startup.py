@@ -171,7 +171,7 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
                              control=SimpleNamespace(close=lambda: events.append(("control", "closed"))))
     owner_mode = mode.startswith("owner")
     monkeypatch.setattr(boot.owner_startup, "read_config", lambda: (12301, 12302, 8123) if owner_mode else None)
-    monkeypatch.setattr(boot.owner_startup, "reserve", lambda *settings: events.append(("reserve", len(children), *settings)) or owners)
+    monkeypatch.setattr(boot.owner_startup, "reserve", lambda *settings, **kw: events.append(("reserve", len(children), *settings)) or owners)
     monkeypatch.setattr(boot.owner_startup, "release", lambda reservation: events.append(("release", reservation is owners)))
     monkeypatch.setattr(boot.owner_startup, "announce", lambda reservation: events.append(("announce", len(children))))
 
@@ -274,7 +274,19 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path
         return read_ready(child, stopping, **kwargs) if kwargs else next(replies)
 
     def node(_config, fd):
+        events.append("node")
         os.write(fd, frame)
+        return Child()
+
+    owners = SimpleNamespace(broker_fds=lambda: (5, 6, 7), broker_option=lambda: "owner=5,6,7,1100,1101",
+                             control=SimpleNamespace(close=lambda: events.append("pairing-closed")))
+
+    def reserve(*settings, bridge_gid):
+        events.append(("reserve", *settings, bridge_gid))
+        return owners
+
+    def bridge(reservation):
+        events.append("bridge")
         return Child()
 
     def notify():
@@ -294,8 +306,15 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path
     monkeypatch.setattr(boot, "_native_node", node)
     monkeypatch.setattr(boot, "_notify_ready", notify)
     monkeypatch.setattr(boot.time, "sleep", stop)
-    assert boot.supervise([], native=SimpleNamespace(node=SimpleNamespace(uid=980)), admitted=True) == (0 if notified else 1)
-    assert events == (["ready"] if notified else [])
+    monkeypatch.setattr(boot.owner_startup, "reserve", reserve)  # the isolation flag alone brings the owner page
+    monkeypatch.setattr(boot.owner_startup, "start_bridge", bridge)
+    monkeypatch.setattr(boot.owner_startup, "announce", lambda reservation: events.append("pairing-open"))
+    monkeypatch.setattr(boot.owner_startup, "release", lambda reservation: events.append("released"))
+    native = SimpleNamespace(node=SimpleNamespace(uid=980), operator=SimpleNamespace(uid=1100),
+                             bridge=SimpleNamespace(uid=1101, gid=1102), owner_port=882)
+    assert boot.supervise([], native=native, admitted=True) == (0 if notified else 1)
+    assert events == [("reserve", 1100, 1101, 882, 1102), "bridge", "pairing-open", "node", *(["ready"] if notified else []),
+                      "pairing-closed", "released"]
 
 
 @pytest.mark.parametrize("abstract", [False, True])

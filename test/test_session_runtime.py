@@ -896,6 +896,28 @@ def test_dummy_resume_ignores_a_legacy_conversation_id(monkeypatch):
     assert calls == [(("launch-open", "alpha", "a" * 12), {"wolt": "alpha"})]
 
 
+def test_native_launch_adds_only_a_digest_of_its_saved_workdir(monkeypatch):
+    import hashlib
+
+    import pytest
+    import sessions
+
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
+    monkeypatch.setenv("WOLTSPACE_PROTECTED_NATIVE", "1")
+    monkeypatch.setattr(sessions, "_protected_stock_enabled", lambda: True)
+    calls = []
+    monkeypatch.setattr(sessions, "_launch_control",
+                        lambda *args, **kwargs: calls.append((args, kwargs)) or {"result": "ok"})
+    conversation = "11223344-5566-7788-99aa-bbccddeeff00"
+    with pytest.raises(sessions._ProtectedLaunchNotOpened):
+        sessions._open_launch("alpha", "alpha", "a" * 12, conversation=conversation, workdir="relative")
+    assert not calls
+    workdir = "/home/operator/lodge/wolts/alpha"
+    assert "bridge" in sessions._open_launch("alpha", "alpha", "a" * 12, conversation=conversation, workdir=workdir)
+    assert calls == [(("launch-open", "alpha", "a" * 12),
+                      {"wolt": "alpha", "conversation": conversation,
+                       "cwd_digest": hashlib.sha256(workdir.encode()).hexdigest()})]
+
 
 def test_reconcile_keeps_unresolved_stock_launch_with_inbox_off(tmp_path, monkeypatch):
     import sessions

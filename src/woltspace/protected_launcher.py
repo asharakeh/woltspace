@@ -3,6 +3,7 @@ from array import array
 from collections import OrderedDict
 import ctypes
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -67,7 +68,7 @@ def deny_new_channels():
         lib.seccomp_release(context)
 
 
-def redeem(raw):
+def redeem(raw, *, managed=False):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)
         client.connect(str(dummy_broker.SOCKET))
@@ -87,13 +88,22 @@ def redeem(raw):
             if flags & socket.MSG_CTRUNC or len(fds) != 1 or not reply.endswith(b"\n"):
                 raise ValueError("protected launch refused")
             result = json.loads(reply, object_pairs_hook=dummy_broker._unique)
-            if result == {"result": "ok"}:
+            if not managed and result == {"result": "ok"}:
                 return fds.pop(), None
-            if not isinstance(result, dict) or result.keys() != {"result", "principal", "conversation"}:
+            fields = {"result", "principal", "conversation"}
+            if managed:
+                fields.update(("wolt", "cwd_digest"))
+            if not isinstance(result, dict) or result.keys() != fields:
                 raise ValueError("protected launch refused")
             principal, conversation = result["principal"], result["conversation"]
             if result["result"] != "ok" or not valid_identity(principal, conversation):
                 raise ValueError("protected launch refused")
+            if managed:
+                wolt, cwd_digest = result["wolt"], result["cwd_digest"]
+                if (not isinstance(wolt, str) or not dummy_broker.NAME.fullmatch(wolt)
+                        or not isinstance(cwd_digest, str) or not dummy_broker.CWD_DIGEST.fullmatch(cwd_digest)):
+                    raise ValueError("protected launch refused")
+                return fds.pop(), (principal, conversation, wolt, cwd_digest)
             return fds.pop(), (principal, conversation)
         finally:
             for fd in fds:
@@ -104,6 +114,15 @@ def valid_identity(principal, conversation):
     return (isinstance(principal, str) and dummy_broker.PRINCIPAL.fullmatch(principal) is not None
             and isinstance(conversation, str)
             and dummy_broker.CHECKS["conversation"].fullmatch(conversation) is not None)
+
+
+def managed_cwd(prefix, wolt, digest):
+    if not dummy_broker.NAME.fullmatch(wolt):
+        raise ValueError("protected launch refused")
+    expected = prefix / wolt
+    if hashlib.sha256(os.fsencode(expected)).hexdigest() != digest:
+        raise ValueError("protected launch refused")
+    return expected
 
 
 def private_engine_state(principal, conversation):
@@ -201,12 +220,17 @@ class NoOwnedLaunch(ValueError):
     """The exact launch could not reach process creation."""
 
 
-def spawn(conn, node_uid, selector=None, stock=False):
+def spawn(conn, node_uid, selector=None, stock=False, *, native=None):
     selector = request(conn, node_uid) if selector is None else selector
     if selector["op"] != "launch-redeem":
         raise ValueError("protected launch refused")
     try:
-        fd, identity = redeem(json.dumps(selector).encode() + b"\n")
+        if native is None:
+            fd, identity = redeem(json.dumps(selector).encode() + b"\n")
+        else:
+            if not stock:
+                raise ValueError("protected launch refused")
+            fd, identity = redeem(json.dumps({**selector, "managed": True}).encode() + b"\n", managed=True)
     except (OSError, ValueError, RecursionError) as error:
         if stock:
             raise NoOwnedLaunch("protected launch refused") from error
@@ -217,12 +241,17 @@ def spawn(conn, node_uid, selector=None, stock=False):
             try:
                 if identity is None:
                     raise ValueError("protected launch refused")
-                state = private_engine_state(*identity)
+                principal, conversation, *managed = identity
+                if native is not None:
+                    managed_cwd(native.managed_prefix, *managed)
+                state = private_engine_state(principal, conversation)
             except (OSError, ValueError, RecursionError) as error:
                 raise NoOwnedLaunch("protected launch refused") from error
+            command = [sys.executable, "-I", "-m", "woltspace.protected_stock", str(fd), str(state), principal]
+            if native is not None:
+                command.extend(["managed", *managed])
             return subprocess.Popen(
-                [sys.executable, "-I", "-m", "woltspace.protected_stock",
-                 str(fd), str(state), identity[0]],
+                command,
                 cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
                 start_new_session=True, stdin=conn, stdout=conn, stderr=subprocess.DEVNULL,
                 pass_fds=(fd,),
@@ -237,8 +266,8 @@ def spawn(conn, node_uid, selector=None, stock=False):
         os.close(fd)
 
 
-def serve():
-    node_uid = pwd.getpwnam("node").pw_uid
+def serve(*, native=None):
+    node_uid = pwd.getpwnam("node").pw_uid if native is None else native.node.uid
     stopped = False
 
     def stop(*_):
@@ -247,6 +276,8 @@ def serve():
 
     signal.signal(signal.SIGTERM, stop)
     stock = stock_enabled()
+    if native is not None and not stock:
+        raise ValueError("protected launch refused")
     children, receipts = {}, OrderedDict()
     epoch = secrets.token_hex(16)
 
@@ -287,7 +318,10 @@ def serve():
                                     continue
                                 remember(key, "unavailable")
                             try:
-                                children[key] = spawn(conn, node_uid, selector, stock)
+                                if native is None:
+                                    children[key] = spawn(conn, node_uid, selector, stock)
+                                else:
+                                    children[key] = spawn(conn, node_uid, selector, stock, native=native)
                             except NoOwnedLaunch:
                                 remember(key, "no-owned-launch")
                                 continue
@@ -439,6 +473,13 @@ def bridge(session, attempt):
 if __name__ == "__main__":
     if sys.argv[1:] == ["serve"]:
         serve()
+    elif sys.argv[1:] == ["serve-native"]:
+        from .native_service_config import load
+
+        try:
+            serve(native=load())
+        except (OSError, ValueError):
+            sys.exit("protected launcher unavailable")
     elif len(sys.argv) == 3 and sys.argv[1] == "worker":
         sys.exit(worker(int(sys.argv[2])))
     elif len(sys.argv) == 4 and sys.argv[1] == "bridge":

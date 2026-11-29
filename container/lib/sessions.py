@@ -2355,10 +2355,14 @@ class _ProtectedLaunchNotOpened(subprocess.CalledProcessError):
     """The exact request was refused before issuing launch authority."""
 
 
-def _open_launch(name, wolt, attempt, prompt="", *, resume=False, conversation=None):
+def _open_launch(name, wolt, attempt, prompt="", *, resume=False, conversation=None, workdir=None):
     if not _protected_launch_enabled():
         return build_session_command(name, prompt, resume=True) if resume else build_session_command(name, prompt)
     identity = {"conversation": conversation} if _protected_stock_enabled() else {}
+    if os.environ.get("WOLTSPACE_PROTECTED_NATIVE") == "1":
+        if not workdir or not Path(workdir).is_absolute() or conversation is None:
+            raise _ProtectedLaunchNotOpened(1, "protected session launch")
+        identity = {"conversation": conversation, "cwd_digest": hashlib.sha256(os.fsencode(workdir)).hexdigest()}
     reply = _launch_control("launch-open", name, attempt, wolt=wolt, **identity)
     if reply != {"result": "ok"}:
         if reply == {"result": "not-opened"}:
@@ -2378,7 +2382,7 @@ def _create_and_launch(registry, name, wolt, harness, target, prompt, fields, tr
         registry.update(name, wolt=wolt, harness_session_id=conversation)
     attempt = mark_launching(registry, name, wolt, harness, mode, track or protected)
     with _launch_step(registry, name, wolt, attempt, name, settle=True):
-        command = _open_launch(name, wolt, attempt, prompt, conversation=conversation)
+        command = _open_launch(name, wolt, attempt, prompt, conversation=conversation, workdir=target.canonical_workdir)
         handle = _tmux_spawn(name, str(target.canonical_workdir), command)
         if protected and not _await_agent(handle, harness):
             if _tmux_exists(handle) is not False:
@@ -2675,7 +2679,7 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
                     with _launch_step(registry, name, wolt, attempt, target, settle=False), \
                             _paste_lock(name, registry.db_dir):
                         command = resume_cmd if not protected else _open_launch(
-                            name, wolt, attempt, conversation=data.get("harness_session_id"))
+                            name, wolt, attempt, conversation=data.get("harness_session_id"), workdir=data.get("dir"))
                         _tmux_paste(target, command)
                 except subprocess.CalledProcessError as exc:
                     raise ResumeFailed(f"session '{name}': the resume command could not be pasted ({exc})") from exc
@@ -2690,7 +2694,7 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
                 try:
                     with _launch_step(registry, name, wolt, attempt, target, settle=False):
                         command = resume_cmd if not protected else _open_launch(
-                            name, wolt, attempt, conversation=data.get("harness_session_id"))
+                            name, wolt, attempt, conversation=data.get("harness_session_id"), workdir=data.get("dir"))
                         target = _tmux_spawn_in_session(target, work_dir or "/workspace", command)
                 except subprocess.CalledProcessError as exc:
                     raise ResumeFailed(f"session '{name}': no window could be opened for the resume ({exc})") from exc
@@ -2738,7 +2742,7 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
     with _relaunch(registry, name, wolt, harness, only_resting) as attempt:
         with _launch_step(registry, name, wolt, attempt, name, settle=True):  # a fresh new-session
             command = resume_cmd if not protected else _open_launch(
-                name, wolt, attempt, conversation=data.get("harness_session_id"))
+                name, wolt, attempt, conversation=data.get("harness_session_id"), workdir=data.get("dir"))
             handle = _tmux_spawn(name, work_dir or "/workspace", command)
         publish_runtime(registry, name, wolt, attempt, handle.to_record(), status="running")
     _schedule_pickup(wolt)

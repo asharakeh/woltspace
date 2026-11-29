@@ -75,6 +75,49 @@ def test_launcher_rejects_non_node_before_redemption(monkeypatch):
             launcher.spawn(server, os.getuid() + 1)
 
 
+def test_managed_launcher_binds_saved_path_before_starting_stock(monkeypatch):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    import pytest
+
+    prefix = Path("/home/operator/lodge/wolts")
+    native = SimpleNamespace(managed_prefix=prefix)
+    identity = "p-" + "a" * 32, "11223344-5566-7788-99aa-bbccddeeff00", "alpha"
+    selector = {"op": "launch-redeem", "session": "alpha-protected", "attempt": "a" * 12}
+    expected = hashlib.sha256(os.fsencode(prefix / "alpha")).hexdigest()
+    state, calls = Path("/private/state"), []
+    monkeypatch.setattr(launcher, "private_engine_state", lambda principal, conversation: state)
+
+    def spawn(command, **options):
+        calls.append((command, options["pass_fds"]))
+        return "launched"
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", spawn)
+
+    for digest in ("0" * 64, expected):
+        worker_fd = os.open(os.devnull, os.O_RDONLY)
+
+        def redeem(raw, *, managed, supplied=(worker_fd, (*identity, digest))):
+            assert managed and json.loads(raw) == {**selector, "managed": True}
+            return supplied
+
+        monkeypatch.setattr(launcher, "redeem", redeem)
+        node, peer = socket.socketpair()
+        with node, peer:
+            if digest == expected:
+                assert launcher.spawn(node, os.getuid(), selector, stock=True, native=native) == "launched"
+                assert calls == [([sys.executable, "-I", "-m", "woltspace.protected_stock", str(worker_fd),
+                                   str(state), identity[0], "managed", "alpha", digest], (worker_fd,))]
+            else:
+                with pytest.raises(launcher.NoOwnedLaunch):
+                    launcher.spawn(node, os.getuid(), selector, stock=True, native=native)
+                assert not calls
+        with pytest.raises(OSError):
+            os.fstat(worker_fd)
+
+
 def test_the_dummy_probe_reports_its_own_fence(tmp_path, monkeypatch):
     import errno
     import pytest

@@ -24,12 +24,12 @@ def record(monkeypatch):
         "schema": 1, "operator": "operator", "data_root": "/home/operator/lodge",
         "managed_prefix": "/home/operator/lodge/wolts", "cover": "/home/operator",
         "workspaces": "/var/lib/woltspace-workspaces", "communal": "/home/operator/lodge/shared",
-        "communal_identity": [12, 42, 991, 991], "communal_read_only": False, "owner_port": 8743,
+        "communal_identity": [12, 42, 991, 991], "communal_read_only": False, "owner_port": 881,
     }
 
 
 @pytest.mark.parametrize(("field", "value"), [
-    ("schema", True), ("owner_port", 80), ("cover", "/"), ("cover", "/home/other"),
+    ("schema", True), ("owner_port", 1080), ("cover", "/"), ("cover", "/home/other"),
     ("data_root", "home/operator/lodge"), ("data_root", "//home/operator/lodge"),
     ("managed_prefix", "/home/operator/lodge/../lodge/wolts"),
     ("workspaces", "/home/operator/private"), ("communal", "/srv/shared"),

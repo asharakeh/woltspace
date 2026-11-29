@@ -107,6 +107,8 @@ for line in sys.stdin:
     name, _, command = line.partition(" ")
     if name.startswith("delta-"):
         args = shlex.split(command)
+        if len(args) == 1:  # tmux formats a single shell command as one quoted argv entry
+            args = shlex.split(args[0])
         if args[-4:-2] == ["woltspace.protected_launcher", "bridge"] and args[-2] == name:
             print(name, args[-1])')
     [[ $failed =~ ^delta-[a-z0-9-]+\ [0-9a-f]{12}$ ]]
@@ -137,7 +139,7 @@ print(_receipt(*sys.argv[1:], 1).get("result", ""))' "$name" "$attempt") == no-o
 phase=folders-refusal
 workers=$(worker_census)
 [[ $(wc -l <<<"$workers") == 2 ]]
-folder_tmux set-option -g remain-on-exit on
+folder_tmux set-option -gw remain-on-exit on
 write_policy <<< '['
 refused_policy
 printf '{"%s":["%s"]}\n' "$delta_id" "$missing_id" | write_policy
@@ -145,7 +147,7 @@ refused_policy
 write_policy <<< '{}'
 inside chown 991:991 "$folder_policy"
 refused_policy
-folder_tmux set-option -g remain-on-exit off
+folder_tmux set-option -gw remain-on-exit off
 
 phase=folders-recovery
 write_policy <<< '{}'

@@ -57,6 +57,7 @@ ATTEMPT = re.compile(r"[0-9a-f]{12}")
 ATTEMPT_TTL = 15
 DENIAL_WINDOW, DENIALS = 60.0, 32  # audited refusals per caller class and operation per window
 PRINCIPAL = re.compile(r"p-[0-9a-f]{32}")
+CWD_DIGEST = re.compile(r"[0-9a-f]{64}")
 # Protected create: the ordinary node may only ask and report; the owner reviews and approves exact terms.
 ORDINARY = {"create-request": ("request", "terms"), "create-status": ("request",), "create-report": ("request", "stage")}
 OWNER = {"review": ("code",), "approve": ("code", "terms"), "reconcile": ("code",), "reject": ("code",)}
@@ -1101,7 +1102,7 @@ class LaunchAttempts:
             return {"result": result} if logged == "suppressed" else reply, None
         return self.channels.dispatch.writer.submit(record)
 
-    def open(self, wolt, session, attempt, conversation=None):
+    def open(self, wolt, session, attempt, conversation=None, cwd_digest=None):
         with self.lock:
             now = time.monotonic()
             self.pending = {key: value for key, value in self.pending.items() if value[2] > now}
@@ -1127,7 +1128,7 @@ class LaunchAttempts:
                 return reply
             deadline = now + ATTEMPT_TTL
             self.seen[selector] = deadline
-            self.pending[session] = principal, attempt, deadline, conversation, wolt
+            self.pending[session] = principal, attempt, deadline, conversation, wolt, cwd_digest
             return reply
 
     def redeem(self, session, attempt, *, managed=False):
@@ -1136,13 +1137,13 @@ class LaunchAttempts:
             if not current or current[1] != attempt:
                 return self.decision("host-admin", "launch-redeem", "denied"), None
             del self.pending[session]
-            principal, _, expires, conversation, wolt = current
+            principal, _, expires, conversation, wolt, cwd_digest = current
             if expires <= time.monotonic():
                 return self.decision("host-admin", "launch-redeem", "denied", principal), None
             if managed:
                 with self.authz.lock:
                     name_matches = self.authz.names.get(wolt) == principal
-                if not name_matches or conversation is None:
+                if not name_matches or conversation is None or cwd_digest is None:
                     return self.decision("host-admin", "launch-redeem", "denied", principal), None
             try:
                 issuer, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -1155,7 +1156,7 @@ class LaunchAttempts:
                     if conversation is not None:
                         result = {**result, "principal": principal, "conversation": conversation}
                     if managed:
-                        result["wolt"] = wolt
+                        result.update(wolt=wolt, cwd_digest=cwd_digest)
                     return result, worker
             except BaseException:
                 worker.close()
@@ -1299,10 +1300,15 @@ class Broker:
                 if not isinstance(conversation, str) or not CHECKS["conversation"].fullmatch(conversation):
                     return self.launch_attempts.decision("node", op, "invalid")
                 fields += ("conversation",)
+            cwd_digest = request.get("cwd_digest")
+            if "cwd_digest" in request:
+                if conversation is None or not isinstance(cwd_digest, str) or not CWD_DIGEST.fullmatch(cwd_digest):
+                    return self.launch_attempts.decision("node", op, "invalid")
+                fields += ("cwd_digest",)
             selector = self.launch_selector(request, *fields)
             wolt = request.get("wolt")
             if selector and isinstance(wolt, str) and NAME.fullmatch(wolt):
-                return self.launch_attempts.open(wolt, *selector, conversation=conversation)
+                return self.launch_attempts.open(wolt, *selector, conversation=conversation, cwd_digest=cwd_digest)
         elif op == "launch-cancel":
             proof = request.get("proof") is True
             selector = self.launch_selector(request, *(("proof",) if proof else ()))

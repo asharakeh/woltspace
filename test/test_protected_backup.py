@@ -591,3 +591,90 @@ def test_workspace_writer_needs_selected_enrolled_ids_separate_store_and_stopped
     with data_lock(p["wolts"], exclusive=False), pytest.raises(BlockingIOError):
         write()
     assert not list(p["output"].iterdir())
+
+
+def test_format_two_stages_privately_and_refuses_promotion(workspace_source, pair_paths, fake_age, monkeypatch):
+    from pathlib import Path
+
+    p = pair_paths
+    _, work, write = workspace_source
+    note = work / "note"
+    note.write_bytes(b"verified note")
+    note.chmod(0o501)
+    (work / "directory").mkdir(mode=0o550)
+    (work / "a-link").symlink_to("directory/../note")
+    archive, digest = write()
+    normal = p["output"] / backup.archive_name("workspace", encrypted=True)
+    logical_worker = (12341, 12342)
+    monkeypatch.setattr(protected, "WORKER", logical_worker)  # prove the reader uses local roles
+    events = []
+    stage_root = p["new-policy"] / protected.STAGE / protected.WORKSPACE_STAGE
+    symlink = Path.symlink_to
+
+    def fchown(fd, uid, gid):
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        events.append((path.name, (uid, gid)))
+
+    def chown(path, uid, gid, **kwargs):
+        if stage_root in Path(path).parents:
+            events.append((Path(path).name, (uid, gid)))
+
+    def last_link(path, target, **kwargs):
+        if stage_root in path.parents:
+            assert (path.parent / "note").is_file() and (path.parent / "directory").is_dir()
+            assert not path.exists()
+        return symlink(path, target, **kwargs)
+
+    monkeypatch.setattr(os, "fchown", fchown)
+    monkeypatch.setattr(os, "chown", chown)
+    monkeypatch.setattr(Path, "symlink_to", last_link)
+    with stage(p, normal, archive, digest) as result:
+        assert result.pair_id == "workspace" and not result.promoting
+        assert result.workspaces == stage_root / "workspaces"
+        private = result.workspaces / work.parent.name / "w"
+        assert stage_root.stat().st_mode & 0o777 == 0o700
+        assert (private / "note").stat().st_mode & 0o777 == 0o501
+        assert (private / "directory").stat().st_mode & 0o777 == 0o550
+        assert (private / "a-link").readlink() == Path("directory/../note")
+        assert (private / "a-link").read_bytes() == b"verified note"
+        assert ("note", logical_worker) in events and ("a-link", logical_worker) in events
+        assert ("workspaces", protected.SERVICE) in events
+        assert not (result.registry.parent / "action.key").exists()
+        assert not (p["new-folders"] / "workspaces").exists() and not p["new-normal"].exists()
+    empty_targets(p)
+
+    with pytest.raises(ValueError, match="promotion"):
+        protected.restore_pair(p["data"], p["new-policy"], p["new-folders"], p["new-normal"],
+                               normal, archive, digest, FAKE_KEY, pytest.fail)
+    empty_targets(p)
+
+
+@pytest.mark.parametrize("damage", ["payload", "format", "implicit-legacy"])
+def test_bad_format_two_pair_leaves_no_private_stage(workspace_source, pair_paths, fake_age, monkeypatch, damage):
+    p = pair_paths
+    _, work, write = workspace_source
+    (work / "note").write_bytes(b"content")
+    (work / "link").symlink_to("note")
+    archive, _ = write()
+    normal = p["output"] / backup.archive_name("workspace", encrypted=True)
+    changed = p["output"] / "changed.age"
+    with backup._decrypted(archive, FAKE_KEY) as source, tarfile.open(fileobj=source, mode="r|gz") as old:
+        with backup.sealed_file(changed, backup._encryption()) as sink, tarfile.open(fileobj=sink, mode="w|gz") as tar:
+            for member in old:
+                payload = old.extractfile(member).read() if member.isfile() else None
+                if damage == "payload" and member.name.endswith("/w/note"):
+                    payload = b"changed"
+                if member.name == protected.MANIFEST:
+                    manifest = json.loads(payload)
+                    if damage == "format":
+                        manifest["format"] = 2.0
+                    elif damage == "implicit-legacy":
+                        del manifest["format"]
+                    payload = json.dumps(manifest).encode()
+                    member.size = len(payload)
+                tar.addfile(member, io.BytesIO(payload) if payload is not None else None)
+    monkeypatch.setattr(protected, "_stage_workspace", lambda *args: pytest.fail("unverified workspace reached staging"))
+    with pytest.raises(ValueError):
+        with stage(p, normal, changed, protected._digest(changed)):
+            pytest.fail("bad archive reached the staged interface")
+    empty_targets(p)

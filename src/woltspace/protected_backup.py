@@ -26,6 +26,7 @@ MANIFEST = "protected-manifest.json"
 REGISTRY = "registry.db"
 FOLDERS = "folders"
 STAGE = ".protected-restore"
+WORKSPACE_STAGE = "workspace-stage"
 
 
 @dataclass
@@ -36,6 +37,7 @@ class StagedPair:
     folders: Path
     ordinary_stage: Path
     promoting: bool = False
+    workspaces: Path | None = None
 
 
 def _owner(info):
@@ -321,14 +323,17 @@ def _verify_normal(path, identity, pair, scratch):
             raise ValueError("normal archive is incompatible with the pair")
 
 
-def _restore_protected(archive, identity, policy_stage, folder_stage):
-    with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
-        members = list(tar)
+def _manifest_header(member):
+    if (member.type != tarfile.REGTYPE or member.sparse or member.mode != 0o600
+            or (member.uid, member.gid) != (0, 0)):
+        raise ValueError("invalid protected manifest member")
+
+
+def _protected_members(members, policy_stage):
     backup.audit_members(members, policy_stage)
     for member in members:
         if member.name == MANIFEST:
-            if member.type != tarfile.REGTYPE or member.sparse or member.mode != 0o600 or (member.uid, member.gid) != (0, 0):
-                raise ValueError("invalid protected manifest member")
+            _manifest_header(member)
         else:
             _member(member)
     names = {member.name: member for member in members}
@@ -337,9 +342,38 @@ def _restore_protected(archive, identity, policy_stage, folder_stage):
         for member in members for parent in PurePosixPath(member.name).parents if parent != PurePosixPath(".")
     ):
         raise ValueError("incomplete protected archive layout")
+    return names
 
-    def destination(name):
-        return folder_stage if PurePosixPath(name).parts[0] == FOLDERS else policy_stage
+
+def _destination(name, policy_stage, folder_stage):
+    return folder_stage if PurePosixPath(name).parts[0] == FOLDERS else policy_stage
+
+
+def _extract_legacy_tree(tar, members, policy_stage, folder_stage):
+    directories = []
+    for member in members:
+        parent = _destination(member.name, policy_stage, folder_stage)
+        tar.extract(member, path=parent, set_attrs=not member.isdir(),
+                    numeric_owner=True, filter="fully_trusted")
+        if member.isdir():
+            directories.append((member, str(parent / member.name)))
+    for member, path in reversed(directories):
+        tar.chown(member, path, numeric_owner=True)
+        tar.chmod(member, path)
+        tar.utime(member, path)
+
+
+def _validate_protected_manifest(manifest, names, policy_stage, folder_stage, *, fields):
+    files = {name: _digest(_destination(name, policy_stage, folder_stage) / name)
+             for name, member in names.items() if member.isfile() and name != MANIFEST}
+    if (not isinstance(manifest, dict) or set(manifest) != fields
+            or not isinstance(manifest["pair"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", manifest["pair"])
+            or manifest["files"] != files or manifest["schema"] != _registry(policy_stage / REGISTRY)):
+        raise ValueError("protected archive integrity check failed")
+
+
+def _restore_legacy_protected(archive, identity, policy_stage, folder_stage, members):
+    names = _protected_members(members, policy_stage)
 
     def audited(tar):
         for member, expected in zip(backup._same_members(tar, members), members, strict=True):
@@ -348,25 +382,93 @@ def _restore_protected(archive, identity, policy_stage, folder_stage):
             yield member
 
     with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
-        directories = []
-        for member in audited(tar):
-            parent = destination(member.name)
-            tar.extract(member, path=parent, set_attrs=not member.isdir(),
-                        numeric_owner=True, filter="fully_trusted")
-            if member.isdir():
-                directories.append((member, str(parent / member.name)))
-        for member, path in reversed(directories):
-            tar.chown(member, path, numeric_owner=True)
-            tar.chmod(member, path)
-            tar.utime(member, path)
+        _extract_legacy_tree(tar, audited(tar), policy_stage, folder_stage)
     manifest = json.loads((policy_stage / MANIFEST).read_text(), object_pairs_hook=dummy_broker._unique)
-    files = {name: _digest(destination(name) / name)
-             for name, member in names.items() if member.isfile() and name != MANIFEST}
-    if (not isinstance(manifest, dict) or set(manifest) != {"pair", "schema", "normal_sha256", "files"}
-            or not isinstance(manifest["pair"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", manifest["pair"])
-            or manifest["files"] != files or manifest["schema"] != _registry(policy_stage / REGISTRY)):
-        raise ValueError("protected archive integrity check failed")
+    _validate_protected_manifest(manifest, names, policy_stage, folder_stage,
+                                 fields={"pair", "schema", "normal_sha256", "files"})
     return manifest
+
+
+def _stage_workspace(tar, members, plan, stage):
+    stage.mkdir(mode=0o700)
+    members_by_name = {member.name: member for member in members}
+    roles = {"service": SERVICE, "worker": WORKER}
+    directories = []
+    for entry in plan:
+        path = stage / entry.path
+        if entry.kind == "directory":
+            path.mkdir(mode=0o700)
+            directories.append((path, entry))
+        elif entry.kind == "file":
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as out, tar.extractfile(members_by_name[entry.path]) as stream:
+                shutil.copyfileobj(stream, out)
+                os.fchown(out.fileno(), *roles[entry.role])
+                os.fchmod(out.fileno(), entry.mode)
+    for entry in plan:
+        if entry.kind == "link":
+            path = stage / entry.path
+            path.symlink_to(entry.value)
+            os.chown(path, *roles[entry.role], follow_symlinks=False)
+    for path, entry in reversed(directories):
+        os.chown(path, *roles[entry.role])
+        path.chmod(entry.mode)
+
+
+def _read_manifest(tar, member):
+    _manifest_header(member)
+    with tar.extractfile(member) as stream:
+        return json.load(stream, object_pairs_hook=dummy_broker._unique)
+
+
+def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, dispatch_manifest):
+    # Decrypt into an unnamed root-private file. Every v2 header and payload
+    # check and both staging passes use this one authenticated byte stream.
+    with tempfile.TemporaryFile(dir=policy_stage) as plain:
+        with backup._decrypted(archive, identity) as source:
+            shutil.copyfileobj(source, plain)
+        plain.seek(0)
+        with tarfile.open(fileobj=plain, mode="r:gz") as tar:
+            legacy, workspaces = [], []
+            for member in tar:
+                if member.name == workspace_archive.ROOT or member.name.startswith(workspace_archive.ROOT + "/"):
+                    workspaces.append(member)
+                else:
+                    legacy.append(member)
+            names = _protected_members(legacy, policy_stage)
+            manifest = _read_manifest(tar, names[MANIFEST])
+            fields = {"pair", "schema", "normal_sha256", "files", "format", "workspaces"}
+            if (manifest != dispatch_manifest or set(manifest) != fields
+                    or type(manifest["format"]) is not int or manifest["format"] != 2
+                    or type(manifest["schema"]) is not int or not isinstance(manifest["workspaces"], list)):
+                raise ValueError("invalid protected workspace manifest")
+            _extract_legacy_tree(tar, legacy, policy_stage, folder_stage)
+            _validate_protected_manifest(manifest, names, policy_stage, folder_stage, fields=fields)
+            registry = policy_stage / REGISTRY
+            with closing(sqlite3.connect(registry.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                principals = {pid for (pid,) in db.execute(
+                    "SELECT id FROM principals WHERE retired = 0 AND name IS NOT NULL"
+                )}
+            plan = workspace_archive.validate_workspace_members(
+                workspaces, manifest["workspaces"], principals, tar.extractfile)
+            if not any(entry.role == "worker" for entry in plan):
+                raise ValueError("protected workspace archive has no workspace")
+            _stage_workspace(tar, workspaces, plan, policy_stage / WORKSPACE_STAGE)
+            return manifest
+
+
+def _restore_protected(archive, identity, policy_stage, folder_stage):
+    with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
+        members, manifest = [], None
+        for member in tar:
+            members.append(member)
+            if member.name == MANIFEST:
+                manifest = _read_manifest(tar, member)
+    if isinstance(manifest, dict) and "format" in manifest:
+        if type(manifest["format"]) is not int or manifest["format"] != 2:
+            raise ValueError("unsupported protected archive format")
+        return _restore_workspace_protected(archive, identity, policy_stage, folder_stage, manifest)
+    return _restore_legacy_protected(archive, identity, policy_stage, folder_stage, members)
 
 
 def _sync_directory(path):
@@ -424,7 +526,9 @@ def stage_restore(data_root, policy, folders, normal_target, normal, protected, 
             pair = manifest["pair"]
             _verify_normal(normal_copy, identity, pair, data_stage)
             staged = StagedPair(pair, normal_copy, policy_stage / REGISTRY, folder_stage / FOLDERS,
-                                data_stage / "ordinary")
+                                data_stage / "ordinary",
+                                workspaces=(policy_stage / WORKSPACE_STAGE / workspace_archive.ROOT
+                                            if manifest.get("format") == 2 else None))
             yield staged
         finally:
             if staged is None or not staged.promoting:
@@ -437,6 +541,8 @@ def restore_pair(data_root, policy, folders, normal_target, normal, protected,
     """Install a verified pair in unused volumes; remove the broker gate last."""
     with stage_restore(data_root, policy, folders, normal_target, normal, protected,
                        expected_sha256, identity) as staged:
+        if staged.workspaces is not None:
+            raise ValueError("protected workspace promotion is not enabled")
         normal_restore(staged.normal_archive, to=staged.ordinary_stage, identity=identity,
                        rebase_to=normal_target / backup.ARCHIVE_ROOT)
         if os.path.lexists(staged.folders / STAGE):

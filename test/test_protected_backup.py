@@ -420,3 +420,29 @@ def test_executable_checks_mounts_and_delivers_restore_identity_only_as_input(
     assert received[0][0:4] == (p["data"], p["new-policy"], p["new-folders"], p["new-normal"])
     assert received[0][-2] == FAKE_KEY
     assert json.loads(capsys.readouterr().out) == {"pair": "one"}
+
+
+def test_offline_backup_locks_containing_volume_and_nested_lodge_root(pair_paths, fake_age):
+    from woltspace.lodge_storage import data_lock
+
+    p = pair_paths
+    volume = p["data"]
+    active = volume / "ready/wolts"
+    active.mkdir(parents=True)
+    (active / "nested-note.txt").write_text("only the selected lodge root")
+    tag = "nested"
+    for path in (volume, active):
+        with data_lock(path, exclusive=False), pytest.raises(BlockingIOError):
+            protected.backup_pair(volume, p["policy"], p["folders"], p["output"], tag,
+                                  pytest.fail, wolts_dir=active)
+
+    def snapshot(pair):
+        for path in (volume, active):
+            with pytest.raises(BlockingIOError):
+                with data_lock(path, exclusive=False):
+                    pytest.fail("backup released one of the exclusive leases")
+        return backup.create_backup(active, out_dir=p["output"], tag=pair).archive
+
+    protected.backup_pair(volume, p["policy"], p["folders"], p["output"], tag, snapshot, wolts_dir=active)
+    with data_lock(active, exclusive=False), data_lock(volume, exclusive=False):
+        pass

@@ -1,6 +1,6 @@
 """Offline protected archive preparation. The volume owner controls final admission."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 import hashlib
 import io
@@ -50,11 +50,16 @@ def _directory(path, owners, mode=None):
 
 
 @contextmanager
-def offline_lock(data_root):
+def offline_lock(data_root, *, wolts_dir=None):
     """The trusted caller must verify that every container using these volumes stopped."""
     if os.geteuid() != ROOT[0]:
         raise PermissionError("protected backup requires root")
-    with data_lock(data_root, exclusive=True):
+    with ExitStack() as stack:
+        stack.enter_context(data_lock(data_root, exclusive=True))
+        if wolts_dir is not None and wolts_dir != data_root:
+            if data_root not in wolts_dir.parents:
+                raise ValueError("writable lodge root must be inside the data volume")
+            stack.enter_context(data_lock(wolts_dir, exclusive=True))
         yield
 
 
@@ -136,11 +141,11 @@ class HashingReader:
         return data
 
 
-def backup_pair(data_root, policy, folders, output, pair_id, normal_backup):
+def backup_pair(data_root, policy, folders, output, pair_id, normal_backup, *, wolts_dir=None):
     """Snapshot under the shared lease after the owner proves the lodge stopped."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pair_id):
         raise ValueError("invalid backup pair ID")
-    with offline_lock(data_root):
+    with offline_lock(data_root, wolts_dir=wolts_dir):
         _directory(policy, {SERVICE}, 0o700)
         _directory(output, {ROOT}, 0o700)
         _directory(folders, {SERVICE}, 0o700)
@@ -410,6 +415,7 @@ def main(argv=None):
     create = commands.add_parser("backup")
     create.add_argument("--output", required=True, type=Path)
     create.add_argument("--pair", required=True)
+    create.add_argument("--wolts", type=Path, help="active lodge root inside the data mount")
     load = commands.add_parser("restore")
     load.add_argument("--to", required=True, type=Path)
     load.add_argument("--normal", required=True, type=Path)
@@ -426,8 +432,10 @@ def main(argv=None):
         data, policy, folders = mounts
         node = pwd.getpwnam("node")
         if args.operation == "backup":
-            archive, digest = backup_pair(data, policy, folders, args.output.resolve(strict=True),
-                                          args.pair, lambda tag: _node_backup(data, args.output, tag, node))
+            active = args.wolts.resolve(strict=True) if args.wolts is not None else data
+            output = args.output.resolve(strict=True)
+            archive, digest = backup_pair(data, policy, folders, output, args.pair,
+                                          lambda tag: _node_backup(active, output, tag, node), wolts_dir=active)
             print(json.dumps({"pair": args.pair, "protected": archive.name, "sha256": digest}))
         else:
             identity = sys.stdin.buffer.read(65537)

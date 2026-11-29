@@ -605,19 +605,22 @@ def run_node_phase() -> int:
 
 
 def main() -> int:
-    from .lodge_storage import data_lock
+    from .lodge_storage import startup_data_locks
 
     warn_legacy_once()
     wolts_dir = _container_data_root()
+    volume = Path(DEFAULT_WOLTS_DIR).resolve()
+    root = os.getuid() == 0
     with ExitStack() as stack:
         try:
-            fd = stack.enter_context(data_lock(wolts_dir, exclusive=False))
+            leases = stack.enter_context(startup_data_locks(volume, wolts_dir, prepare=not root))
         except BlockingIOError:
             print("Lodge data is locked for offline recovery.", file=sys.stderr)
             return 1
         os.environ.update(export_both({"WOLTSPACE_WOLTS_DIR": str(wolts_dir)}))
-        if os.getuid() != 0:
+        if not root:
             return run_node_phase()
         if os.environ.get("WOLTSPACE_FEATURE_ISOLATION", "false") == "false":
-            os.set_inheritable(fd, True)  # the ordinary gosu exec keeps the lease
+            for fd in leases:
+                os.set_inheritable(fd, True)  # the ordinary gosu exec keeps the leases
         return run_root_phase()

@@ -488,6 +488,7 @@ def test_direct_node_and_root_use_the_same_data_lease(tmp_path, monkeypatch, uid
     from woltspace.lodge_storage import data_lock
 
     monkeypatch.setattr(boot.os, "getuid", lambda: uid)
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
     monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(tmp_path))
     monkeypatch.setenv("WOLTS_DIR", str(tmp_path))
     monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "false")
@@ -538,3 +539,55 @@ with data_lock(sys.argv[1], exclusive=False) as fd:
         child.communicate(timeout=5)
     with data_lock(tmp_path, exclusive=True):
         pass
+
+
+@pytest.mark.parametrize("uid", [0, 1000])
+def test_restored_data_root_cannot_start_under_either_offline_lease(tmp_path, monkeypatch, uid):
+    from woltspace.lodge_storage import data_lock
+
+    volume = tmp_path / "volume"
+    active = volume / "ready/wolts"
+    active.mkdir(parents=True)
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(volume))
+    monkeypatch.setattr(boot.os, "getuid", lambda: uid)
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(active))
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "false")
+
+    def admitted():
+        for path in (volume, active):
+            with pytest.raises(BlockingIOError):
+                with data_lock(path, exclusive=True):
+                    pytest.fail("admission left the writable volume or root unlocked")
+        return 7
+
+    monkeypatch.setattr(boot, "run_root_phase", admitted)
+    monkeypatch.setattr(boot, "run_node_phase", admitted)
+    for path in (volume, active):
+        with data_lock(path, exclusive=True):
+            assert boot.main() == 1
+    assert boot.main() == 7
+
+
+def test_missing_override_is_created_by_node_under_the_volume_lease(tmp_path, monkeypatch):
+    from woltspace.lodge_storage import data_lock
+
+    active = tmp_path / "new/wolts"
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(active))
+    uid = 0
+    monkeypatch.setattr(boot.os, "getuid", lambda: uid)
+    monkeypatch.setattr(boot, "run_root_phase", lambda: 7)
+    assert boot.main() == 7
+    assert not active.exists()
+
+    def admitted():
+        assert active.is_dir()
+        for path in (tmp_path, active):
+            with pytest.raises(BlockingIOError):
+                with data_lock(path, exclusive=True):
+                    pytest.fail("new writable root was initialized without both leases")
+        return 9
+
+    uid = 1000
+    monkeypatch.setattr(boot, "run_node_phase", admitted)
+    assert boot.main() == 9

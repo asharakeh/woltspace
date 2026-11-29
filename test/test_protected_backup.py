@@ -511,7 +511,8 @@ def test_internal_writer_emits_format_two_and_existing_writer_stays_legacy(works
                 assert set(json.load(tar.extractfile(member))) == {"pair", "schema", "normal_sha256", "files"}
 
 
-@pytest.mark.parametrize("damage", ["link-escape", "hardlink", "fifo", "xattr", "mode", "mount", "owner", "source-change"])
+@pytest.mark.parametrize("damage", ["link-escape", "hardlink", "fifo", "xattr", "directory-xattr", "link-xattr",
+                                         "mode", "mount", "owner", "source-change"])
 def test_workspace_writer_refuses_unsupported_or_changed_members(workspace_source, pair_paths, fake_age, monkeypatch, damage):
     store, work, write = workspace_source
     payload = work / "plain"
@@ -524,6 +525,30 @@ def test_workspace_writer_refuses_unsupported_or_changed_members(workspace_sourc
         os.mkfifo(work / "pipe")
     elif damage == "xattr":
         os.setxattr(payload, "user.fixture", b"metadata")
+    elif damage == "directory-xattr":
+        import errno
+
+        directory = work / "directory"
+        directory.mkdir()
+        try:
+            os.setxattr(directory, "user.fixture", b"directory metadata")
+        except OSError as error:
+            if error.errno == errno.EOPNOTSUPP:
+                pytest.skip("test filesystem does not support user directory xattrs")
+            raise
+    elif damage == "link-xattr":
+        from pathlib import Path
+
+        (work / "alias").symlink_to("plain")  # otherwise admissible
+        listxattr = os.listxattr
+
+        def link_xattr(path, *, follow_symlinks=True):
+            if isinstance(path, str) and Path(path).name == "alias":
+                assert not follow_symlinks and Path(path).is_symlink()
+                return ["trusted.fixture"]
+            return listxattr(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "listxattr", link_xattr)
     elif damage == "mode":
         payload.chmod(0o4700)
     elif damage == "mount":

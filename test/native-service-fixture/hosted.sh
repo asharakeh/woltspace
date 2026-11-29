@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Exact native service setup and removal on a fresh disposable systemd VM.
+set -Eeuo pipefail
+
+if [[ ${GITHUB_ACTIONS:-} != true || $(cat /proc/1/comm) != systemd || $(id -un) != runner ]]; then
+    echo "This fixture requires a disposable hosted systemd runner."
+    exit 1
+fi
+
+unit=woltspace-isolation.service
+config=/etc/woltspace
+install_root=/opt/woltspace
+python=$install_root/bin/python
+bootstrap=$config/native-bootstrap.py
+phase=preflight line=0 files=0 fixture= occupant=
+run() { sudo -n env -i PATH=/usr/bin:/bin LANG=C.UTF-8 "$@"; }
+control() { run /usr/bin/systemctl "$@"; }
+product() { run /usr/bin/python3 -IBS "$bootstrap" "$@"; }
+
+owned_roots=("$config" "$install_root" /var/lib/woltspace-node /var/lib/woltspace-secrets
+    /var/lib/woltspace-private-folders /var/lib/woltspace-workspaces /var/lib/woltspace-broker
+    /run/woltspace-shared /run/woltspace-broker /run/woltspace-engine)
+owned_files=(/run/woltspace-launch.sock "/etc/systemd/system/$unit"
+    /etc/sysusers.d/woltspace-isolation.conf /etc/tmpfiles.d/woltspace-isolation.conf)
+for path in "${owned_roots[@]}" "${owned_files[@]}"; do
+    [[ ! -e $path && ! -L $path ]]
+done
+for name in woltspace-node woltspace-broker woltspace-worker woltspace-owner-bridge; do
+    if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then exit 1; fi
+done
+
+cleanup() {
+    local status=$? path name
+    trap - EXIT
+    set +e
+    if [[ -n $occupant ]]; then
+        kill "$occupant" 2>/dev/null
+        wait "$occupant" 2>/dev/null
+    fi
+    if (( files )); then
+        control stop "$unit" >/dev/null 2>&1
+        if control is-active --quiet "$unit"; then
+            echo '::error::native-service phase=cleanup-active'
+            exit 1
+        fi
+        control disable "$unit" >/dev/null 2>&1
+        run rm -f -- "${owned_files[@]}"
+        run rm -rf -- "${owned_roots[@]}"
+        control daemon-reload
+        for name in woltspace-node woltspace-broker woltspace-worker woltspace-owner-bridge; do
+            if getent passwd "$name" >/dev/null; then run userdel "$name"; fi
+            if getent group "$name" >/dev/null; then run groupdel "$name"; fi
+            if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then status=1; fi
+        done
+        for path in "${owned_roots[@]}" "${owned_files[@]}"; do
+            if [[ -e $path || -L $path ]]; then status=1; fi
+        done
+    fi
+    if [[ -n $fixture ]]; then
+        run rm -rf -- "$fixture"
+        if [[ -e $fixture || -L $fixture ]]; then status=1; fi
+    fi
+    if (( status )); then
+        printf '::error::native-service phase=%s line=%s\n' "$phase" "$line"
+    else
+        echo 'PASS native service fixture cleanup'
+    fi
+    exit "$status"
+}
+trap 'line=$LINENO' ERR
+trap cleanup EXIT
+trap 'line=$LINENO; exit 1' INT TERM
+
+phase=python
+fixture=$(run mktemp -d /var/lib/native-service-fixture.XXXXXX)
+run chmod 0755 "$fixture"
+run install -d -m 0755 -o runner "$fixture/build"
+/usr/bin/python3 -m venv "$fixture/build/venv"
+"$fixture/build/venv/bin/python" -m pip --disable-pip-version-check wheel --wheel-dir "$fixture/build/wheels" .
+files=1
+run /usr/bin/python3 -m venv "$install_root"
+run "$python" -IB -m pip --disable-pip-version-check install --no-index --find-links "$fixture/build/wheels" woltspace
+
+phase=enrollment
+run install -d -m 0755 "$config" "$fixture/lodge" "$fixture/lodge/wolts" "$fixture/lodge/shared"
+run install -m 0644 src/woltspace/native_bootstrap.py "$bootstrap"
+run /usr/bin/python3 -IB - "$fixture/lodge" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+shared = root / "shared"
+info = shared.stat()
+config = {
+    "schema": 1, "lodge_id": "2" * 32, "operator": "runner", "data_root": str(root),
+    "managed_prefix": str(root / "wolts"), "cover": str(root),
+    "workspaces": "/var/lib/woltspace-workspaces", "communal": str(shared),
+    "communal_identity": [info.st_dev, info.st_ino, info.st_uid, info.st_gid],
+    "communal_read_only": True, "owner_port": 882,
+}
+os.umask(0o077)
+Path("/etc/woltspace/isolation.json").write_text(json.dumps(config), encoding="utf-8")
+Path("/etc/woltspace/stock-fixture").write_text("stock-fixture\n", encoding="utf-8")
+PY
+
+phase=unsafe-package
+unsafe=$install_root/lib/writable-fixture.pth
+run install -m 0664 /dev/null "$unsafe"
+if product setup; then false; fi
+[[ ! -e /etc/systemd/system/$unit && ! -e /run/woltspace-launch.sock ]]
+run rm -- "$unsafe"
+echo 'PASS group-writable installed Python tree refuses before service setup'
+
+phase=disabled
+product setup
+control is-enabled --quiet "$unit"
+control start "$unit"
+if control is-active --quiet "$unit"; then false; fi
+[[ ! -e /run/woltspace-launch.sock && ! -e /var/lib/woltspace-secrets/registry.db ]]
+echo 'PASS one-time setup stays off without the isolation flag'
+
+phase=ready
+run chown woltspace-node:woltspace-node "$fixture/lodge/wolts"
+run chmod 0700 "$fixture/lodge/wolts"
+printf 'WOLTSPACE_FEATURE_ISOLATION=true\n' | run install -m 0600 /dev/stdin "$config/isolation-mode"
+current_instance() {
+    curl -fsS --max-time 3 http://127.0.0.1:7777/health | python3 -IB -c '
+import json, sys
+health = json.load(sys.stdin)
+assert health["ok"] is True and health["wolts_dir"] == sys.argv[1]
+assert health["pid"] > 1 and len(health["instance_id"]) == 32
+print(health["instance_id"])
+' "$fixture/lodge/wolts"
+}
+control start "$unit"
+control is-active --quiet "$unit"
+first=$(current_instance)
+[[ -S /run/woltspace-launch.sock && -S /run/woltspace-broker/admin.sock ]]
+control restart "$unit"
+control is-active --quiet "$unit"
+second=$(current_instance)
+[[ $first != "$second" ]]
+echo 'PASS service start and restart wait for their control plane'
+
+phase=busy
+control stop "$unit"
+[[ ! -e /run/woltspace-launch.sock && ! -e /run/woltspace-broker/admin.sock ]]
+python3 -IB - "$fixture/build/listening" <<'PY' &
+import socket
+import sys
+import time
+from pathlib import Path
+
+with socket.socket() as listener:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 7777))
+    listener.listen()
+    Path(sys.argv[1]).touch()
+    time.sleep(90)
+PY
+occupant=$!
+for _ in {1..50}; do
+    if [[ -e $fixture/build/listening ]]; then break; fi
+    kill -0 "$occupant"
+    sleep .1
+done
+[[ -e $fixture/build/listening ]]
+if control start "$unit"; then false; fi
+control stop "$unit"
+[[ ! -e /run/woltspace-launch.sock && ! -e /run/woltspace-broker/admin.sock ]]
+echo 'PASS occupied API port refuses readiness and cleans up'
+
+phase=uninstall
+product uninstall
+[[ ! -e /etc/systemd/system/$unit ]]
+[[ -d /var/lib/woltspace-secrets && -d /var/lib/woltspace-workspaces ]]
+run test -s /var/lib/woltspace-secrets/registry.db
+echo 'PASS setup removal keeps protected storage'

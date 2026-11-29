@@ -59,9 +59,9 @@ SECCOMP = [(0x20, 0, 0, 4), (0x15, 0, 14, 0xC000003E), (0x20, 0, 0, 0),
            (0x06, 0, 0, 0x7FFF0000), (0x06, 0, 0, 0x00050000 | errno.EPERM)]
 
 
-def fence(own, port, reads=(), writes=(), folders=()):
+def fence(own, port, reads=(), writes=(), folders=(), *, writable=()):
     """Own dir read/write (no exec), system and `reads` read/exec, `writes` write only,
-    `folders` directory and file read only, TCP to `port` only."""
+    `folders` directory and file read only, `writable` own workspace trees, TCP to `port` only."""
     version = abi()
     assert version >= 6, "landlock abi below 6"
     rights = (1 << 16) - 1
@@ -75,6 +75,7 @@ def fence(own, port, reads=(), writes=(), folders=()):
         grants += [(Path(p), READ) for p in reads]
         grants += [(Path(p), FOLDER) for p in folders]
         grants += [(Path(p), WRITE) for p in writes]  # files only: the launch's own notice request pipe
+        grants += [(Path(p), rights) for p in writable]
         for path, access in grants:
             if not path.is_dir():
                 access &= FILE_ONLY

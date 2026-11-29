@@ -15,8 +15,8 @@ import threading
 import time
 from types import SimpleNamespace
 
-from . import dummy_broker, protected_launcher as launcher, protected_chat, protected_pane
-from .broker_startup import protected
+from . import dummy_broker, native_workspace, protected_launcher as launcher, protected_chat, protected_pane
+from .broker_startup import SERVICE, protected
 
 NOTICE_WORDS = ("ok", "denied", "unavailable", "unknown")  # anything else the helper sees is "refused"
 NEWNET = 0x40000000
@@ -173,7 +173,7 @@ def retire(finished, bound, relay, action, pipes):
     remove_endpoint(action, pipes)
 
 
-def serve(fd, state, principal, *, native=False):
+def serve(fd, state, principal, *, native=None):
     for name in ("codex", "codex-code-mode-host", "worker.py", "lane.py", "fence.py"):
         protected(launcher.STOCK / name)
     sys.dont_write_bytecode = True
@@ -202,7 +202,14 @@ def serve(fd, state, principal, *, native=False):
         env[name] = str(state / "home")
     control, home = state / "control", state / "home"
     pilot = launcher.stock_profile() == launcher.PILOT_PROFILE
-    worker.ROOT, worker.WORKDIR = control, home / "workspace" if pilot else home
+    workdir = home / "workspace" if pilot else home
+    managed_view = None
+    if native is not None:
+        host, wolt, cwd_digest = native
+        workdir = launcher.managed_cwd(host.managed_prefix, wolt, cwd_digest)
+        communal = native_workspace.CommunalRoot(host.communal, host.communal_identity, host.communal_read_only)
+        managed_view = host, wolt, communal
+    worker.ROOT, worker.WORKDIR = control, workdir
     marker = worker.new_pilot_marker() if pilot else None
     with socket.socket(fileno=fd) as channel, HTTPServer(("127.0.0.1", 0), worker.Endpoint) as endpoint:
         channel.settimeout(2)
@@ -246,6 +253,12 @@ enabled = false
                         os.dup2(engine_in[0], 0)
                         os.dup2(engine_out[1], 1)
                         os.dup2(null.fileno(), 2)
+                        if managed_view is not None:
+                            host, wolt, communal = managed_view
+                            native_workspace.enter_managed(
+                                host.workspaces, principal, host.managed_prefix, wolt, workdir, service_uid=SERVICE,
+                                worker_uid=launcher.WORKER_UID, cover=host.cover, shared=communal,
+                            )
                         os.setgroups([])
                         os.setgid(launcher.WORKER_UID)
                         os.setuid(launcher.WORKER_UID)
@@ -259,8 +272,19 @@ enabled = false
                             outgoing.write(incoming.read())
                         os.closerange(3, os.sysconf("SC_OPEN_MAX"))
                         # Codex's own sandbox cannot start under this fence, so it is the only tool sandbox.
-                        fence.fence(home, endpoint.server_port, (launcher.STOCK, action / "reply"),
-                                    (action / "request",))
+                        reads = (launcher.STOCK, action / "reply")
+                        writes = (action / "request",)
+                        if managed_view is None:
+                            fence.fence(home, endpoint.server_port, reads, writes)
+                        else:
+                            communal = managed_view[2]
+                            shared_read = (native_workspace.SHARED_VIEW,) if communal.read_only else ()
+                            shared_write = () if communal.read_only else (native_workspace.SHARED_VIEW,)
+                            os.chdir(workdir)
+                            if Path.cwd() != workdir:
+                                raise ValueError("protected launch refused")
+                            fence.fence(home, endpoint.server_port, (*reads, *shared_read), writes,
+                                        writable=(workdir, *shared_write))
                         binary = str(launcher.STOCK / "codex")
                         os.execve(binary, [binary, "app-server", "--listen", "stdio://"], env)
                     finally:
@@ -365,4 +389,13 @@ def reap(lane):
 
 
 if __name__ == "__main__":
-    sys.exit(serve(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))
+    try:
+        if len(sys.argv) == 4:
+            sys.exit(serve(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))
+        if len(sys.argv) == 7 and sys.argv[4] == "managed":
+            from .native_service_config import load
+
+            sys.exit(serve(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], native=(load(), *sys.argv[5:])))
+    except (OSError, ValueError):
+        sys.exit(1)
+    sys.exit(2)

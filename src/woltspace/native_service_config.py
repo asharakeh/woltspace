@@ -71,7 +71,7 @@ def _decode(data):
         raise _refusal()
     operator, port = value["operator"], value["owner_port"]
     if (not isinstance(operator, str) or not operator.isascii() or not operator.isprintable()
-            or not operator or len(operator) > 64 or type(port) is not int or not 1024 <= port <= 65535):
+            or not operator or len(operator) > 64 or type(port) is not int or not 1 <= port < 1024):
         raise _refusal()
     data_root, prefix, cover, workspaces, communal = (
         _path(value[field]) for field in ("data_root", "managed_prefix", "cover", "workspaces", "communal")

@@ -491,7 +491,7 @@ def _read_manifest(tar, member):
         return json.load(stream, object_pairs_hook=dummy_broker._unique)
 
 
-def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, dispatch_manifest, destination_roles):
+def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, dispatch_manifest, destination_roles, workspace_stage):
     # Decrypt into an unnamed root-private file. Every v2 header and payload
     # check and both staging passes use this one authenticated byte stream.
     with tempfile.TemporaryFile(dir=policy_stage) as plain:
@@ -527,11 +527,11 @@ def _restore_workspace_protected(archive, identity, policy_stage, folder_stage, 
             if plan or destination_roles is None:
                 if not any(entry.role == "worker" for entry in plan):
                     raise ValueError("protected workspace archive has no workspace")
-                _stage_workspace(tar, workspaces, plan, policy_stage / WORKSPACE_STAGE, roles=destination_roles)
+                _stage_workspace(tar, workspaces, plan, workspace_stage, roles=destination_roles)
             return manifest
 
 
-def _restore_protected(archive, identity, policy_stage, folder_stage, *, destination_roles=None):
+def _restore_protected(archive, identity, policy_stage, folder_stage, *, destination_roles=None, workspace_stage=None):
     with backup._decrypted(archive, identity) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
         members, manifest = [], None
         for member in tar:
@@ -542,7 +542,8 @@ def _restore_protected(archive, identity, policy_stage, folder_stage, *, destina
         expected_format = 2 if destination_roles is None else 3
         if type(manifest["format"]) is not int or manifest["format"] != expected_format:
             raise ValueError("unsupported protected archive format for this enrollment")
-        return _restore_workspace_protected(archive, identity, policy_stage, folder_stage, manifest, destination_roles)
+        return _restore_workspace_protected(archive, identity, policy_stage, folder_stage, manifest, destination_roles,
+                                            workspace_stage or policy_stage / WORKSPACE_STAGE)
     if destination_roles is not None:
         raise ValueError("native enrollment requires a role-mapped protected archive")
     return _restore_legacy_protected(archive, identity, policy_stage, folder_stage, members)
@@ -569,9 +570,11 @@ def _sync_tree(root):
 
 @contextmanager
 def stage_restore(data_root, policy, folders, normal_target, normal, protected, expected_sha256, identity, *,
-                  destination_enrollment=None):
+                  destination_enrollment=None, workspace_stage=None, verify_stopped=None):
     """Stage a pair under the exclusive lease using a separately verified destination enrollment."""
     with offline_lock(data_root):
+        if verify_stopped is not None and verify_stopped() is not True:
+            raise ValueError("protected restore requires stopped storage")
         roles = _role_owners(destination_enrollment) if destination_enrollment is not None else None
         _directory(policy, {ROOT}, 0o700)
         _directory(folders, {ROOT, SERVICE if roles is None else roles["service"]}, 0o700)
@@ -599,14 +602,21 @@ def stage_restore(data_root, policy, folders, normal_target, normal, protected, 
                 raise ValueError("protected archive digest mismatch")
             with _archive_input(normal) as source, normal_copy.open("xb") as copy:
                 shutil.copyfileobj(source, copy)
-            manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage, destination_roles=roles)
+            if workspace_stage is not None:
+                workspace_stage.mkdir(mode=0o700)
+                created.append(workspace_stage)
+                workspace_tree = workspace_stage / WORKSPACE_STAGE
+            else:
+                workspace_tree = policy_stage / WORKSPACE_STAGE
+            manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage,
+                                          destination_roles=roles, workspace_stage=workspace_tree)
             if _digest(normal_copy) != manifest["normal_sha256"]:
                 raise ValueError("normal archive digest mismatch")
             pair = manifest["pair"]
             _verify_normal(normal_copy, identity, pair, data_stage)
             staged = StagedPair(pair, normal_copy, policy_stage / REGISTRY, folder_stage / FOLDERS,
                                 data_stage / "ordinary",
-                                workspaces=(policy_stage / WORKSPACE_STAGE / workspace_archive.ROOT
+                                workspaces=(workspace_tree / workspace_archive.ROOT
                                             if manifest.get("workspaces") else None))
             yield staged
         finally:
@@ -662,14 +672,14 @@ def _mount_roots():
 
 def _normal_child(code, arguments, node, identity=None):
     command = [sys.executable, "-I", "-c", code, *map(str, arguments)]
-    return subprocess.run(command, input=identity, check=True, user=node.pw_uid,
-                          group=node.pw_gid, extra_groups=[], capture_output=True)
+    return subprocess.run(command, input=identity, check=True, user=node[0],
+                          group=node[1], extra_groups=[], capture_output=True)
 
 
 def _node_backup(data, output, tag, node):
     with tempfile.TemporaryDirectory(prefix="protected-normal-") as scratch:
         directory = Path(scratch)
-        os.chown(directory, node.pw_uid, node.pw_gid)
+        os.chown(directory, *node)
         result = _normal_child("""
 import sys
 from woltspace.backup import create_backup
@@ -690,10 +700,10 @@ def _node_restore(archive, *, to, identity, rebase_to, node):
     # This directory contains only the ordinary member. Protected staging stays private.
     ordinary_stage = to.parent
     to.mkdir(mode=0o700)
-    os.chown(to, node.pw_uid, node.pw_gid)
-    os.chown(archive, ROOT[0], node.pw_gid)
+    os.chown(to, *node)
+    os.chown(archive, ROOT[0], node[1])
     archive.chmod(0o640)
-    os.chown(ordinary_stage, ROOT[0], node.pw_gid)
+    os.chown(ordinary_stage, ROOT[0], node[1])
     ordinary_stage.chmod(0o710)
     try:
         _normal_child("""
@@ -899,8 +909,9 @@ def main(argv=None):
         if len(set(mounts)) != 3 or not set(mounts) <= mount_roots:
             raise ValueError("three separate destination mounts are required")
         data, policy, folders = mounts
-        node = pwd.getpwnam("node")
+        account = pwd.getpwnam("node")
         if args.operation == "backup":
+            node = account.pw_uid, account.pw_gid
             active = args.wolts.resolve(strict=True) if args.wolts is not None else data
             output = args.output.resolve(strict=True)
             archive, digest = backup_pair(data, policy, folders, output, args.pair,
@@ -909,14 +920,15 @@ def main(argv=None):
         elif args.operation == "import-preview":
             active = args.wolts.resolve(strict=True) if args.wolts is not None else data
             digest = import_preview(data, policy, folders, args.output.resolve(strict=True), active,
-                                    args.names, node.pw_uid, mount_roots)
+                                    args.names, account.pw_uid, mount_roots)
             print(json.dumps({"sha256": digest}))
         else:
             identity = sys.stdin.buffer.read(65537)
             if len(identity) > 65536:
                 raise ValueError("age identity exceeds the input bound")
             pair = restore_pair(data, policy, folders, args.to.absolute(), args.normal, args.protected,
-                                args.sha256, identity, lambda *a, **kw: _node_restore(*a, **kw, node=node))
+                                args.sha256, identity,
+                                lambda *a, **kw: _node_restore(*a, **kw, node=(account.pw_uid, account.pw_gid)))
             print(json.dumps({"pair": pair}))
     except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError, tarfile.TarError, EOFError, RecursionError) as error:
         print(f"Protected recovery refused ({type(error).__name__}).", file=sys.stderr)

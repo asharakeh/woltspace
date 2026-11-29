@@ -1481,3 +1481,77 @@ def test_native_archive_validates_source_roles_and_maps_destination(
         ):
             pytest.fail("mismatched source ownership reached staging")
         empty_targets(p)
+
+
+@pytest.mark.usefixtures("fake_age")
+def test_native_archive_caller_locks_stopped_roots_and_publishes_fresh_destination(pair_paths, workspace_source, monkeypatch):
+    from types import SimpleNamespace
+
+    from woltspace import native_archive
+    from woltspace.lodge_storage import data_lock
+
+    p = pair_paths
+    workspaces, work, _ = workspace_source
+    node, worker = (3010, 3110), (3011, 3111)
+    service = os.geteuid(), os.getegid()
+    ordinary_root = p["data"] / "catalog"
+    p["wolts"].rename(ordinary_root)
+    note = work / "note"
+    note.write_bytes(b"the protected workspace")
+    fresh_data = p["output"].parent / "fresh-data"
+    fresh_active = fresh_data / "catalog"
+    fresh_store = p["output"].parent / "fresh-store"
+    for path in (fresh_data, fresh_active, fresh_store):
+        path.mkdir(mode=0o700)
+
+    def account(ids):
+        return SimpleNamespace(uid=ids[0], gid=ids[1])
+
+    source = SimpleNamespace(data_root=p["data"], managed_prefix=ordinary_root, workspaces=workspaces,
+                             node=account(node), worker=account(worker), service=account(service))
+    target_service = 4010, 4110
+    target_node = 4012, 4112
+    target = SimpleNamespace(data_root=fresh_data, managed_prefix=fresh_active, workspaces=fresh_store,
+                             node=account(target_node), worker=account((4011, 4111)), service=account(target_service))
+    owner = protected._owner
+    simulated = {path.lstat().st_ino: ids for path, ids in
+                 ((ordinary_root, node), (fresh_active, target_node), (work, worker), (note, worker))}
+    monkeypatch.setattr(protected, "_owner", lambda info: simulated.get(info.st_ino, owner(info)))
+
+    def snapshot(active, output, tag, account):
+        assert (active, account) == (ordinary_root, node)
+        return backup.create_backup(active, out_dir=output, tag=tag).archive
+
+    def restore(archive, *, to, identity, rebase_to, node):
+        assert (rebase_to, node) == (fresh_active, target_node)
+        backup.restore_backup(archive, to=to, identity=identity, rebase_to=rebase_to)
+
+    monkeypatch.setattr(protected, "_node_backup", snapshot)
+    monkeypatch.setattr(protected, "_node_restore", restore)
+    monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
+    monkeypatch.setattr(os, "fchown", lambda *args: None)
+
+    def assert_stopped(*roots):
+        for root in roots:
+            with pytest.raises(BlockingIOError), data_lock(root, exclusive=False):
+                pytest.fail("native archive operation skipped a stopped lease")
+        return True
+
+    archive, digest = native_archive.backup_stopped(
+        source, p["policy"], p["folders"], p["output"], "native-caller", (work.parent.name,),
+        lambda: assert_stopped(p["data"], ordinary_root, workspaces, p["policy"], p["folders"]),
+    )
+    normal = p["output"] / backup.archive_name("native-caller", encrypted=True)
+    with pytest.raises(ValueError, match="fresh stopped"):
+        native_archive.restore_fresh(target, p["new-policy"], p["new-folders"], normal, archive, digest,
+                                     FAKE_KEY, lambda: False)
+    assert not list(fresh_active.iterdir()) and not list(fresh_store.iterdir())
+    assert native_archive.restore_fresh(
+        target, p["new-policy"], p["new-folders"], normal, archive, digest, FAKE_KEY,
+        lambda: assert_stopped(fresh_data, fresh_active, fresh_store, p["new-policy"], p["new-folders"]),
+    ) == "native-caller"
+    assert (fresh_active / "alpha/wolt/wolt.json").is_file()
+    assert (fresh_store / work.parent.name / "w/note").read_bytes() == b"the protected workspace"
+    assert protected._registry(p["new-policy"] / protected.REGISTRY) == 4
+    assert not any((root / protected.STAGE).exists()
+                   for root in (fresh_data, fresh_store, p["new-policy"], p["new-folders"]))

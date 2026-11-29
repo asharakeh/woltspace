@@ -13,6 +13,9 @@ from .dummy_broker import NAME, PRINCIPAL
 NEWNS, REC, PRIVATE = 0x20000, 0x4000, 1 << 18
 BIND, REMOUNT, RDONLY, NOSUID, NODEV, NOEXEC = 0x1000, 0x20, 1, 2, 4, 8
 PARENT_FLAGS = NOSUID | NODEV | NOEXEC
+RUNTIME_PATHS = tuple(Path(path) for path in (
+    "/bin", "/dev", "/etc", "/lib", "/lib64", "/opt/woltspace", "/proc", "/run", "/sys", "/usr",
+))
 
 
 def _refusal():
@@ -101,29 +104,42 @@ def _empty_target(target):
         raise _refusal()
 
 
-def _synthetic_parent(kernel, target, anchor):
-    parent = target.parent
-    if _identity(parent.lstat()) != _identity(anchor):
+def _synthetic_parent(kernel, target, cover, anchor):
+    if _identity(cover.lstat()) != _identity(anchor):
         raise _refusal()
-    kernel.mount(b"tmpfs", os.fsencode(parent), PARENT_FLAGS, b"tmpfs", b"mode=0755,size=64k,nr_inodes=8")
-    if parent.stat().st_dev == anchor.st_dev:
+    kernel.mount(b"tmpfs", os.fsencode(cover), PARENT_FLAGS, b"tmpfs", b"mode=0755,size=128k,nr_inodes=64")
+    if cover.stat().st_dev == anchor.st_dev:
         raise _refusal()
-    target.mkdir(mode=0o755)
+    parent = cover
+    for component in target.relative_to(cover).parts:
+        parent /= component
+        parent.mkdir(mode=0o755)
+        parent.chmod(0o755)
     _empty_target(target)
 
 
-def _enter(store, principal, target, service_uid, worker_uid, *, managed=False):
+def _seal_parent(kernel, cover, target):
+    kernel.mount(None, os.fsencode(cover), REMOUNT | RDONLY | PARENT_FLAGS)
+    if not os.statvfs(cover).f_flag & os.ST_RDONLY:
+        raise _refusal()
+    parent = cover
+    for component in target.relative_to(cover).parts:
+        if os.listdir(parent) != [component]:
+            raise _refusal()
+        parent /= component
+
+
+def _enter(store, principal, target, service_uid, worker_uid, *, cover=None):
     if (sys.platform != "linux" or os.geteuid() != 0 or min(service_uid, worker_uid) <= 0 or service_uid == worker_uid
             or not PRINCIPAL.fullmatch(principal) or not store.is_absolute() or not target.is_absolute()
             or {".."} & (set(store.parts) | set(target.parts)) or target == Path("/")):
         raise _refusal()
     protected(store.parent)
     anchor = None
-    if managed:
-        parent = target.parent
-        protected(parent.parent)
-        anchor = parent.lstat()
-        if parent == Path("/") or parent.resolve(strict=True) != parent or not stat.S_ISDIR(anchor.st_mode):
+    if cover is not None:
+        protected(cover.parent)
+        anchor = cover.lstat()
+        if target.parent.resolve(strict=True) != target.parent or not stat.S_ISDIR(anchor.st_mode):
             raise _refusal()
         os.chdir("/")  # The child must not retain a cwd under the covered host tree.
     else:
@@ -133,7 +149,7 @@ def _enter(store, principal, target, service_uid, worker_uid, *, managed=False):
     with _workspace(store, principal, service_uid, worker_uid) as (_, original):
         kernel.private_namespace()
         if anchor is not None:
-            _synthetic_parent(kernel, target, anchor)
+            _synthetic_parent(kernel, target, cover, anchor)
         with _workspace(store, principal, service_uid, worker_uid) as (reopened, current):
             if _identity(current) != _identity(original):
                 raise _refusal()
@@ -147,10 +163,7 @@ def _enter(store, principal, target, service_uid, worker_uid, *, managed=False):
             flags |= NOEXEC
         kernel.mount(None, target_bytes, flags)
         if anchor is not None:
-            parent = os.fsencode(target.parent)
-            kernel.mount(None, parent, REMOUNT | RDONLY | PARENT_FLAGS)
-            if os.listdir(parent) != [os.fsencode(target.name)] or not os.statvfs(parent).f_flag & os.ST_RDONLY:
-                raise _refusal()
+            _seal_parent(kernel, cover, target)
         if _identity(target.lstat()) != _identity(original):
             raise _refusal()
     _mount_private_proc(kernel.mount)
@@ -168,11 +181,14 @@ def enter(store: Path, principal: str, target: Path, *, service_uid: int, worker
 
 
 def enter_managed(store: Path, principal: str, prefix: Path, wolt: str, saved_cwd: Path,
-                  *, service_uid: int, worker_uid: int):
+                  *, service_uid: int, worker_uid: int, cover: Path | None = None):
     """Present the broker-selected workspace at its verified original path."""
     if not NAME.fullmatch(wolt) or not prefix.is_absolute() or prefix == Path("/"):
         raise _refusal()
     target = prefix / wolt
-    if saved_cwd != target:
+    cover = prefix if cover is None else cover
+    if (saved_cwd != target or cover == Path("/") or not prefix.is_relative_to(cover)
+            or len(target.relative_to(cover).parts) > 32
+            or any(path.is_relative_to(cover) or cover.is_relative_to(path) for path in (store, *RUNTIME_PATHS))):
         raise _refusal()
-    _enter(store, principal, target, service_uid, worker_uid, managed=True)
+    _enter(store, principal, target, service_uid, worker_uid, cover=cover)

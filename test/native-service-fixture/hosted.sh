@@ -18,10 +18,31 @@ config=/etc/woltspace
 install_root=/opt/woltspace
 python=$install_root/bin/python
 bootstrap=$config/native-bootstrap.py
-phase=preflight line=0 files=0 fixture= occupant=
+phase=preflight line=0 files=0 fixture= occupant= opt_original= opt_device= opt_inode=
 run() { sudo -n env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c 'umask 022; exec "$@"' sh "$@"; }
 control() { run /usr/bin/systemctl "$@"; }
 product() { run /usr/bin/python3 -IBS "$bootstrap" "$@"; }
+
+set_opt_mode() {
+    run /usr/bin/python3 -IBS - "$opt_device" "$opt_inode" "$1" <<'PY'
+import os
+import stat
+import sys
+
+device, inode = map(int, sys.argv[1:3])
+mode = int(sys.argv[3], 8)
+fd = os.open("/opt", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+try:
+    before = os.fstat(fd)
+    assert (before.st_dev, before.st_ino, before.st_uid, before.st_gid) == (device, inode, 0, 0)
+    os.fchmod(fd, mode)
+    after = os.stat("/opt", follow_symlinks=False)
+    assert (after.st_dev, after.st_ino, after.st_uid, after.st_gid) == (device, inode, 0, 0)
+    assert stat.S_IMODE(after.st_mode) == mode
+finally:
+    os.close(fd)
+PY
+}
 
 owned_roots=("$config" "$install_root" /var/lib/woltspace-node /var/lib/woltspace-secrets
     /var/lib/woltspace-private-folders /var/lib/woltspace-workspaces /var/lib/woltspace-broker
@@ -36,7 +57,7 @@ for name in woltspace-node woltspace-broker woltspace-worker woltspace-owner-bri
 done
 
 cleanup() {
-    local status=$? path name
+    local status=$? path name removed=1
     trap - EXIT
     trap - ERR
     set +e
@@ -60,12 +81,18 @@ cleanup() {
             if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then status=1; fi
         done
         for path in "${owned_roots[@]}" "${owned_files[@]}"; do
-            if [[ -e $path || -L $path ]]; then status=1; fi
+            if [[ -e $path || -L $path ]]; then status=1; removed=0; fi
         done
     fi
     if [[ -n $fixture ]]; then
         run rm -rf -- "$fixture"
-        if [[ -e $fixture || -L $fixture ]]; then status=1; fi
+        if [[ -e $fixture || -L $fixture ]]; then status=1; removed=0; fi
+    fi
+    if [[ -n $opt_original ]]; then
+        if (( ! removed )) || ! set_opt_mode "$opt_original"; then
+            printf '::error::broker-smoke phase=opt-restore line=%s\n' "$LINENO"
+            status=1
+        fi
     fi
     if (( status )); then
         printf '::error::broker-smoke phase=%s line=%s\n' "$phase" "$line"
@@ -77,6 +104,18 @@ cleanup() {
 trap 'line=$LINENO' ERR
 trap cleanup EXIT
 trap 'line=$LINENO; exit 1' INT TERM
+
+phase=opt-parent
+[[ -d /opt && ! -L /opt && $(stat -c '%u:%g' -- /opt) == 0:0 ]]
+read -r opt_device opt_inode opt_mode < <(stat -c '%d %i %a' -- /opt)
+[[ $opt_mode =~ ^[0-7]{3,4}$ ]]
+if (( 8#$opt_mode & 0022 )); then
+    opt_original=$opt_mode
+    printf -v opt_safe '%03o' "$(( 8#$opt_mode & ~0022 ))"
+    set_opt_mode "$opt_safe"
+fi
+[[ ! -e $install_root && ! -L $install_root ]]
+/usr/bin/python3 -IBS test/native-service-fixture/check-host-anchors.py
 
 phase=build-directories
 fixture=$(run mktemp -d /var/lib/native-service-fixture.XXXXXX)

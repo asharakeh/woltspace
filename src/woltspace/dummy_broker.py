@@ -326,7 +326,13 @@ class FolderStore:
         finally:
             os.close(root)
 
+    @staticmethod
+    def _check_principal(pid: str) -> None:
+        if not isinstance(pid, str) or not PRINCIPAL.fullmatch(pid):
+            raise OSError("invalid private folder principal")
+
     def _open(self, pid: str, parts) -> int:
+        self._check_principal(pid)
         fd = os.open(pid, self.DIR, dir_fd=self.fd)
         try:
             for part in parts:
@@ -339,6 +345,7 @@ class FolderStore:
         return fd
 
     def ensure(self, pid: str, has_row: bool) -> None:
+        self._check_principal(pid)
         if not has_row:
             try:
                 os.mkdir(pid, 0o700, dir_fd=self.fd)

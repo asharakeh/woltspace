@@ -103,6 +103,30 @@ def test_a_v3_registry_migrates_with_its_rows_and_no_folder_policy(store):
         sqlite3.connect(store / "registry.db"))
 
 
+@pytest.mark.parametrize("absolute", [False, True])
+def test_restored_noncanonical_ids_cannot_open_or_create_outside_store(store, folders, absolute):
+    external = folders.parent / "separate"
+    external.mkdir(mode=0o700)
+    sentinel = external / ".tmp-deadbeefdeadbeef"
+    sentinel.write_bytes(b"keep")
+    missing = folders.parent / "missing"
+    registered_id = str(external) if absolute else "../separate"
+    unregistered_id = str(missing) if absolute else "../missing"
+
+    with broker.open_registry(store) as db:
+        db.executemany("INSERT INTO principals (id, name) VALUES (?, ?)",
+                       [(registered_id, "alpha"), (unregistered_id, "beta")])
+        db.execute("INSERT INTO folders VALUES (?)", (registered_id,))
+
+    restored = broker.Broker(store, folders=folders)
+    assert sentinel.read_bytes() == b"keep"
+    assert admin(restored, "provision", "alpha") == {"result": "unavailable"}
+    assert admin(restored, "provision", "beta") == {"result": "unavailable"}
+    assert sentinel.read_bytes() == b"keep"
+    assert not missing.exists()
+    assert rows(store, "SELECT principal FROM folders") == [(registered_id,)]
+
+
 def test_without_a_folder_volume_nothing_is_provisioned_or_served(store):
     b = broker.Broker(store, node_uid=os.getuid())
     alpha = enrolled(b, "alpha")

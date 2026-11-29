@@ -43,6 +43,7 @@ class StagedPair:
     registry: Path
     folders: Path
     ordinary_stage: Path
+    normal_sha256: str
     promoting: bool = False
     workspaces: Path | None = None
 
@@ -618,12 +619,13 @@ def _stage_restore_locked(data_root, policy, folders, normal_target, normal, pro
             workspace_tree = policy_stage / WORKSPACE_STAGE
         manifest = _restore_protected(protected_copy, identity, policy_stage, folder_stage,
                                       destination_roles=roles, workspace_stage=workspace_tree)
-        if _digest(normal_copy) != manifest["normal_sha256"]:
+        normal_sha256 = _digest(normal_copy)
+        if normal_sha256 != manifest["normal_sha256"]:
             raise ValueError("normal archive digest mismatch")
         pair = manifest["pair"]
         _verify_normal(normal_copy, identity, pair, data_stage)
         staged = StagedPair(pair, normal_copy, policy_stage / REGISTRY, folder_stage / FOLDERS,
-                            data_stage / "ordinary",
+                            data_stage / "ordinary", normal_sha256,
                             workspaces=(workspace_tree / workspace_archive.ROOT
                                         if manifest.get("workspaces") else None))
         yield staged

@@ -1,7 +1,10 @@
 import asyncio
 import fcntl
+import json
+import os
 import socket
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
@@ -57,6 +60,60 @@ def test_first_native_boot_refuses_old_files_added_after_setup(enrolled, monkeyp
     monkeypatch.setattr(service.native_start_guard, "seal", lambda _path: pytest.fail("legacy data was enrolled"))
     with pytest.raises(ValueError, match="requires stopped import"):
         service._seal_fresh(enrolled)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_restore_consumes_fresh_receipt_and_refuses_incomplete_storage(enrolled, monkeypatch, interrupted):
+    @contextmanager
+    def authority_lease(path, *, exclusive):
+        assert exclusive and path == service.ADMISSION
+        fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    seal = set()
+    supervisor = []
+    enabled = False
+    monkeypatch.setattr(service.import_admission, "_host_directory", authority_lease)
+    monkeypatch.setattr(service.native_start_guard, "required", seal.__contains__)
+    monkeypatch.setattr(service.native_start_guard, "seal", seal.add)
+    monkeypatch.setattr(service, "_enabled", lambda: enabled)
+    monkeypatch.setattr(service, "_stopped", lambda config: config is enrolled)
+    monkeypatch.setattr(service.import_admission, "startup_admission",
+                        lambda *args, **kwargs: nullcontext(service.import_admission.Admission.LEGACY))
+    monkeypatch.setattr(service.broker_startup, "supervise", lambda *args, **kwargs: supervisor.append(kwargs) or 0)
+
+    def witness(config, generation):
+        assert config is enrolled
+        assert generation.protected_sha256 == "b" * 64
+        return json.dumps({"identity": asdict(generation), "storage": "verified"}).encode()
+
+    monkeypatch.setattr(service, "_restore_receipt", witness)
+    service.enroll_fresh(enrolled)
+    original = service._fresh_path(enrolled).read_bytes()
+
+    def materialize(config, _policy, _folders, _normal, _archive, _digest, _identity, begin, *, finish_install):
+        assert config is enrolled and begin()
+        assert not service._fresh_path(config).exists()
+        assert service._restore_path(config).read_bytes() == original
+        assert config.managed_prefix in seal
+        (config.workspaces / "restored-member").mkdir()
+        if interrupted:
+            raise OSError("publication interrupted")
+        finish_install("pair", "a" * 64, ("p-" + "c" * 32,))
+        return "pair"
+
+    monkeypatch.setattr(service.native_archive, "restore_fresh", materialize)
+    if interrupted:
+        with pytest.raises(OSError, match="publication interrupted"):
+            service.restore_archive(None, None, "b" * 64, b"synthetic age identity")
+    else:
+        assert service.restore_archive(None, None, "b" * 64, b"synthetic age identity") == "pair"
+    enabled = True
+    assert service.run() == (1 if interrupted else 0)
+    assert supervisor == ([] if interrupted else [{"native": enrolled, "admitted": True}])
 
 
 @pytest.mark.parametrize("mode", ["disabled", "missing", "preparing", "fresh", "account-drift"])

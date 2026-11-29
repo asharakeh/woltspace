@@ -54,7 +54,7 @@ def backup_stopped(config, policy, folders, output, pair_id, workspace_ids, veri
         )
 
 
-def restore_fresh(config, policy, folders, normal, archive, digest, identity, verify_stopped):
+def restore_fresh(config, policy, folders, normal, archive, digest, identity, verify_stopped, *, finish_install=None):
     """Materialize a format-3 pair at a stopped fresh destination without admitting startup.
 
     The host caller must keep service startup closed until separate destination
@@ -63,6 +63,7 @@ def restore_fresh(config, policy, folders, normal, archive, digest, identity, ve
     node = _node(config)
     service = protected_backup._role_owners(config)["service"]
     active, workspaces = config.managed_prefix, config.workspaces
+    completion = None
     with _leases(config, policy, folders, normal, archive):
         for member in (normal, archive):
             protected_backup._directory(member.parent, {protected_backup.ROOT}, 0o700)
@@ -73,7 +74,7 @@ def restore_fresh(config, policy, folders, normal, archive, digest, identity, ve
                     raise ValueError("native restore requires privately held archives")
         protected_backup._directory(workspaces, {protected_backup.ROOT, service}, 0o700)
 
-        if verify_stopped() is not True or any(active.iterdir()) or any(workspaces.iterdir()):
+        if any(active.iterdir()) or any(workspaces.iterdir()) or verify_stopped() is not True:
             raise ValueError("native restore requires fresh stopped storage")
 
         with protected_backup._stage_restore_locked(
@@ -97,6 +98,10 @@ def restore_fresh(config, policy, folders, normal, archive, digest, identity, ve
                 protected_backup._sync_tree(source)
             with protected_backup._archive_input(staged.registry) as stream:
                 os.fsync(stream.fileno())
+            pair = staged.pair_id
+            if finish_install is not None:
+                principals = tuple(sorted(entry.name for entry in staged.workspaces.iterdir()))
+                completion = pair, staged.normal_sha256, principals
             staged.promoting = True
             for source, target in roots:
                 for entry in sorted(source.iterdir()):
@@ -109,4 +114,8 @@ def restore_fresh(config, policy, folders, normal, archive, digest, identity, ve
             staged.registry.rename(policy / protected_backup.REGISTRY)
             protected_backup._sync_directory(policy)
             staged.promoting = False
-            return staged.pair_id
+        if finish_install is not None and completion is not None:
+            for root in (config.data_root, policy, folders, workspaces):
+                protected_backup._sync_directory(root)
+            finish_install(*completion)
+        return pair

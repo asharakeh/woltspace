@@ -11,6 +11,7 @@ from pathlib import Path
 from . import (
     broker_startup,
     import_admission,
+    native_archive,
     native_import_storage,
     native_service_config,
     native_start_guard,
@@ -61,6 +62,81 @@ def _fresh_path(config):
     return ADMISSION / f"{config.lodge_id}.fresh"
 
 
+def _restore_path(config, *, verified=False):
+    suffix = "restored" if verified else "restore-pending"
+    return ADMISSION / f"{config.lodge_id}.{suffix}"
+
+
+def _restore_receipt(config, generation):
+    return native_import_storage._witness(config, generation, folders=broker_startup.FOLDERS)
+
+
+def restore_archive(normal, archive, digest, identity):
+    """Restore to an enrolled native host while consuming its fresh-start receipt."""
+    if os.geteuid() != 0:
+        raise PermissionError("native archive restore requires root")
+    config = native_service_config.load()
+    fresh, pending = _fresh_path(config), _restore_path(config)
+    installed = _restore_path(config, verified=True)
+    import_admission._separate_authority(ADMISSION, config.data_root)
+
+    def begin():
+        with import_admission._host_directory(ADMISSION, exclusive=True) as fd:
+            if (_enabled() or not _stopped(config) or os.path.lexists(installed)
+                    or os.path.lexists(ADMISSION / f"{config.lodge_id}.json")):
+                return False
+            receipt = _fresh_record(config)
+            source = pending if os.path.lexists(pending) else fresh
+            if (source == pending and os.path.lexists(fresh)) or (
+                native_service_config.read_private_file(source, len(receipt)) != receipt
+            ):
+                return False
+            if not native_start_guard.required(config.managed_prefix):
+                native_start_guard.seal(config.managed_prefix)
+            if source == fresh:
+                fresh.rename(pending)
+            os.fsync(fd)
+            return True
+
+    def finish(pair, normal_sha, principals):
+        generation = import_admission.RecoveryIdentity(config.lodge_id, 0, pair, normal_sha, digest, principals)
+        receipt = _restore_receipt(config, generation)
+        if len(receipt) > native_import_storage.MAX_WITNESS:
+            raise ValueError("native restore witness is too large")
+        with import_admission._host_directory(ADMISSION, exclusive=True):
+            native_systemd._publish(installed, receipt, 0o600)
+
+    return native_archive.restore_fresh(
+        config, broker_startup.dummy_broker.POLICY_DIR, broker_startup.FOLDERS, normal, archive, digest, identity,
+        begin, finish_install=finish,
+    )
+
+
+def _fresh_or_restored(config):
+    fresh, pending = _fresh_path(config), _restore_path(config)
+    installed = _restore_path(config, verified=True)
+    receipt = _fresh_record(config)
+    if not (os.path.lexists(pending) or os.path.lexists(installed)):
+        return native_service_config.read_private_file(fresh, len(receipt)) == receipt
+    if (os.path.lexists(fresh) or native_service_config.read_private_file(pending, len(receipt)) != receipt
+            or any(os.path.lexists(root / protected_backup.STAGE) for root in (
+                config.data_root, config.workspaces, broker_startup.dummy_broker.POLICY_DIR, broker_startup.FOLDERS,
+            ))):
+        return False
+    raw = native_service_config.read_private_file(installed, native_import_storage.MAX_WITNESS)
+    value = json.loads(raw, object_pairs_hook=broker_startup.dummy_broker._unique)
+    if not isinstance(value, dict) or value.keys() != {"identity", "storage"}:
+        return False
+    try:
+        generation = import_admission._decode_identity(value["identity"])
+    except TypeError:
+        return False
+    if generation.generation != 0 or _restore_receipt(config, generation) != raw:
+        return False
+    native_systemd._sync(ADMISSION)
+    return True
+
+
 def enroll_fresh(config):
     """Record a newly prepared lodge before the supervisor is enabled."""
     if os.geteuid() != 0:
@@ -69,6 +145,8 @@ def enroll_fresh(config):
           import_admission._host_directory(ADMISSION, exclusive=True)):
         marker = _fresh_path(config)
         receipt = _fresh_record(config)
+        if os.path.lexists(_restore_path(config)) or os.path.lexists(_restore_path(config, verified=True)):
+            raise ValueError("native restore enrollment already exists")
         if os.path.lexists(marker):
             if native_service_config.read_private_file(marker, len(receipt)) != receipt:
                 raise ValueError("fresh enrollment changed")
@@ -166,6 +244,8 @@ def run():
         if not config.data_root.is_dir() or not config.managed_prefix.is_dir():
             return 1
         if os.path.lexists(ADMISSION / f"{config.lodge_id}.json"):
+            if os.path.lexists(_restore_path(config)) or os.path.lexists(_restore_path(config, verified=True)):
+                return 1
             return _run_enrolled(config)
         _seal_fresh(config)
         # Fresh protected lodges are eligible here. Installed migration evidence
@@ -176,8 +256,7 @@ def run():
         ) as state:
             if state is not import_admission.Admission.LEGACY:
                 return 1
-            receipt = _fresh_record(config)
-            if native_service_config.read_private_file(_fresh_path(config), len(receipt)) != receipt:
+            if not _fresh_or_restored(config):
                 return 1
             return broker_startup.supervise([], native=config, admitted=True)
     except (OSError, ValueError, RuntimeError):

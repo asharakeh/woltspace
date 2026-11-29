@@ -33,7 +33,7 @@ def _anchor(path, *, directory=True, owner=None, mode=None):
     return anchored
 
 
-def _witness(config, identity):
+def _witness(config, identity, *, folders=None):
     if not isinstance(identity, RecoveryIdentity) or identity.lodge != config.lodge_id or not identity.migrated:
         raise ValueError("native import generation is unavailable")
     service = config.service.uid, config.service.gid
@@ -48,6 +48,9 @@ def _witness(config, identity):
         _anchor(policy, owner=service, mode=0o700),
         _anchor(policy / "registry.db", directory=False, owner=service, mode=0o600),
     ]
+    if folders is not None:
+        broker_startup.protected(folders.parent)
+        anchors.append(_anchor(folders, owner=service, mode=0o700))
     for principal in identity.migrated:
         stable = config.workspaces / principal
         anchors.extend((_anchor(stable, owner=service, mode=0o700), _anchor(stable / "w", owner=worker)))

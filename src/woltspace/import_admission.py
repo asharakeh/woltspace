@@ -5,7 +5,7 @@ The node tree, process environment and caller's isolation flag cannot supply
 that authority. The supervisor must hold the startup context for its lifetime.
 """
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 import fcntl
 import json
@@ -53,12 +53,44 @@ class RecoveryIdentity:
 
     def __post_init__(self):
         if (not _matches(LODGE_ID, self.lodge) or type(self.generation) is not int
-                or not 0 < self.generation < 2 ** 63 or not _matches(PAIR_ID, self.pair)
+                or not 0 <= self.generation < 2 ** 63 or not _matches(PAIR_ID, self.pair)
                 or not _matches(SHA256, self.normal_sha256) or not _matches(SHA256, self.protected_sha256)
-                or not isinstance(self.migrated, tuple) or not 0 < len(self.migrated) <= dummy_broker.CAPACITY
+                or not isinstance(self.migrated, tuple) or len(self.migrated) > dummy_broker.CAPACITY
                 or any(not _matches(dummy_broker.PRINCIPAL, pid) for pid in self.migrated)
                 or tuple(sorted(set(self.migrated))) != self.migrated):
             raise ValueError("invalid protected migration identity")
+
+
+STATES = ("preparing", "committed", "aborted", "rolling-back", "rolled-back")
+
+
+@dataclass(frozen=True)
+class MigrationRecord:
+    state: str
+    identity: RecoveryIdentity  # high-water generation, even after recovery
+    earlier: RecoveryIdentity | None = None
+
+    def __post_init__(self):
+        if self.state not in STATES or not self.identity.migrated or self.identity.generation == 0:
+            raise ValueError("invalid migration record")
+        if self.earlier is not None and (self.earlier.lodge != self.identity.lodge
+                or self.earlier.generation >= self.identity.generation
+                or not set(self.earlier.migrated) <= set(self.identity.migrated)):
+            raise ValueError("invalid earlier migration identity")
+        if self.state in ("aborted", "rolling-back", "rolled-back") and self.earlier is None:
+            raise ValueError("missing earlier migration identity")
+        if self.state in ("rolling-back", "rolled-back") and self.earlier.migrated != self.identity.migrated:
+            raise ValueError("rollback would drop protected workspace IDs")
+
+    @property
+    def active(self):
+        return self.earlier if self.state in ("aborted", "rolled-back") else self.identity
+
+
+def _decode_identity(payload):
+    if not isinstance(payload, dict) or not isinstance(payload.get("migrated"), list):
+        raise ValueError("invalid migration principal list")
+    return RecoveryIdentity(**{**payload, "migrated": tuple(payload["migrated"])})
 
 
 def _separate_authority(parent, data_root):
@@ -95,24 +127,21 @@ def _read_record(parent_fd, name, lodge):
     if len(raw) > MAX_RECORD:
         raise ValueError("migration record exceeds its bound")
     record = json.loads(raw, object_pairs_hook=dummy_broker._unique)
-    if (not isinstance(record, dict) or record.keys() != {"state", "identity"}
-            or record["state"] not in ("preparing", "committed") or not isinstance(record["identity"], dict)):
+    if not isinstance(record, dict) or record.keys() != {"state", "identity", "earlier"}:
         raise ValueError("invalid migration record")
-    payload = record["identity"]
-    if not isinstance(payload.get("migrated"), list):
-        raise ValueError("invalid migration principal list")
-    identity = RecoveryIdentity(**{**payload, "migrated": tuple(payload["migrated"])})
+    identity = _decode_identity(record["identity"])
+    earlier = _decode_identity(record["earlier"]) if record["earlier"] is not None else None
     if identity.lodge != lodge:
         raise ValueError("migration record names a different lodge")
-    return record["state"], identity
+    return MigrationRecord(record["state"], identity, earlier)
 
 
-def _publish(parent, parent_fd, name, state, identity):
+def _publish(parent, parent_fd, name, record):
     with tempfile.NamedTemporaryFile(dir=parent, prefix=".migration-", delete=False) as stream:
         temporary = Path(stream.name).name
         try:
             os.fchmod(stream.fileno(), 0o600)
-            stream.write((json.dumps({"state": state, "identity": asdict(identity)}, sort_keys=True) + "\n").encode())
+            stream.write((json.dumps(asdict(record), sort_keys=True) + "\n").encode())
             stream.flush()
             os.fsync(stream.fileno())
             os.replace(temporary, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -124,39 +153,90 @@ def _publish(parent, parent_fd, name, state, identity):
                 pass
 
 
-def record_transition(parent, data_root, identity, state, verify_stopped, *, wolts_dir=None):
-    """Record an exact intent or commit, after a trusted stopped verification."""
-    if not isinstance(identity, RecoveryIdentity) or state not in ("preparing", "committed"):
-        raise ValueError("invalid protected migration transition")
+@contextmanager
+def _stopped_record(parent, data_root, identity, verify_stopped, wolts_dir):
     _separate_authority(parent, data_root)
     name = identity.lodge + ".json"
     with offline_lock(data_root, wolts_dir=wolts_dir), _host_directory(parent, exclusive=True) as fd:
-        if verify_stopped() is not True:  # affirmative proof under the same lease as the write
+        if verify_stopped() is not True:
             raise ValueError("protected migration requires a stopped lodge")
-        previous = _read_record(fd, name, identity.lodge)
-        if previous == (state, identity):
-            os.fsync(fd)  # also settles a retry after rename but before directory sync
+        yield fd, name, _read_record(fd, name, identity.lodge)
+
+
+def record_transition(parent, data_root, identity, state, verify_stopped, *, wolts_dir=None, earlier=None):
+    """Record intent or commit in its own offline lease; do not nest it in another lease."""
+    if not isinstance(identity, RecoveryIdentity) or not identity.migrated or state not in ("preparing", "committed"):
+        raise ValueError("invalid protected migration transition")
+    if earlier is not None and (state != "preparing" or not isinstance(earlier, RecoveryIdentity)):
+        raise ValueError("invalid earlier migration identity")
+    with _stopped_record(parent, data_root, identity, verify_stopped, wolts_dir) as (fd, name, previous):
+        if previous is not None and previous.state == state and previous.identity == identity:
+            if earlier is not None and earlier != previous.earlier:
+                raise ValueError("conflicting earlier migration identity")
+            os.fsync(fd)
             return
         if state == "preparing":
-            if previous is not None:
-                prior_state, prior = previous
-                if (prior_state != "committed" or identity.generation != prior.generation + 1
-                        or not set(prior.migrated) <= set(identity.migrated)):
+            if previous is None:
+                if earlier is not None and earlier.migrated:
+                    raise ValueError("initial intent cannot adopt an unrecorded protected layout")
+                next_record = MigrationRecord(state, identity, earlier)
+            else:
+                if (previous.state not in ("committed", "aborted", "rolled-back")
+                        or identity.generation != previous.identity.generation + 1
+                        or not set(previous.active.migrated) <= set(identity.migrated)
+                        or earlier is not None and earlier != previous.active):
                     raise ValueError("conflicting protected migration generation")
-        elif previous != ("preparing", identity):
-            raise ValueError("protected migration has no matching intent")
-        _publish(parent, fd, name, state, identity)
+                next_record = MigrationRecord(state, identity, previous.active)
+        else:
+            if previous is None or previous.state != "preparing" or previous.identity != identity:
+                raise ValueError("protected migration has no matching intent")
+            next_record = replace(previous, state=state)
+        _publish(parent, fd, name, next_record)
+
+
+def recover_transition(parent, data_root, identity, operation, verify_stopped, observe_storage,
+                       *, preserve_edits=None, wolts_dir=None):
+    """Recover in a separate lease; a durable rollback intent closes admission between steps.
+
+    For rollback, preserve_edits verifies custody of every post-import edit
+    before any installed storage changes. It is affirmative again at finish.
+    The caller performs storage changes separately, while admission is closed.
+    """
+    transitions = {"abort": ("preparing", "aborted"), "begin-rollback": ("committed", "rolling-back"),
+                   "rollback": ("rolling-back", "rolled-back")}
+    if not isinstance(identity, RecoveryIdentity) or operation not in transitions:
+        raise ValueError("invalid protected recovery transition")
+    source, target = transitions[operation]
+    with _stopped_record(parent, data_root, identity, verify_stopped, wolts_dir) as (fd, name, record):
+        if (record is None or record.identity != identity or record.state not in (source, target)
+                or record.earlier is None):
+            raise ValueError("protected recovery has no matching transaction")
+        next_record = replace(record, state=target)
+        if operation != "abort" and (preserve_edits is None or preserve_edits() is not True):
+            raise ValueError("rollback requires verified preservation of post-import edits")
+        expected = identity if operation == "begin-rollback" else record.earlier
+        observed = observe_storage()
+        if type(observed) is not RecoveryIdentity or observed != expected:
+            raise ValueError("protected recovery storage does not match")
+        if next_record == record:
+            os.fsync(fd)
+        else:
+            _publish(parent, fd, name, next_record)
 
 
 def _decision(record, enrolled, observed, isolated):
     if record is None:
         return Admission.LEGACY if not enrolled and observed is None else Admission.UNAVAILABLE
-    state, identity = record
-    if not enrolled or (observed is not None and observed != identity):
+    if not enrolled:
         return Admission.UNAVAILABLE
-    if state == "preparing":
+    if record.state == "rolling-back":
+        return Admission.PREPARING if observed in (None, record.identity, record.earlier) else Admission.UNAVAILABLE
+    identity = record.active
+    if observed is not None and observed != identity:
+        return Admission.UNAVAILABLE
+    if record.state == "preparing":
         return Admission.PREPARING
-    if observed is None:
+    if observed is None or not identity.migrated:
         return Admission.UNAVAILABLE
     return Admission.COMMITTED if isolated else Admission.FLAG_OFF
 

@@ -169,3 +169,92 @@ def test_missing_active_root_cannot_admit_committed_storage(lodge):
     active.rmdir()
     for flag in (True, False):
         assert decide(lodge, IDENTITY, isolated=flag) is ADMIT.UNAVAILABLE
+
+
+def recover(lodge, identity, operation, observed, *, preserved=None, stopped=lambda: True):
+    authority, data, active = lodge
+    guard.recover_transition(authority, data, identity, operation, stopped, lambda: observed,
+                             preserve_edits=preserved, wolts_dir=active)
+
+
+def test_initial_abort_keeps_enrollment_closed_and_allows_new_generation(lodge):
+    authority, data, active = lodge
+    earlier = replace(IDENTITY, generation=0, pair="before-import", migrated=())
+    guard.record_transition(authority, data, IDENTITY, "preparing", lambda: True, earlier=earlier, wolts_dir=active)
+    with pytest.raises(ValueError, match="storage does not match"):
+        recover(lodge, IDENTITY, "abort", None)
+    with pytest.raises(ValueError, match="requires a stopped lodge"):
+        recover(lodge, IDENTITY, "abort", earlier, stopped=lambda: False)
+    assert decide(lodge) is ADMIT.PREPARING
+    recover(lodge, IDENTITY, "abort", earlier)
+    recover(lodge, IDENTITY, "abort", earlier)
+    for flag in (True, False):
+        assert decide(lodge, earlier, isolated=flag) is ADMIT.UNAVAILABLE
+        assert decide(lodge, None, enrolled=False, isolated=flag) is ADMIT.UNAVAILABLE
+    following = replace(IDENTITY, generation=2, pair="retry")
+    transition(lodge, "preparing", following)
+    transition(lodge, "committed", following)
+    assert decide(lodge, following) is ADMIT.COMMITTED
+
+
+def test_rollback_separately_closes_startup_requires_edits_and_keeps_high_water(lodge, monkeypatch):
+    authority, data, active = lodge
+    newer = replace(IDENTITY, generation=2, pair="newer")
+    for identity in (IDENTITY, newer):
+        transition(lodge, "preparing", identity)
+        transition(lodge, "committed", identity)
+    with pytest.raises(ValueError, match="preservation"):
+        recover(lodge, newer, "begin-rollback", newer, preserved=lambda: False)
+    assert decide(lodge, newer) is ADMIT.COMMITTED
+    with pytest.raises(ValueError, match="storage does not match"):
+        recover(lodge, newer, "begin-rollback", IDENTITY, preserved=lambda: True)
+
+    def preserved():
+        for root in (data, active):
+            with pytest.raises(BlockingIOError), data_lock(root, exclusive=False):
+                pytest.fail("rollback proof reentered the lease")
+        return True
+
+    recover(lodge, newer, "begin-rollback", newer, preserved=preserved)
+    recover(lodge, newer, "begin-rollback", newer, preserved=preserved)
+    for observed in (IDENTITY, newer, None):
+        for flag in (True, False):
+            assert decide(lodge, observed, isolated=flag) is ADMIT.PREPARING
+    with pytest.raises(ValueError, match="storage does not match"):
+        recover(lodge, newer, "rollback", newer, preserved=preserved)
+    with pytest.raises(ValueError, match="preservation"):
+        recover(lodge, newer, "rollback", IDENTITY, preserved=lambda: False)
+    rename = os.replace
+
+    def interrupt(*args, **kwargs):
+        rename(*args, **kwargs)
+        raise OSError("rollback interrupted after publish")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            recover(lodge, newer, "rollback", IDENTITY, preserved=preserved)
+    recover(lodge, newer, "rollback", IDENTITY, preserved=preserved)
+    assert decide(lodge, IDENTITY) is ADMIT.COMMITTED
+    assert decide(lodge, IDENTITY, isolated=False) is ADMIT.FLAG_OFF
+    assert decide(lodge, newer) is ADMIT.UNAVAILABLE
+    assert json.loads((authority / f"{LODGE}.json").read_text())["identity"]["generation"] == 2
+    with pytest.raises(ValueError, match="conflicting"):
+        transition(lodge, "preparing", newer)
+    transition(lodge, "preparing", replace(newer, generation=3))
+
+
+def test_abort_reopens_verified_earlier_protected_storage_but_rollback_cannot_drop_ids(lodge):
+    transition(lodge, "preparing")
+    transition(lodge, "committed")
+    expanded = replace(IDENTITY, generation=2, migrated=IDENTITY.migrated + ("p-" + "d" * 32,))
+    transition(lodge, "preparing", expanded)
+    recover(lodge, expanded, "abort", IDENTITY)
+    assert decide(lodge, IDENTITY) is ADMIT.COMMITTED
+    assert decide(lodge, IDENTITY, isolated=False) is ADMIT.FLAG_OFF
+    expanded = replace(expanded, generation=3)
+    transition(lodge, "preparing", expanded)
+    transition(lodge, "committed", expanded)
+    with pytest.raises(ValueError, match="drop protected workspace IDs"):
+        recover(lodge, expanded, "begin-rollback", expanded, preserved=lambda: True)
+    assert decide(lodge, expanded) is ADMIT.COMMITTED

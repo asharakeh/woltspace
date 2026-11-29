@@ -55,6 +55,40 @@ worker_census() {
     inside ps -eo pid=,args= | awk '$2=="/usr/local/lib/woltspace-stock-fixture/codex" && $3=="app-server" {print $1}'
 }
 
+phase=folders-auto-create
+request_id=af42af42af42af42af42af42af42af42
+create_ordinary() {
+    docker exec --user node "$container" /workspace/woltspace/container/bin/create-creature-wolt \
+        epsilon beaver --request "$request_id"
+}
+pending=$(create_ordinary)
+[[ $(field status <<<"$pending") == pending ]]
+code=$(field code <<<"$pending")
+fingerprint=$(admin review "$code" | field fingerprint)
+approved=$(admin approve "$code" "$fingerprint")
+auto_id=$(field id <<<"$approved")
+[[ $(field status <<<"$approved") == approved && $auto_id =~ ^p-[0-9a-f]{32}$ ]]
+inside test ! -e "$store/$auto_id"
+created=$(create_ordinary)
+[[ $(field status <<<"$created") == scaffolded && $(field id <<<"$created") == "$auto_id" ]]
+[[ -z $(worker_census) ]]
+inside test -d "$store/$auto_id"
+inside test ! -L "$store/$auto_id"
+[[ $(inside stat -c '%u:%g %a' "$store/$auto_id") == '990:990 700' ]]
+docker exec --user node "$container" curl --noproxy '*' -fsS --max-time 25 \
+    -X PATCH -H 'content-type: application/json' -d '{"harness":"codex"}' \
+    http://127.0.0.1:7777/wolts/epsilon/settings
+auto_session=$(post /sessions/new/lodge '{"wolt":"epsilon","prompt":"Read the marker."}' | field name)
+auto_pane=$(api "/sessions/$auto_session" | field runtime pane_id)
+auto_state=$(state_of "$auto_session")
+[[ $auto_state == /run/woltspace-engine/"$auto_id"/* ]]
+auto_marker=$(inside cat "$auto_state/home/workspace/marker.txt")
+[[ $auto_marker =~ ^pilot-marker-[0-9a-f]{16}$ ]]
+wait_for shows "$auto_pane" "Pilot marker read. $auto_marker" 1
+folder_stop "$auto_session"
+[[ -z $(worker_census) ]]
+echo 'PASS ordinary create automatically provisioned a service-owned folder before launch' >&3
+
 phase=folders-own
 a=$(post /sessions/new/lodge '{"wolt":"alpha","prompt":"Make notes."}' | field name)
 b=$(post /sessions/new/lodge '{"wolt":"beta","prompt":"Read shared note."}' | field name)

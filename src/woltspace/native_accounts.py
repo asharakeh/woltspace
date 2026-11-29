@@ -9,6 +9,7 @@ import grp
 import json
 import os
 import pwd
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,20 +57,25 @@ def observe(name):
         nss = pwd.getpwnam(name)
     except KeyError:
         nss = None
-    if name not in users and nss is None and name not in groups:
-        return None
-    if name not in users or nss is None:
-        raise _refusal()  # present in only one source: not this host's local account
+    try:
+        group_entry = grp.getgrnam(name)
+    except KeyError:
+        group_entry = None
+    if name not in users and nss is None and name not in groups and group_entry is None:
+        return None  # absent as a user and as a group, locally and through NSS
+    if name not in users or nss is None or group_entry is None:
+        raise _refusal()  # present in only some sources: not this host's own local account
     _, _, uid, gid, _, home, shell = users[name]
     uid, gid = int(uid), int(gid)
     entry = groups.get(name)
     try:
-        group_entry, by_uid, by_gid = grp.getgrnam(name), pwd.getpwuid(uid), grp.getgrgid(gid)
+        by_uid, by_gid = pwd.getpwuid(uid), grp.getgrgid(gid)
     except KeyError:
         raise _refusal() from None
+    sharing = [row[0] for row in users.values() if int(row[3]) == gid]  # local primary-group users of this gid
     if ((nss.pw_uid, nss.pw_gid, nss.pw_dir, nss.pw_shell) != (uid, gid, home, shell)
             or by_uid.pw_name != name or user_ids[uid] != [name] or uid == 0 or gid == 0
-            or entry is None or int(entry[2]) != gid or entry[3] or group_ids[gid] != [name]
+            or entry is None or int(entry[2]) != gid or entry[3] or group_ids[gid] != [name] or sharing != [name]
             or group_entry.gr_gid != gid or group_entry.gr_mem or by_gid.gr_name != name
             or shell not in NON_LOGIN or set(os.getgrouplist(name, gid)) != {gid}):
         raise _refusal()
@@ -101,8 +107,9 @@ def _write(record):
     from .native_systemd import _sync
 
     data = (json.dumps(record, sort_keys=True) + "\n").encode()
-    temporary = ENROLLMENT.with_name(".accounts.json.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    # A unique name per write: a crash before the rename leaves only an inert stray, never a blocked retry.
+    fd, name = tempfile.mkstemp(prefix=".accounts-", dir=ENROLLMENT.parent)
+    temporary = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
             os.fchmod(stream.fileno(), 0o600)

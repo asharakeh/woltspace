@@ -15,6 +15,19 @@ ENROLLED = Path("/etc/woltspace/protected-lodges")
 MARKER = b"supervised-native-v1\n"
 FRAME = b"native-supervisor-v1\n"
 FD_ENV = "WOLTSPACE_NATIVE_SUPERVISOR_FD"
+READY_ENV = "WOLTSPACE_NATIVE_READY_FD"
+READY_FRAME = b"listening\n"
+
+
+def readiness_pipe():
+    value = os.environ.pop(READY_ENV, "")
+    if not value.isascii() or not value.isdecimal() or len(value) > 8 or int(value) < 3:
+        raise ValueError("protected native readiness pipe unavailable")
+    fd = int(value)
+    if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        raise ValueError("protected native readiness pipe unavailable")
+    os.set_inheritable(fd, False)
+    return os.fdopen(fd, "wb", buffering=0)
 
 
 def _marker(root):

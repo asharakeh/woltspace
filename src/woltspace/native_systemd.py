@@ -21,13 +21,18 @@ UNIT = f"""[Unit]
 Description=Protected Woltspace lodge
 After=systemd-tmpfiles-setup.service
 Requires=systemd-tmpfiles-setup.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+ExecCondition={PYTHON} -IB -m woltspace.native_service check-mode
 ExecStart={PYTHON} -IB -m woltspace.native_service
 Restart=on-failure
 RestartSec=4
 KillMode=mixed
+TimeoutStartSec=30
 TimeoutStopSec=20
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_BIND_SERVICE

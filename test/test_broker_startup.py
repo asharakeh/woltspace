@@ -3,6 +3,7 @@ import json
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -206,19 +207,84 @@ def test_native_node_spawns_as_the_enrolled_account_with_the_flag(monkeypatch):
     config = SimpleNamespace(pw_gid=981, pw_dir="/var/lib/woltspace-node")
     monkeypatch.setattr(boot.pwd, "getpwuid", lambda uid: config if uid == 980 else None)
     monkeypatch.setattr(boot.subprocess, "Popen", lambda argv, **options: (argv, options))
-    argv, options = boot._native_node(native)
+    argv, options = boot._native_node(native, 99)
     assert argv == [sys.executable, "-I", "-m", "woltspace", "serve", "--no-doctor"]
     assert (options["user"], options["group"], options["extra_groups"], options["close_fds"]) == (980, 981, [], True)
-    assert len(options["pass_fds"]) == 1
+    assert len(options["pass_fds"]) == 2 and options["pass_fds"][1] == 99
     assert options["env"] == {
         "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": config.pw_dir,
         "WOLTSPACE_WOLTS_DIR": str(native.managed_prefix), "WOLTSPACE_ENTRYPOINT": "1",
         "WOLTSPACE_FEATURE_ISOLATION": "true", "WOLTSPACE_PROTECTED_NATIVE": "1",
         native_start_guard.FD_ENV: str(options["pass_fds"][0]),
+        native_start_guard.READY_ENV: "99",
     }
     config.pw_gid = 1
     with pytest.raises(ValueError, match="protected node is unavailable"):
-        boot._native_node(native)
+        boot._native_node(native, 99)
+
+
+@pytest.mark.parametrize(("frame", "notified"), [(b"listening\n", True), (b"other\n", False), (b"", False)])
+def test_native_supervisor_notifies_only_after_the_node_readiness_frame(tmp_path, monkeypatch, frame, notified):
+    events = []
+
+    class Child:
+        returncode = None
+        stdout = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout):
+            return self.returncode
+
+    replies = iter([b'{"result":"accepted"}\n', b"accepted\n"])
+    read_ready = boot._ready
+
+    def ready(child, stopping, **kwargs):
+        return read_ready(child, stopping, **kwargs) if kwargs else next(replies)
+
+    def node(_config, fd):
+        os.write(fd, frame)
+        return Child()
+
+    def notify():
+        events.append("ready")
+
+    def stop(_delay):
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(boot, "STORE", tmp_path / "private" / "store")
+    monkeypatch.setattr(boot, "fresh_store", lambda: boot.STORE.parent.mkdir())
+    monkeypatch.setattr(boot, "prepare_policy", lambda **_: None)
+    monkeypatch.setattr(boot, "prepare_folders", lambda **_: ["folders=dummy"])
+    monkeypatch.setattr(boot.dummy_broker, "SOCKET", tmp_path / "run" / "admin.sock")
+    boot.dummy_broker.SOCKET.parent.mkdir()
+    monkeypatch.setattr(boot.subprocess, "Popen", lambda *_, **__: Child())
+    monkeypatch.setattr(boot, "_ready", ready)
+    monkeypatch.setattr(boot, "_native_node", node)
+    monkeypatch.setattr(boot, "_notify_ready", notify)
+    monkeypatch.setattr(boot.time, "sleep", stop)
+    assert boot.supervise([], native=SimpleNamespace(node=SimpleNamespace(uid=980)), admitted=True) == (0 if notified else 1)
+    assert events == (["ready"] if notified else [])
+
+
+@pytest.mark.parametrize("abstract", [False, True])
+def test_systemd_notification_uses_only_the_inherited_local_socket(monkeypatch, abstract):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+        receiver.settimeout(1)
+        receiver.bind("")
+        address = receiver.getsockname()
+        if abstract:
+            monkeypatch.setenv("NOTIFY_SOCKET", "@" + address[1:].decode())
+            boot._notify_ready()
+            assert receiver.recv(16) == b"READY=1"
+        else:
+            monkeypatch.setenv("NOTIFY_SOCKET", "relative")
+            with pytest.raises(ValueError, match="notification socket unavailable"):
+                boot._notify_ready()
 
 
 def test_native_supervisor_requires_affirmative_admission_before_work(monkeypatch):

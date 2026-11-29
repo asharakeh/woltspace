@@ -10,6 +10,8 @@ def test_unit_and_fixed_accounts_match_managed_service_paths():
     unit = ConfigParser(interpolation=None)
     unit.read_string(setup.UNIT.decode())
     assert unit["Service"]["ExecStart"] == f"{setup.PYTHON} -IB -m woltspace.native_service"
+    assert unit["Service"]["Type"] == "notify" and unit["Service"]["NotifyAccess"] == "main"
+    assert unit["Service"]["ExecCondition"] == f"{setup.PYTHON} -IB -m woltspace.native_service check-mode"
     assert unit["Service"]["KillMode"] == "mixed"
     assert unit["Service"]["NoNewPrivileges"] == "yes"
     assert b"woltspace-broker 990" in setup.USERS and b"woltspace-worker 991" in setup.USERS

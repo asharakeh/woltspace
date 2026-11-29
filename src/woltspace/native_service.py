@@ -33,6 +33,15 @@ def _enabled():
     return value == ENABLED
 
 
+def mode_condition():
+    if os.geteuid() != 0:
+        return 255
+    try:
+        return 0 if _enabled() else 1
+    except (OSError, ValueError):
+        return 255
+
+
 def _fresh_record(config):
     storage = []
     for directory in (config.data_root, config.managed_prefix, config.workspaces):
@@ -82,7 +91,7 @@ def run():
         return 1
     try:
         if not _enabled():
-            return 0
+            return 1
         for path in (Path(sys.executable), Path(__file__), Path(broker_startup.__file__)):
             broker_startup.protected(path)
         config = native_service_config.load()
@@ -106,4 +115,4 @@ def run():
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(mode_condition() if sys.argv[1:] == ["check-mode"] else run() if len(sys.argv) == 1 else 1)

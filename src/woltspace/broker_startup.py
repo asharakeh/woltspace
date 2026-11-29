@@ -21,6 +21,7 @@ STORE = Path("/var/lib/woltspace-broker/store")
 FOLDERS = Path("/var/lib/woltspace-private-folders")  # opt-in: present only when its volume is mounted
 SUDO_PATHS = (Path("/usr/bin/sudo"), Path("/etc/sudoers.d/node"))
 READY_SECONDS, DRAIN_SECONDS, BROKER_SECONDS = 5.0, 5.0, 1.0
+NATIVE_READY_SECONDS = 15.0
 
 
 def protected(path: Path) -> None:
@@ -115,23 +116,25 @@ def prepare_folders(*, require_mount=True) -> list[str]:
     return [f"folders={FOLDERS}"]
 
 
-def _ready(child, stopping):
-    deadline = time.monotonic() + READY_SECONDS
+def _ready(child, stopping, *, stream=None, timeout=READY_SECONDS):
+    if stream is None:
+        stream = child.stdout
+    deadline = time.monotonic() + timeout
     reply = b""
     while b"\n" not in reply:
         remaining = deadline - time.monotonic()
         if stopping() or child.poll() is not None or remaining <= 0:
             return b""
-        if not select.select([child.stdout], [], [], min(.05, remaining))[0]:
+        if not select.select([stream], [], [], min(.05, remaining))[0]:
             continue
-        chunk = os.read(child.stdout.fileno(), 128)
+        chunk = os.read(stream.fileno(), 128)
         if not chunk or len(reply) + len(chunk) > 128:
             return b""
         reply += chunk
     return reply if not stopping() and child.poll() is None else b""
 
 
-def _native_node(native):
+def _native_node(native, ready_fd):
     from . import native_start_guard
 
     account = pwd.getpwuid(native.node.uid)
@@ -141,6 +144,7 @@ def _native_node(native):
         "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": account.pw_dir,
         "WOLTSPACE_WOLTS_DIR": str(native.managed_prefix), "WOLTSPACE_ENTRYPOINT": "1",
         "WOLTSPACE_FEATURE_ISOLATION": "true", "WOLTSPACE_PROTECTED_NATIVE": "1",
+        native_start_guard.READY_ENV: str(ready_fd),
     }
     issuer, node = socket.socketpair(type=socket.SOCK_SEQPACKET)
     with issuer, node:
@@ -148,7 +152,18 @@ def _native_node(native):
         env[native_start_guard.FD_ENV] = str(node.fileno())
         return subprocess.Popen([sys.executable, "-I", "-m", "woltspace", "serve", "--no-doctor"],
                                 env=env, cwd="/", user=native.node.uid, group=native.node.gid,
-                                extra_groups=[], close_fds=True, pass_fds=(node.fileno(),))
+                                extra_groups=[], close_fds=True, pass_fds=(node.fileno(), ready_fd))
+
+
+def _notify_ready():
+    address = os.environ.get("NOTIFY_SOCKET", "")
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    elif not address.startswith("/"):
+        raise ValueError("native notification socket unavailable")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+        notifier.settimeout(1)
+        notifier.sendto(b"READY=1", address)
 
 
 def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
@@ -203,13 +218,29 @@ def supervise(node_argv: list[str], *, native=None, admitted=False) -> int:
             effect = dummy_broker.SOCKET.with_name(dummy_broker.EFFECT)
             os.chown(effect, SERVICE, pwd.getpwnam("node").pw_gid)
             node_env["WOLTSPACE_BROKER_TELEGRAM"] = "1"
-        node = subprocess.Popen(node_argv, env=node_env, close_fds=True) if native is None else _native_node(native)
-        children.append(node)
+        if native is None:
+            node = subprocess.Popen(node_argv, env=node_env, close_fds=True)
+            children.append(node)
+        else:
+            from .native_start_guard import READY_FRAME
+
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader:
+                try:
+                    node = _native_node(native, write_fd)
+                    children.append(node)
+                finally:
+                    os.close(write_fd)
+                ready = _ready(node, lambda: stopping or broker.poll() is not None or launcher.poll() is not None,
+                               stream=reader, timeout=NATIVE_READY_SECONDS)
+            if ready != READY_FRAME:
+                return 0 if stopping else 1
+            _notify_ready()
         while not stopping and all(child.poll() is None for child in children):
             time.sleep(.05)
         if stopping:
             return 0
-        return 1 if node.returncode is None else node.returncode
+        return 1 if node.returncode is None or (native is not None and node.returncode == 0) else node.returncode
     finally:
         # Reverse creation order: preserve node's connector drain before stopping its broker.
         cleanup_failed = False

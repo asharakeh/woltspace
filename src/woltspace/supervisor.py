@@ -58,6 +58,7 @@ class Supervisor:
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     probe_token: Callable[[str], bool] = staticmethod(telegram_token_is_busy)
     _env_file_keys: set[str] = field(default_factory=set, init=False, repr=False)
+    _native_ready: Callable[[], None] | None = field(default=None, init=False, repr=False)
 
     def prepare(self) -> None:
         ensure_container_mounts(self.layout)
@@ -177,7 +178,13 @@ class Supervisor:
         with ExitStack() as stack:
             try:
                 stack.enter_context(startup_data_locks(root, root, prepare=True))
-                admitted = native_start_guard.admit(root, opt_in=native_start_guard.requested(root))
+                opt_in = native_start_guard.requested(root)
+                admitted = native_start_guard.admit(root, opt_in=opt_in)
+                if admitted and opt_in:
+                    if self.reload:
+                        raise ValueError("protected native reload is unavailable")
+                    ready = stack.enter_context(native_start_guard.readiness_pipe())
+                    self._native_ready = lambda: ready.write(native_start_guard.READY_FRAME)
             except (OSError, ValueError):
                 admitted = False
             if not admitted:
@@ -226,6 +233,19 @@ class Supervisor:
                     return
 
                 from server.app import app
-                uvicorn.run(app, **serve_options)
+                if self._native_ready is None:
+                    uvicorn.run(app, **serve_options)
+                else:
+                    self._serve_protected(uvicorn, app, serve_options, self._native_ready)
             finally:
                 channels.stop()
+
+    @staticmethod
+    def _serve_protected(uvicorn, app, options, ready):
+        class ProtectedServer(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets=sockets)
+                if self.started and not self.should_exit:
+                    ready()
+
+        ProtectedServer(uvicorn.Config(app, **options)).run()

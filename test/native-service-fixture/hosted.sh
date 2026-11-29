@@ -233,7 +233,10 @@ if [[ $mode_status != 1 || -n $mode_output ]]; then
 fi
 
 phase=host-check
-run "$python" -IB -m woltspace isolation-host-check
+if ! host_report=$(run "$python" -IB -m woltspace isolation-host-check --json); then
+    printf '%s' "$host_report" | /usr/bin/python3 -IBS test/native-service-fixture/report-host-check.py
+    false
+fi
 
 phase=install-service
 product setup

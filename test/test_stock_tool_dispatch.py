@@ -209,6 +209,19 @@ def test_stock_engine_dispatches_its_shell_tool_under_the_fence(tmp_path, sandbo
     assert report["marker"] == (server.nonce if runs else None)  # written only in the worker's own directory
 
 
+def test_stock_notice_pipes_use_the_enrolled_worker_group(tmp_path, monkeypatch):
+    from woltspace import protected_stock as supervisor
+
+    owners = []
+    monkeypatch.setattr(supervisor.os, "chown", lambda path, uid, gid: owners.append((path.name, uid, gid)))
+    monkeypatch.setattr(supervisor.launcher, "WORKER_UID", -1)
+    action, pipes = supervisor.notice_endpoint(tmp_path, worker_group=1801)
+    try:
+        assert owners == [("action", 0, 1801), ("request", 0, 1801), ("reply", 0, 1801)]
+    finally:
+        supervisor.remove_endpoint(action, pipes)
+
+
 def test_stock_tool_runs_the_packaged_helper_only_through_its_own_launch(tmp_path, monkeypatch):
     """A's tool reaches A's pipes through its fence grant; B's tool, fenced without one, reaches neither."""
     from woltspace import protected_stock as supervisor

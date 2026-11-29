@@ -21,6 +21,8 @@ from . import (
 MODE = Path("/etc/woltspace/isolation-mode")
 ADMISSION = Path("/etc/woltspace/migration")
 ENABLED = b"WOLTSPACE_FEATURE_ISOLATION=true\n"
+# Enrolled service and worker identities have no consumers yet: the broker, launcher and fences still assume
+# the fixed Docker ids. Until they take config.service and config.worker, native startup refuses.
 DISABLED = b"WOLTSPACE_FEATURE_ISOLATION=false\n"
 
 

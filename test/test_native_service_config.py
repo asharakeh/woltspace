@@ -1,25 +1,28 @@
 import json
-import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from woltspace import native_accounts
 from woltspace import native_service_config as config
+
+NODE, BRIDGE = native_accounts.ROLES["node"], native_accounts.ROLES["bridge"]
+ROLES = {"service": config.Account(982, 982), "worker": config.Account(983, 984), "node": config.Account(980, 980),
+         "bridge": config.Account(981, 981)}
 
 
 @pytest.fixture
 def record(monkeypatch):
-    users = {config.NODE: (980, 980, "/usr/sbin/nologin"), config.BRIDGE: (981, 981, "/usr/sbin/nologin"),
-             "operator": (1101, 1101, "/bin/bash")}
+    users = {NODE: (980, 980), BRIDGE: (981, 981), "operator": (1101, 1101), "shares-worker-gid": (1102, 984)}
 
     def user(name):
-        uid, gid, shell = users[name]
-        return SimpleNamespace(pw_uid=uid, pw_gid=gid, pw_shell=shell)
+        uid, gid = users[name]
+        return SimpleNamespace(pw_uid=uid, pw_gid=gid)
 
     monkeypatch.setattr(config.pwd, "getpwnam", user)
-    monkeypatch.setattr(os, "getgrouplist", lambda _name, gid: [gid])
+    monkeypatch.setattr(config.native_accounts, "load", lambda: dict(ROLES))  # exact enrollment: tested apart
     return {
         "schema": 1, "lodge_id": "a" * 32, "operator": "operator", "data_root": "/home/operator/lodge",
         "managed_prefix": "/home/operator/lodge/wolts", "cover": "/home/operator",
@@ -35,7 +38,7 @@ def record(monkeypatch):
     ("workspaces", "/home/operator/private"), ("communal", "/srv/shared"),
     ("communal", "/home/operator/lodge/wolts/alpha"), ("communal_read_only", 1),
     ("communal_read_only", False),
-    ("communal_identity", [12, True, 1, 1]), ("operator", config.NODE),
+    ("communal_identity", [12, True, 1, 1]), ("operator", NODE), ("operator", "shares-worker-gid"),
     ("operator", "missing"), ("unexpected", "value"),
 ])
 def test_rejects_unbound_settings_and_ambiguous_types(record, field, value):
@@ -56,6 +59,7 @@ def test_loads_a_root_owned_bounded_regular_config(record, tmp_path, monkeypatch
         assert parsed.node == config.Account(980, 980)
         assert parsed.bridge == config.Account(981, 981)
         assert parsed.operator == config.Account(1101, 1101)
+        assert (parsed.service, parsed.worker) == (config.Account(982, 982), config.Account(983, 984))
         assert parsed.cover == Path("/home/operator")
         assert parsed.communal_identity == (12, 42, 991, 991)
         reported.st_mode = stat.S_IFREG | 0o644
@@ -64,24 +68,12 @@ def test_loads_a_root_owned_bounded_regular_config(record, tmp_path, monkeypatch
     assert parent_checks == [tmp_path, tmp_path]
 
 
-def test_root_service_rejects_wrong_account_groups(record, monkeypatch):
-    monkeypatch.setattr(os, "getgrouplist", lambda _name, gid: [gid, 42])
-    with pytest.raises(ValueError, match="native isolation service configuration unavailable"):
-        config._decode(json.dumps(record).encode())
+def test_config_needs_a_live_exact_enrollment(record, monkeypatch):
+    def drifted():
+        raise ValueError("native service accounts unavailable")
 
-
-@pytest.mark.parametrize("name", [config.NODE, config.BRIDGE])
-def test_root_service_refuses_login_shells_for_supervised_accounts(record, monkeypatch, name):
-    read_user = config.pwd.getpwnam
-
-    def login_user(account):
-        enrolled = read_user(account)
-        if account == name:
-            return SimpleNamespace(pw_uid=enrolled.pw_uid, pw_gid=enrolled.pw_gid, pw_shell="/bin/bash")
-        return enrolled
-
-    monkeypatch.setattr(config.pwd, "getpwnam", login_user)
-    with pytest.raises(ValueError, match="native isolation service configuration unavailable"):
+    monkeypatch.setattr(config.native_accounts, "load", drifted)
+    with pytest.raises(ValueError, match="native service accounts unavailable"):
         config._decode(json.dumps(record).encode())
 
 

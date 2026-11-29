@@ -59,11 +59,17 @@ def test_first_native_boot_refuses_old_files_added_after_setup(enrolled, monkeyp
         service._seal_fresh(enrolled)
 
 
-@pytest.mark.parametrize("mode", ["disabled", "missing", "preparing", "fresh"])
+@pytest.mark.parametrize("mode", ["disabled", "missing", "preparing", "fresh", "account-drift"])
 def test_supervised_entry_opens_no_native_worker_before_proven_fresh_admission(enrolled, monkeypatch, mode):
     calls = []
+
+    def refuse_enrollment():
+        raise ValueError("enrolled account changed")
+
+    if mode == "account-drift":
+        monkeypatch.setattr(service.native_service_config, "load", refuse_enrollment)
     monkeypatch.setattr(service, "_enabled", lambda: mode != "disabled")
-    if mode == "fresh":
+    if mode in ("fresh", "account-drift"):
         service.enroll_fresh(enrolled)
     admission = service.import_admission.Admission.PREPARING if mode == "preparing" else service.import_admission.Admission.LEGACY
     monkeypatch.setattr(service.import_admission, "startup_admission", lambda *args, **kwargs: nullcontext(admission))

@@ -32,9 +32,9 @@ def test_directory_uses_descriptor_relative_no_follow(tmp_path):
     flags = os.O_DIRECTORY | os.O_CLOEXEC
     parent = os.open(tmp_path, flags)
     try:
-        with workspace._directory("real", owner=os.getuid(), parent=parent, private=True) as (_, info):
+        with workspace._directory("real", owner=(os.getuid(), os.getuid()), parent=parent, private=True) as (_, info):
             assert info.st_ino == real.stat().st_ino
-        with pytest.raises(OSError), workspace._directory("link", owner=os.getuid(), parent=parent):
+        with pytest.raises(OSError), workspace._directory("link", owner=(os.getuid(), os.getuid()), parent=parent):
             pytest.fail("symlink opened as workspace")
     finally:
         os.close(parent)
@@ -136,10 +136,10 @@ def test_workspace_fd_chain_checks_device_roles_and_sealed_ancestors(tmp_path, m
     with monkeypatch.context() as isolated:
         isolated.setattr(workspace.os, "fstat", fake_fstat)
         if condition == "safe":
-            with workspace._workspace(tmp_path, stable.name, 990, 991) as (fd, info):
+            with workspace._workspace(tmp_path, stable.name, (990, 990), (991, 991)) as (fd, info):
                 assert real_fstat(fd).st_ino == native.stat().st_ino and info.st_uid == 991
         else:
-            with pytest.raises(ValueError), workspace._workspace(tmp_path, stable.name, 990, 991):
+            with pytest.raises(ValueError), workspace._workspace(tmp_path, stable.name, (990, 990), (991, 991)):
                 pytest.fail("unsafe workspace admitted")
 
 
@@ -212,8 +212,8 @@ def test_workspace_admission_stops_at_the_first_refusal(tmp_path, monkeypatch, c
     targets = iter([identity(5, 0), identity(11 if condition == "post-bind-changed" else 8, worker)])
 
     @contextmanager
-    def open_workspace(root, stable_id, service_uid, worker_uid):
-        assert (root, stable_id, service_uid, worker_uid) == (store, principal, service, worker)
+    def open_workspace(root, stable_id, service_owner, worker_owner):
+        assert (root, stable_id, service_owner, worker_owner) == (store, principal, (service, service), (worker, worker))
         index = sum(c == ("open",) for c in calls)
         calls.append(("open",))
         yield 81 + index, fd_info[index]
@@ -266,14 +266,15 @@ def test_managed_target_is_fixed_to_the_broker_name_under_the_installed_prefix(m
     store = Path("/var/lib/workspaces")
     principal = "p-" + "a" * 32
 
-    def enter(store, principal, target, service_uid, worker_uid, *, cover, shared):
+    def enter(store, principal, target, service, worker, *, cover, shared):
         assert shared is None
-        calls.append((store, principal, target, service_uid, worker_uid, cover))
+        calls.append((store, principal, target, service, worker, cover))
 
     monkeypatch.setattr(workspace, "_enter", enter)
     if case in {"safe", "home"}:
-        workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991, cover=anchor)
-        assert calls == [(store, principal, prefix / "alpha", 990, 991, anchor)]
+        workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991,
+                                service_gid=890, worker_gid=891, cover=anchor)
+        assert calls == [(store, principal, prefix / "alpha", (990, 890), (991, 891), anchor)]
     else:
         with pytest.raises(ValueError, match="native workspace view unavailable"):
             workspace.enter_managed(store, principal, prefix, wolt, expected, service_uid=990, worker_uid=991, cover=anchor)

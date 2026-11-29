@@ -125,25 +125,27 @@ def managed_cwd(prefix, wolt, digest):
     return expected
 
 
-def private_engine_state(principal, conversation):
+def private_engine_state(principal, conversation, *, worker_owner=None):
     """Root-owned parents prevent the worker from substituting a state directory."""
     if not valid_identity(principal, conversation):
         raise ValueError("protected launch refused")
     parent = ENGINE_STATE / principal
     state = parent / conversation
-    for directory, mode, uid in ((ENGINE_STATE, 0o711, 0), (parent, 0o711, 0),
-                                 (state, 0o711, 0), (state / "control", 0o700, 0),
-                                 (state / "home", 0o700, WORKER_UID)):
+    root = (0, 0)
+    worker = worker_owner or (WORKER_UID, WORKER_UID)
+    for directory, mode, owner in ((ENGINE_STATE, 0o711, root), (parent, 0o711, root),
+                                   (state, 0o711, root), (state / "control", 0o700, root),
+                                   (state / "home", 0o700, worker)):
         try:
             directory.mkdir(mode)
         except FileExistsError:
             pass
         else:
             os.chmod(directory, mode)
-            os.chown(directory, uid, uid)
+            os.chown(directory, *owner)
         info = directory.lstat()
         if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != mode
-                or (info.st_uid, info.st_gid) != (uid, uid)):
+                or (info.st_uid, info.st_gid) != owner):
             raise ValueError("unsafe protected state")
     return state
 
@@ -243,12 +245,14 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None):
                     raise ValueError("protected launch refused")
                 principal, conversation, *managed = identity
                 if native is not None:
-                    from .broker_startup import SERVICE
                     from .native_workspace import provision
 
                     managed_cwd(native.managed_prefix, *managed)
-                    provision(native.workspaces, principal, service_uid=SERVICE, worker_uid=WORKER_UID)
-                state = private_engine_state(principal, conversation)
+                    provision(native.workspaces, principal, service_uid=native.service.uid, worker_uid=native.worker.uid,
+                              service_gid=native.service.gid, worker_gid=native.worker.gid)
+                    state = private_engine_state(principal, conversation, worker_owner=(native.worker.uid, native.worker.gid))
+                else:
+                    state = private_engine_state(principal, conversation)
             except (OSError, ValueError, RecursionError) as error:
                 raise NoOwnedLaunch("protected launch refused") from error
             command = [sys.executable, "-I", "-m", "woltspace.protected_stock", str(fd), str(state), principal]

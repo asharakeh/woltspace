@@ -1205,9 +1205,10 @@ class FolderPairing:
     TOKEN = re.compile(r"[0-9a-f]{64}")
     OPS: ClassVar[dict[str, tuple[str, ...]]] = {op: FIELDS[op] for op in ("folder-status", "share", "unshare")}
 
-    def __init__(self, owner_uid: int, bridge_uid: int, node_uid: int, *, gated: bool = True):
+    def __init__(self, owner_uid: int, bridge_uid: int, node_uid: int, *, gated: bool = True, worker_uid=None):
         # Neither peer can be root, the node, the broker, or a stock worker.
-        excluded = {0, node_uid, os.geteuid(), 990, 991}
+        container_roles = {990, 991} if worker_uid is None else {worker_uid}
+        excluded = {0, node_uid, os.geteuid(), *container_roles}
         if (owner_uid == bridge_uid or any(type(uid) is not int or uid <= 0 or uid in excluded
                                            for uid in (owner_uid, bridge_uid))):
             raise ValueError("invalid folder owner identities")
@@ -1280,12 +1281,12 @@ class FolderPairing:
 
 class Broker:
     def __init__(self, policy_dir: Path, node_uid: int | None = None, effect=False, folders: Path | None = None,
-                 *, folder_peers: tuple[int, int] | None = None, folder_gated: bool = True):
+                 *, folder_peers: tuple[int, int] | None = None, folder_gated: bool = True, worker_uid=None):
         self.folder_pairing = None
         if folder_peers is not None:
             if node_uid is None or folders is None:
                 raise ValueError("folder owner pairing requires protected folder storage and a node identity")
-            self.folder_pairing = FolderPairing(*folder_peers, node_uid, gated=folder_gated)
+            self.folder_pairing = FolderPairing(*folder_peers, node_uid, gated=folder_gated, worker_uid=worker_uid)
         self.node_uid = node_uid
         self.folders = FolderStore(folders) if folders else None  # opt-in: only a prepared volume
         self.policy_dir, db = policy_dir, open_registry(policy_dir)
@@ -1540,20 +1541,26 @@ if __name__ == "__main__":
         options = sys.argv[4:]
         folders = [Path(o[8:]) for o in options if o.startswith("folders=")]
         nodes = [o[5:] for o in options if o.startswith("node=")]
+        workers = [o[7:] for o in options if o.startswith("worker=")]
         owners = [re.fullmatch(r"owner=([0-9]{1,4}),([0-9]{1,4}),([0-9]{1,4}),([0-9]{1,10}),([0-9]{1,10})", o)
                   for o in options if o.startswith("owner=")]  # pairing and owner listeners, control, enrolled uids
         if (set(options) - {"telegram", *(f"folders={f}" for f in folders), *(f"node={n}" for n in nodes),
+                            *(f"worker={w}" for w in workers),
                             *(m.group(0) for m in owners if m)}
-                or len(folders) > 1 or len(nodes) > 1 or len(owners) > 1 or not all(owners)):
+                or len(folders) > 1 or len(nodes) > 1 or len(owners) > 1 or not all(owners)
+                or len(workers) > 1 or bool(workers) != bool(nodes)):
             raise ValueError("unknown broker option")
-        if nodes and (not re.fullmatch(r"[1-9][0-9]{0,9}", nodes[0]) or int(nodes[0]) >= (1 << 32) - 1):
-            raise ValueError("unsafe node identity")
+        if any(not re.fullmatch(r"[1-9][0-9]{0,9}", uid) or int(uid) >= (1 << 32) - 1 for uid in nodes + workers):
+            raise ValueError("unsafe native role identity")
         node_uid = int(nodes[0]) if nodes else pwd.getpwnam("node").pw_uid
+        worker_uid = int(workers[0]) if workers else None
+        if worker_uid is not None and len({node_uid, worker_uid, os.geteuid()}) != 3:
+            raise ValueError("native roles overlap")
         effect = "telegram" in options
         owner = owners[0] if owners else None
         peers = (int(owner[4]), int(owner[5])) if owner else None
         broker = Broker(policy_dir, node_uid, effect, folders[0] if folders else None,
-                        folder_peers=peers)  # closed until the supervisor's ready line
+                        folder_peers=peers, worker_uid=worker_uid)  # closed until the supervisor's ready line
         owned = [(inherited(int(owner[1])), "owner-pair"), (inherited(int(owner[2])), "owner")] if owner else []
         control = socket.socket(fileno=int(owner[3])) if owner else None
         if control is not None and (control.family, control.type) != (socket.AF_UNIX, socket.SOCK_STREAM):

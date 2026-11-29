@@ -16,7 +16,7 @@ import time
 from types import SimpleNamespace
 
 from . import dummy_broker, native_workspace, protected_launcher as launcher, protected_chat, protected_pane
-from .broker_startup import SERVICE, protected
+from .broker_startup import protected
 
 NOTICE_WORDS = ("ok", "denied", "unavailable", "unknown")  # anything else the helper sees is "refused"
 NEWNET = 0x40000000
@@ -89,18 +89,19 @@ class Channel:
             pass
 
 
-def notice_endpoint(state):
+def notice_endpoint(state, *, worker_group=None):
     """This launch's private request and reply pipes; only its own worker's fence grants them."""
     action = state / "action"
+    group = launcher.WORKER_UID if worker_group is None else worker_group
     for name in ("request", "reply"):
         (action / name).unlink(missing_ok=True)  # left by an unclean stop; the state dir is root's
     if action.is_dir():
         action.rmdir()
     action.mkdir(0o750)
-    os.chown(action, 0, launcher.WORKER_UID)
+    os.chown(action, 0, group)
     for name, mode in (("request", 0o620), ("reply", 0o640)):
         os.mkfifo(action / name, mode)
-        os.chown(action / name, 0, launcher.WORKER_UID)
+        os.chown(action / name, 0, group)
         os.chmod(action / name, mode)
     return action, tuple(os.open(action / name, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
                          for name in ("request", "reply"))
@@ -204,6 +205,7 @@ def serve(fd, state, principal, *, native=None):
     pilot = launcher.stock_profile() == launcher.PILOT_PROFILE
     workdir = home / "workspace" if pilot else home
     managed_view = None
+    worker_uid = worker_gid = launcher.WORKER_UID
     if native is not None:
         host, wolt, cwd_digest = native
         if pilot or host.communal_read_only is not True:
@@ -211,6 +213,7 @@ def serve(fd, state, principal, *, native=None):
         workdir = launcher.managed_cwd(host.managed_prefix, wolt, cwd_digest)
         communal = native_workspace.CommunalRoot(host.communal, host.communal_identity, True)
         managed_view = host, wolt, communal
+        worker_uid, worker_gid = host.worker.uid, host.worker.gid
     worker.ROOT, worker.WORKDIR = control, workdir
     marker = worker.new_pilot_marker() if pilot else None
     with socket.socket(fileno=fd) as channel, HTTPServer(("127.0.0.1", 0), worker.Endpoint) as endpoint:
@@ -222,7 +225,7 @@ def serve(fd, state, principal, *, native=None):
         if hello.pop("result") != "ok" or hello.get("principal") != principal:
             return 1
         bound = Channel(channel, hello)
-        action, pipes = notice_endpoint(state)
+        action, pipes = notice_endpoint(state, worker_group=worker_gid)
         endpoint.accepted = []
         endpoint.pilot_marker = marker
         expected = (control / "thread").read_text().strip() if (control / "thread").is_file() else None
@@ -258,12 +261,13 @@ enabled = false
                         if managed_view is not None:
                             host, wolt, communal = managed_view
                             native_workspace.enter_managed(
-                                host.workspaces, principal, host.managed_prefix, wolt, workdir, service_uid=SERVICE,
-                                worker_uid=launcher.WORKER_UID, cover=host.cover, shared=communal,
+                                host.workspaces, principal, host.managed_prefix, wolt, workdir,
+                                service_uid=host.service.uid, service_gid=host.service.gid,
+                                worker_uid=worker_uid, worker_gid=worker_gid, cover=host.cover, shared=communal,
                             )
                         os.setgroups([])
-                        os.setgid(launcher.WORKER_UID)
-                        os.setuid(launcher.WORKER_UID)
+                        os.setgid(worker_gid)
+                        os.setuid(worker_uid)
                         os.chdir(home)
                         if pilot:
                             worker.seed_pilot_workspace(worker.WORKDIR, marker)

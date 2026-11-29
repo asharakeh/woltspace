@@ -507,6 +507,11 @@ def test_folder_pairing_rejects_overlapping_identities(store, folders, peers):
         broker.Broker(store, node_uid=12303, folders=folders, folder_peers=peers)
 
 
+def test_native_folder_pairing_excludes_the_enrolled_worker():
+    with pytest.raises(ValueError, match="invalid folder owner identities"):
+        broker.FolderPairing(1800, 1700, 1600, worker_uid=1800)
+
+
 def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credentials(store, folders, monkeypatch):
     owner_uid, bridge_uid = 12301, 12302
     now = [1000]

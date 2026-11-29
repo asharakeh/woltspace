@@ -8,18 +8,11 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import broker_startup, dummy_broker, protected_launcher
+from . import broker_startup, dummy_broker, native_accounts
 
 CONFIG = Path("/etc/woltspace/isolation.json")
-NODE, BRIDGE = "woltspace-node", "woltspace-owner-bridge"
-NON_LOGIN = {"/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/false", "/bin/false"}
 MAX_CONFIG = 8192
-
-
-@dataclass(frozen=True)
-class Account:
-    uid: int
-    gid: int
+Account = native_accounts.Account
 
 
 @dataclass(frozen=True)
@@ -28,6 +21,8 @@ class NativeService:
     node: Account
     bridge: Account
     operator: Account
+    service: Account  # the enrolled policy-service identity
+    worker: Account  # the one enrolled worker identity every wolt shares
     data_root: Path
     managed_prefix: Path
     cover: Path
@@ -51,17 +46,16 @@ def _path(raw):
     return path
 
 
-def _account(name, *, supervised=False):
+def _operator(name, roles):
+    """The enrolled human login: an ordinary account sharing no identity with any service role."""
     try:
         user = pwd.getpwnam(name)
     except KeyError:
         raise _refusal() from None
-    uid, gid = user.pw_uid, user.pw_gid
-    reserved = {0, broker_startup.SERVICE, protected_launcher.WORKER_UID}
-    if ({uid, gid} & reserved or min(uid, gid) < 0
-            or (supervised and (user.pw_shell not in NON_LOGIN or set(os.getgrouplist(name, gid)) != {gid}))):
+    taken = {0} | {role.uid for role in roles.values()} | {role.gid for role in roles.values()}
+    if {user.pw_uid, user.pw_gid} & taken or min(user.pw_uid, user.pw_gid) < 0:
         raise _refusal()
-    return Account(uid, gid)
+    return Account(user.pw_uid, user.pw_gid)
 
 
 def _decode(data):
@@ -92,11 +86,11 @@ def _decode(data):
             or any(type(part) is not int or part < 0 for part in identity) or not identity[1]
             or read_only is not True):
         raise _refusal()
-    node, bridge, human = _account(NODE, supervised=True), _account(BRIDGE, supervised=True), _account(operator)
-    if len({node.uid, bridge.uid, human.uid}) != 3 or len({node.gid, bridge.gid, human.gid}) != 3:
-        raise _refusal()
-    return NativeService(lodge, node, bridge, human, data_root, prefix, cover, workspaces, communal,
-                         (identity[0], identity[1], identity[2], identity[3]), read_only, port)
+    roles = native_accounts.load()  # exact, live-checked enrollment; distinct by construction
+    human = _operator(operator, roles)
+    return NativeService(lodge, roles["node"], roles["bridge"], human, roles["service"], roles["worker"], data_root,
+                         prefix, cover, workspaces, communal, (identity[0], identity[1], identity[2], identity[3]),
+                         read_only, port)
 
 
 def read_private_file(path, maximum):

@@ -159,7 +159,7 @@ def test_supervised_owned_children_and_cleanup(tmp_path, monkeypatch, config, mo
             sig = signal.SIGINT if mode == "interrupt" else signal.SIGTERM
             handlers[sig](sig, None)
     monkeypatch.setattr(boot, "STORE", tmp_path / "private" / "store")
-    monkeypatch.setattr(boot, "owned", lambda info: True, raising=False)  # UID separation is an image test
+    monkeypatch.setattr(boot, "owned", lambda *_: True, raising=False)  # UID separation is an image test
     if mode == "resume":
         boot.STORE.parent.mkdir(mode=0o700)
         boot.STORE.write_text("stale-dummy")
@@ -312,13 +312,29 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(
         else:
             signal.raise_signal(signal.SIGTERM)
 
+    def fresh(*, service_owner):
+        assert service_owner == (1700, 1701)
+        boot.STORE.parent.mkdir()
+
+    def storage(**options):
+        assert options == {"require_mount": False, "service_owner": (1700, 1701)}
+        return ["folders=dummy"]
+
+    def spawn(argv, **options):
+        if boot.dummy_broker.__file__ in argv:
+            assert (options["user"], options["group"], options["extra_groups"]) == (1700, 1701, [])
+            assert "node=980" in argv and "worker=1800" in argv
+        return Child()
+
     monkeypatch.setattr(boot, "STORE", tmp_path / "private" / "store")
-    monkeypatch.setattr(boot, "fresh_store", lambda: boot.STORE.parent.mkdir())
-    monkeypatch.setattr(boot, "prepare_policy", lambda **_: None)
-    monkeypatch.setattr(boot, "prepare_folders", lambda **_: ["folders=dummy"])
+    monkeypatch.setattr(boot, "SERVICE", -1)
+    monkeypatch.setattr(boot.protected_launcher, "WORKER_UID", -2)
+    monkeypatch.setattr(boot, "fresh_store", fresh)
+    monkeypatch.setattr(boot, "prepare_policy", storage)
+    monkeypatch.setattr(boot, "prepare_folders", storage)
     monkeypatch.setattr(boot.dummy_broker, "SOCKET", tmp_path / "run" / "admin.sock")
     boot.dummy_broker.SOCKET.parent.mkdir()
-    monkeypatch.setattr(boot.subprocess, "Popen", lambda *_, **__: Child())
+    monkeypatch.setattr(boot.subprocess, "Popen", spawn)
     monkeypatch.setattr(boot, "_ready", ready)
     monkeypatch.setattr(boot, "_native_node", node)
     monkeypatch.setattr(boot, "_notify_ready", notify)
@@ -328,6 +344,7 @@ def test_native_supervisor_notifies_only_after_the_node_readiness_frame(
     monkeypatch.setattr(boot.owner_startup, "announce", lambda reservation: events.append("pairing-open"))
     monkeypatch.setattr(boot.owner_startup, "release", lambda reservation: events.append("released"))
     native = SimpleNamespace(node=SimpleNamespace(uid=980), operator=SimpleNamespace(uid=1100),
+                             service=SimpleNamespace(uid=1700, gid=1701), worker=SimpleNamespace(uid=1800, gid=1801),
                              bridge=SimpleNamespace(uid=1101, gid=1102), owner_port=882)
     assert boot.supervise([], native=native, admitted=True) == (0 if notified and not clean_exit else 1)
     assert events == [("reserve", 1100, 1101, 882, 1102), "bridge", "pairing-open", "node", *(["ready"] if notified else []),
@@ -364,7 +381,7 @@ def test_recreate_only_valid_stale_store(tmp_path, monkeypatch, state):
     target.write_text("unchanged")
     monkeypatch.setattr(boot, "STORE", store)
     monkeypatch.setattr(boot, "protected", lambda path: None)
-    monkeypatch.setattr(boot, "owned", lambda info: state != "owner")  # mock only root/service ownership
+    monkeypatch.setattr(boot, "owned", lambda *_: state != "owner")  # mock only root/service ownership
     monkeypatch.setattr(boot.os, "chown", lambda *args: None)
     monkeypatch.setattr(boot.os, "fchown", lambda *args: None)
     if state != "fresh":

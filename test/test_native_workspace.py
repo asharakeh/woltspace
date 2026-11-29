@@ -255,3 +255,75 @@ def test_synthetic_parent_verifies_anchor_and_created_mount(monkeypatch, tmp_pat
         assert calls == [tmpfs, ("verify", target)] and target.is_dir()
     else:
         assert calls == ([tmpfs] if case == "unchanged-mount" else []) and not target.exists()
+
+
+@pytest.mark.parametrize("case", ["safe", "untrusted-anchor", "symlink-chain", "visible-sibling", "parent-writable"])
+def test_managed_admission_requires_a_canonical_anchor_and_read_only_isolated_parent(monkeypatch, tmp_path, case):
+    from contextlib import contextmanager
+
+    installed = tmp_path / "installed"
+    parent = installed / "wolts"
+    parent.mkdir(parents=True)
+    if case == "symlink-chain":
+        alias = tmp_path / "alias"
+        alias.symlink_to(installed, target_is_directory=True)
+        parent = alias / "wolts"
+    target, store = parent / "alpha", tmp_path / "store"
+    events = []
+    worker = SimpleNamespace(st_dev=51, st_ino=52, st_uid=991, st_gid=991)
+
+    def protected(path):
+        events.append(("protected", path))
+        if case == "untrusted-anchor" and path == parent.parent:
+            raise ValueError("unsafe anchor")
+
+    @contextmanager
+    def directory(*_):
+        yield 81, worker
+
+    class Kernel:
+        def private_namespace(self):
+            events.append(("namespace",))
+
+        def mount(self, *args):
+            events.append(("mount", *args))
+
+    expected_prefix = [("protected", store.parent), ("protected", parent.parent)]
+    expected_setup = [*expected_prefix, ("chdir", "/"), ("namespace",), ("synthetic", target),
+                      ("mount", b"/proc/self/fd/81", os.fsencode(target), workspace.BIND),
+                      ("mount", None, os.fsencode(target), workspace.REMOUNT | workspace.BIND | workspace.NOSUID | workspace.NODEV),
+                      ("mount", None, os.fsencode(parent), workspace.REMOUNT | workspace.RDONLY | workspace.PARENT_FLAGS)]
+    assert parent.is_dir()
+    lstat = Path.lstat
+    statvfs = os.statvfs
+
+    def mock_statvfs(path):
+        if path == target:
+            return SimpleNamespace(f_flag=0)
+        if path == os.fsencode(parent):
+            return SimpleNamespace(f_flag=0 if case == "parent-writable" else os.ST_RDONLY)
+        return statvfs(path)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(workspace.os, "geteuid", lambda: 0)
+        isolated.setattr(workspace.os, "chdir", lambda path: events.append(("chdir", path)))
+        isolated.setattr(workspace, "protected", protected)
+        isolated.setattr(workspace, "_workspace", directory)
+        isolated.setattr(workspace, "LinuxMount", Kernel)
+        isolated.setattr(workspace, "_synthetic_parent", lambda _kernel, path, _anchor: events.append(("synthetic", path)))
+        isolated.setattr(workspace.os, "listdir", lambda _: [b"alpha", b"beta"] if case == "visible-sibling" else [b"alpha"])
+        isolated.setattr(workspace.os, "statvfs", mock_statvfs)
+        isolated.setattr(Path, "lstat", lambda path: worker if path == target else lstat(path))
+        isolated.setattr(workspace, "_mount_private_proc", lambda _mount: events.append(("proc",)))
+        if case == "safe":
+            workspace.enter_managed(store, "p-" + "a" * 32, parent, "alpha", target, service_uid=990, worker_uid=991)
+        else:
+            with pytest.raises(ValueError):
+                workspace.enter_managed(store, "p-" + "a" * 32, parent, "alpha", target, service_uid=990, worker_uid=991)
+
+    if case == "safe":
+        assert events == [*expected_setup, ("proc",)]
+    elif case in {"untrusted-anchor", "symlink-chain"}:
+        assert events == expected_prefix
+    else:
+        assert events == expected_setup

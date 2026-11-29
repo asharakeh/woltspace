@@ -1225,7 +1225,7 @@ class FolderPairing:
         return (receipt is not None and now < receipt[1] and isinstance(value, str) and pattern.fullmatch(value)
                 and secrets.compare_digest(receipt[0], hashlib.sha256(value.encode()).digest()))
 
-    def handle(self, route, uid, request, apply):
+    def handle(self, route, uid, request, apply, audit_event):
         denied = {"result": "denied"}
         expected = self.owner_uid if route == "owner-pair" else self.bridge_uid
         if uid != expected or not isinstance(request, dict):
@@ -1236,11 +1236,17 @@ class FolderPairing:
             if route == "owner-pair":
                 if request != {"op": "pair-issue"}:
                     return denied
+                decision = audit_event("owner-ui", op, "ok")
+                if decision != {"result": "ok"}:
+                    return decision
                 code, self.code = self.issue(16, now, self.PAIR_TIME)
                 return {"result": "ok", "code": code}
             if op == "pair-redeem" and request.keys() == {"op", "code"}:
                 if not self.current(self.code, request["code"], self.CODE, now):
                     return denied
+                decision = audit_event("owner-ui", op, "ok")
+                if decision != {"result": "ok"}:
+                    return decision
                 self.code = None
                 token, self.session = self.issue(32, now, self.SESSION_TIME)
                 return {"result": "ok", "token": token}
@@ -1248,10 +1254,12 @@ class FolderPairing:
                 return denied
             if op == "pair-end" and request.keys() == {"op", "token"}:
                 self.code = self.session = None
-                return {"result": "ok"}
+                return audit_event("owner-ui", op, "ok")
             if not isinstance(op, str) or op not in self.OPS or request.keys() != {"op", "token", *self.OPS[op]}:
                 return denied
-            return apply({key: value for key, value in request.items() if key != "token"}, caller="owner-ui")
+            reply = apply({key: value for key, value in request.items() if key != "token"}, caller="owner-ui")
+            reply.pop("id", None)
+            return reply
 
 
 class Broker:
@@ -1326,7 +1334,7 @@ class Broker:
             op = request.get("op") if isinstance(request, dict) else None
             op = op if isinstance(op, str) else None
             if route in {"owner-pair", "owner"}:
-                reply = (self.folder_pairing.handle(route, uid, request, self.apply)
+                reply = (self.folder_pairing.handle(route, uid, request, self.apply, self.record)
                          if self.folder_pairing is not None and not descriptors else {"result": "denied"})
                 if reply == {"result": "denied"}:
                     reply = self.record("worker", "folder-owner", "denied")

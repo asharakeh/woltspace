@@ -547,10 +547,12 @@ def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credential
     assert bridge({**status, "path": "notes"}, token) == denied
 
     grant = {"op": "share", "wolt": "alpha", "path": "notes", "to": "beta"}
-    assert bridge(grant, token)["result"] == "ok"
+    assert bridge(grant, token) == {"result": "ok"}
     reply = {"result": "ok", "provisioned": True, "grants": [{"path": "notes", "to": "beta"}]}
     assert bridge(status, token) == reply
-    assert bridge({**grant, "op": "unshare"}, token)["result"] == "ok"
+    assert bridge({**grant, "op": "unshare"}, token) == {"result": "ok"}
+    assert admin(b, "share", "alpha", "notes", "beta") == {"result": "ok", "id": alpha}
+    assert admin(b, "unshare", "alpha", "notes", "beta") == {"result": "ok"}
     assert bridge(status, token) == {**reply, "grants": []}
     assert bridge(grant, token)["result"] == "ok"
     assert bridge({"op": "pair-end"}, token) == {"result": "ok"}
@@ -564,7 +566,16 @@ def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credential
     pending_code = code()
 
     assert rows(store, "SELECT source, recipient FROM shares") == [(alpha, beta)]
-    persisted = str(rows(store, "SELECT * FROM audit"))
+    events = rows(store, "SELECT caller, op, principal, action, result FROM audit")
+    assert [(caller, op, principal, action, result) for caller, op, principal, action, result in events
+            if op.startswith("pair-")] == [
+        ("owner-ui", op, None, "other", "ok") for op in
+        ("pair-issue", "pair-issue", "pair-redeem", "pair-end", "pair-issue", "pair-redeem",
+         "pair-issue", "pair-redeem", "pair-issue")
+    ]
+    for op in ("folder-status", "share", "unshare"):
+        assert ("owner-ui", op, alpha, "other", "ok") in events
+    persisted = str(events)
     assert all(secret not in persisted for secret in (first_code, second_code, token, third_code,
                                                       fresh_token, live_code, live_token, pending_code))
     for clean_config in (config, {"node_uid": 12303, "folders": folders}):
@@ -572,3 +583,41 @@ def test_folder_pairing_only_allows_enrolled_peers_and_current_memory_credential
         assert folder_peer(restarted, "owner", {**status, "token": live_token}, bridge_uid) == denied
         assert folder_peer(restarted, "owner", {"op": "pair-redeem", "code": pending_code}, bridge_uid) == denied
         assert rows(store, "SELECT source, recipient FROM shares") == [(alpha, beta)]
+
+
+def test_folder_pairing_audit_failure_withholds_authority_and_does_not_undo_signout(store, folders, monkeypatch):
+    owner_uid, bridge_uid = 12301, 12302
+    b = broker.Broker(store, node_uid=12303, folders=folders, folder_peers=(owner_uid, bridge_uid))
+    enrolled(b, "alpha")
+    issue = {"op": "pair-issue"}
+
+    def fail_commit():
+        raise sqlite3.OperationalError("fixture audit failure")
+
+    def owner_request():
+        return folder_peer(b, "owner-pair", issue, owner_uid)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(b.writer, "commit", fail_commit)
+        assert owner_request() == {"result": "storage-error"}
+        assert b.folder_pairing.code is None
+
+    code = owner_request()["code"]
+    redeem = {"op": "pair-redeem", "code": code}
+    with monkeypatch.context() as fault:
+        fault.setattr(b.writer, "commit", fail_commit)
+        assert folder_peer(b, "owner", redeem, bridge_uid) == {"result": "storage-error"}
+        assert b.folder_pairing.session is None
+
+    token = folder_peer(b, "owner", redeem, bridge_uid)["token"]
+    pending_code = owner_request()["code"]
+    status = {"op": "folder-status", "wolt": "alpha", "token": token}
+    assert folder_peer(b, "owner", status, bridge_uid)["result"] == "ok"
+    with monkeypatch.context() as fault:
+        fault.setattr(b.writer, "commit", fail_commit)
+        assert folder_peer(b, "owner", {"op": "pair-end", "token": token}, bridge_uid) == {"result": "storage-error"}
+    assert folder_peer(b, "owner", status, bridge_uid) == {"result": "denied"}
+    assert folder_peer(b, "owner", {**redeem, "code": pending_code}, bridge_uid) == {"result": "denied"}
+    assert rows(store, "SELECT op FROM audit WHERE op LIKE 'pair-%' ORDER BY seq") == [
+        ("pair-issue",), ("pair-redeem",), ("pair-issue",),
+    ]

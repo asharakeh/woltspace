@@ -554,9 +554,14 @@ def start_tunnel_report(wolts_dir: Path, env: dict[str, str]) -> threading.Threa
 # Phase 2 — node
 # ---------------------------------------------------------------------------
 
+def _container_data_root() -> Path:
+    return Path(get_env("WOLTSPACE_WOLTS_DIR") or DEFAULT_WOLTS_DIR).expanduser().resolve()
+
+
+
 def run_node_phase() -> int:
     woltspace_dir = resolve_install_root(os.environ.get("WOLTSPACE_DIR"))
-    wolts_dir = Path(get_env("WOLTSPACE_WOLTS_DIR") or DEFAULT_WOLTS_DIR)
+    wolts_dir = _container_data_root()
     env_file_keys = None
     if os.environ.get("WOLTSPACE_FEATURE_ISOLATION") == "true":
         from .supervisor import load_environment
@@ -626,11 +631,13 @@ def main() -> int:
     if os.getuid() == 0:
         from .lodge_storage import data_lock
 
+        wolts_dir = _container_data_root()
         with ExitStack() as stack:
             try:
-                stack.enter_context(data_lock(DEFAULT_WOLTS_DIR, exclusive=False))
+                stack.enter_context(data_lock(wolts_dir, exclusive=False))
             except BlockingIOError:
                 print("Lodge data is locked for offline recovery.", file=sys.stderr)
                 return 1
+            os.environ.update(export_both({"WOLTSPACE_WOLTS_DIR": str(wolts_dir)}))
             return run_root_phase()
     return run_node_phase()

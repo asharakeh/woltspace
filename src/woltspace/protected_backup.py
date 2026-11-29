@@ -318,20 +318,23 @@ def restore_pair(data_root, policy, folders, normal_target, normal, protected,
         _sync_tree(staged.ordinary_stage)
         with _archive_input(staged.registry) as registry:
             os.fsync(registry.fileno())
-        staged.promoting = True  # from here any failure retains the admission gate
-        for entry in sorted(staged.folders.iterdir()):
-            entry.rename(folders / entry.name)
-        os.chown(folders, *SERVICE)
-        _sync_directory(folders)
-        staged.ordinary_stage.rename(normal_target)
-        _sync_directory(data_root)
-        staged.registry.rename(policy / REGISTRY)
-        os.chown(policy, *SERVICE)
-        _sync_directory(policy)
-        shutil.rmtree(folders / STAGE)
-        _sync_directory(folders)
-        shutil.rmtree(data_root / STAGE)
-        _sync_directory(data_root)
-        shutil.rmtree(policy / STAGE)
-        _sync_directory(policy)
+        # The restored data directory can itself be the writable boot mount.
+        # Its inode keeps this lease when the containing directory is renamed.
+        with data_lock(staged.ordinary_stage / backup.ARCHIVE_ROOT, exclusive=True):
+            staged.promoting = True  # from here any failure retains the admission gate
+            for entry in sorted(staged.folders.iterdir()):
+                entry.rename(folders / entry.name)
+            os.chown(folders, *SERVICE)
+            _sync_directory(folders)
+            staged.ordinary_stage.rename(normal_target)
+            _sync_directory(data_root)
+            staged.registry.rename(policy / REGISTRY)
+            os.chown(policy, *SERVICE)
+            _sync_directory(policy)
+            shutil.rmtree(folders / STAGE)
+            _sync_directory(folders)
+            shutil.rmtree(data_root / STAGE)
+            _sync_directory(data_root)
+            shutil.rmtree(policy / STAGE)
+            _sync_directory(policy)
         return staged.pair_id

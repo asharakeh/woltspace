@@ -357,3 +357,28 @@ def test_current_schema_and_v3_restore_without_migrating_staged_bytes(
         with stage(p, normal, archive, digest) as result:
             assert result.registry.read_bytes() == original
             assert protected._registry(result.registry) == version
+
+
+def test_promoted_ordinary_inode_stays_locked_until_policy_admission(pair_paths, fake_age, monkeypatch):
+    from woltspace.lodge_storage import data_lock
+
+    p = pair_paths
+    plain, archive, digest = make_pair(p)
+    original_rename = type(p["data"]).rename
+    final_root = p["new-normal"] / "wolts"
+    observed = []
+
+    def observe(path, target):
+        result = original_rename(path, target)
+        if target == p["new-normal"]:
+            with pytest.raises(BlockingIOError):
+                with data_lock(final_root, exclusive=False):
+                    pytest.fail("ordinary root was admitted during promotion")
+            observed.append(final_root)
+        return result
+
+    monkeypatch.setattr(type(p["data"]), "rename", observe)
+    assert publish(p, plain, archive, digest) == "pair-one"
+    assert observed == [final_root]
+    with data_lock(final_root, exclusive=False):
+        assert (p["new-policy"] / "registry.db").is_file()

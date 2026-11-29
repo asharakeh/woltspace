@@ -349,6 +349,8 @@ class TestPhaseDispatch:
     def _root_tools(self, monkeypatch, tmp_path):
         """Tools resolve only through ROOT_PATH, never the image's PATH."""
         monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
+        monkeypatch.delenv("WOLTSPACE_WOLTS_DIR", raising=False)
+        monkeypatch.delenv("WOLTS_DIR", raising=False)
         monkeypatch.setattr(boot.shutil, "which", lambda name, path=None:
                             f"/root-path/{name}" if path == boot.ROOT_PATH else None)
 
@@ -447,21 +449,35 @@ def test_the_image_boots_through_tini():
 
 
 @pytest.mark.parametrize("isolation", ["true", "false"])
-def test_offline_data_lock_excludes_common_entry(tmp_path, monkeypatch, isolation):
+@pytest.mark.parametrize("override", [None, "WOLTSPACE_WOLTS_DIR", "WOLTS_DIR"])
+def test_offline_data_lock_excludes_common_entry(tmp_path, monkeypatch, isolation, override):
     from woltspace.lodge_storage import data_lock
 
     monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", isolation)
     monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
     monkeypatch.setattr(boot.os, "getuid", lambda: 0)
+    monkeypatch.delenv("WOLTSPACE_WOLTS_DIR", raising=False)
+    monkeypatch.delenv("WOLTS_DIR", raising=False)
+    root = tmp_path
+    if override is not None:
+        root = tmp_path / "override"
+        root.mkdir()
+        alias = tmp_path / "configured"
+        alias.symlink_to(root, target_is_directory=True)
+        monkeypatch.setenv(override, str(alias))
+        if override == "WOLTSPACE_WOLTS_DIR":
+            monkeypatch.setenv("WOLTS_DIR", str(tmp_path))
 
     def admitted():
+        assert boot._container_data_root() == root
+        assert boot.os.environ["WOLTSPACE_WOLTS_DIR"] == boot.os.environ["WOLTS_DIR"] == str(root)
         with pytest.raises(BlockingIOError):
-            with data_lock(tmp_path, exclusive=True):
+            with data_lock(root, exclusive=True):
                 pytest.fail("entry released its shared lock")
         return 7
 
     monkeypatch.setattr(boot, "run_root_phase", admitted)
-    with data_lock(tmp_path, exclusive=True):
+    with data_lock(root, exclusive=True):
         assert boot.main() == 1
     assert boot.main() == 7
 

@@ -4,16 +4,16 @@ A trusted supervisor supplies durable enrollment and verified storage identity.
 The node tree, process environment and caller's isolation flag cannot supply
 that authority. The supervisor must hold the startup context for its lifetime.
 """
-from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, replace
-from enum import Enum
 import fcntl
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import tempfile
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, replace
+from enum import Enum
+from pathlib import Path
 
 from . import broker_startup, dummy_broker
 from .lodge_storage import startup_data_locks
@@ -65,7 +65,9 @@ class RecoveryIdentity:
 
 FIRST_ABORT = "aborted-before-first-commit"
 UNUSED_ROLLBACK = "rolling-back-unused"
-STATES = ("preparing", "committed", "aborted", FIRST_ABORT, "rolling-back", "rolled-back", UNUSED_ROLLBACK)
+UNUSED_ROLLED_BACK = "rolled-back-unused"
+STATES = ("preparing", "committed", "aborted", FIRST_ABORT, "rolling-back", "rolled-back",
+          UNUSED_ROLLBACK, UNUSED_ROLLED_BACK)
 FIRST_USE_CLASSES = frozenset({"broker", "node", "worker", "mutation", "publication"})
 
 
@@ -91,7 +93,7 @@ class MigrationRecord:
 
     @property
     def active(self):
-        return self.earlier if self.state in ("aborted", FIRST_ABORT, "rolled-back") else self.identity
+        return self.earlier if self.state in ("aborted", FIRST_ABORT, "rolled-back", UNUSED_ROLLED_BACK) else self.identity
 
 
 def _decode_identity(payload):
@@ -218,6 +220,52 @@ def _stopped_record(parent, data_root, identity, verify_stopped, wolts_dir):
         yield fd, name, _read_record(fd, name, identity.lodge)
 
 
+def record_ordinary_successor(parent, data_root, lodge, migrated, verify_stopped, capture_predecessor, *, wolts_dir=None):
+    """Capture current ordinary storage and bind a fresh pair to the next attempt.
+
+    The trusted callback captures and verifies both archive members under this
+    lease. It must verify enrollment, ordinary roots and routing, and sealed
+    custody against the completed prior record before returning a witness.
+    """
+    if not _matches(LODGE_ID, lodge):
+        raise ValueError("invalid migration lodge")
+    probe = RecoveryIdentity(lodge, 0, "ordinary", "0" * 64, "0" * 64, migrated)
+    if not probe.migrated:
+        raise ValueError("successor requires selected protected IDs")
+    with _stopped_record(parent, data_root, probe, verify_stopped, wolts_dir) as (fd, name, previous):
+        if previous is not None and previous.state == "preparing" and previous.identity.migrated == migrated:
+            history = _read_record(fd, _outcome_name(previous.identity, previous.identity.generation - 1), lodge)
+            if (history is not None and history.identity.generation + 1 == previous.identity.generation
+                    and _ordinary_terminal(fd, history)):
+                os.fsync(fd)
+                return previous.identity
+        if previous is None or not _ordinary_terminal(fd, previous):
+            raise ValueError("successor requires completed ordinary recovery")
+        earlier = capture_predecessor(previous)
+        if (type(earlier) is not RecoveryIdentity or earlier.lodge != lodge or earlier.generation != 0
+                or earlier.migrated or earlier.pair == previous.earlier.pair):
+            raise ValueError("successor requires a fresh verified ordinary predecessor")
+        identity = replace(earlier, generation=previous.identity.generation + 1, migrated=migrated)
+        history_name = _outcome_name(identity, previous.identity.generation)
+        history = _read_record(fd, history_name, lodge)
+        if history is None:
+            _publish(parent, fd, history_name, previous)
+        elif history != previous:
+            raise ValueError("ordinary recovery history differs")
+        _publish(parent, fd, name, MigrationRecord("preparing", identity, earlier))
+        return identity
+
+
+def _outcome_name(identity, generation):
+    return f"{identity.lodge}-{generation}-outcome.json"
+
+
+def _ordinary_terminal(fd, record):
+    return ((record.state == FIRST_ABORT and _read_use(fd, record.identity, record.earlier) in (None, "unused"))
+            or (record.state == UNUSED_ROLLED_BACK and not record.earlier.migrated
+                and _read_use(fd, record.identity, record.earlier) == "unused"))
+
+
 def record_transition(parent, data_root, identity, state, verify_stopped, *, wolts_dir=None, earlier=None,
                       observe_storage=None):
     """Record intent or commit in its own offline lease; do not nest it in another lease."""
@@ -251,7 +299,9 @@ def record_transition(parent, data_root, identity, state, verify_stopped, *, wol
                     raise ValueError("initial intent requires the exact earlier ordinary recovery identity")
                 next_record = MigrationRecord(state, identity, earlier)
             else:
-                if (previous.state not in ("committed", "aborted", FIRST_ABORT, "rolled-back")
+                if _ordinary_terminal(fd, previous):
+                    raise ValueError("ordinary successor requires fresh predecessor capture")
+                if (previous.state not in ("committed", "aborted", FIRST_ABORT, "rolled-back", UNUSED_ROLLED_BACK)
                         or identity.generation != previous.identity.generation + 1
                         or not set(previous.active.migrated) <= set(identity.migrated)
                         or earlier is not None and earlier != previous.active):
@@ -342,6 +392,23 @@ def begin_unused_rollback(parent, data_root, identity, verify_stopped, observe_s
         _publish(parent, fd, name, replace(record, state=UNUSED_ROLLBACK))
 
 
+def finish_unused_rollback(parent, data_root, identity, verify_stopped, observe_predecessor, *, wolts_dir=None):
+    """Publish the restored predecessor after a fresh observation on the stopped lease."""
+    if not isinstance(identity, RecoveryIdentity) or not identity.migrated:
+        raise ValueError("invalid unused rollback identity")
+    with _stopped_record(parent, data_root, identity, verify_stopped, wolts_dir) as (fd, name, record):
+        if (record is None or record.identity != identity or record.state not in (UNUSED_ROLLBACK, UNUSED_ROLLED_BACK)
+                or _read_use(fd, identity, record.earlier) != "unused"):
+            raise ValueError("rollback requires matching unused rollback intent")
+        observed = observe_predecessor(record.earlier)
+        if type(observed) is not RecoveryIdentity or observed != record.earlier:
+            raise ValueError("unused rollback did not restore the verified predecessor")
+        if record.state == UNUSED_ROLLED_BACK:
+            os.fsync(fd)
+        else:
+            _publish(parent, fd, name, replace(record, state=UNUSED_ROLLED_BACK))
+
+
 def _decision(record, enrolled, observed, isolated, authority_fd):
     if record is None:
         return Admission.LEGACY if not enrolled and observed is None else Admission.UNAVAILABLE
@@ -356,7 +423,9 @@ def _decision(record, enrolled, observed, isolated, authority_fd):
         return Admission.PREPARING
     if observed is None:
         return Admission.UNAVAILABLE
-    if record.state == FIRST_ABORT:
+    if record.state == UNUSED_ROLLED_BACK and _read_use(authority_fd, record.identity, record.earlier) != "unused":
+        return Admission.UNAVAILABLE
+    if record.state == FIRST_ABORT or (record.state == UNUSED_ROLLED_BACK and not identity.migrated):
         return Admission.ORDINARY_RECOVERY
     if not identity.migrated:
         return Admission.UNAVAILABLE

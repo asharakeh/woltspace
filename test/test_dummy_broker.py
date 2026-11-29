@@ -777,6 +777,45 @@ def test_launch_selector_carries_only_the_bound_conversation(store, owner):
     until(lambda: not b.authz.bindings)
 
 
+def test_managed_redeem_adds_only_the_broker_bound_wolt_name(store, owner, monkeypatch):
+    b = broker.Broker(store, node_uid=os.getuid())
+    principal = enrolled(b, "alpha")
+    conversation = "11223344-5566-7788-99aa-bbccddeeff00"
+    selector = {"session": "alpha-managed", "attempt": "a" * 12}
+    opened = dict(selector, op="launch-open", wolt="alpha", conversation=conversation)
+    redeem = dict(selector, op="launch-redeem", managed=True)
+    assert launch_exchange(b, opened, "launch") == ("ok", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(broker, "ADMIN_UID", -1)
+        assert launch_exchange(b, redeem, "admin") == ("denied", None)
+    assert launch_exchange(b, redeem, "launch") == ("invalid", None)
+    assert launch_exchange(b, dict(redeem, managed="true"), "admin") == ("invalid", None)
+    assert launch_exchange(b, dict(redeem, wolt="beta"), "admin") == ("invalid", None)
+    reply, endpoint = launch_exchange(b, redeem, "admin", metadata=True)
+    with endpoint:
+        assert reply == {"result": "ok", "principal": principal, "conversation": conversation, "wolt": "alpha"}
+        assert "wolt" not in json.loads(endpoint.recv(512))
+    until(lambda: not b.authz.bindings)
+
+
+def test_managed_redeem_refuses_changed_name_or_unbound_conversation(store, owner):
+    b = broker.Broker(store, node_uid=os.getuid())
+    enrolled(b, "alpha")
+    selector = {"session": "alpha-managed", "attempt": "a" * 12}
+    opened = dict(selector, op="launch-open", wolt="alpha")
+    redeem = dict(selector, op="launch-redeem", managed=True)
+    assert launch_exchange(b, opened, "launch") == ("ok", None)
+    assert launch_exchange(b, redeem, "admin") == ("denied", None)
+    selector["attempt"] = "b" * 12
+    conversation = "11223344-5566-7788-99aa-bbccddeeff00"
+    opened.update(selector, conversation=conversation)
+    assert launch_exchange(b, opened, "launch") == ("ok", None)
+    assert op(b, "rename", "alpha", to="beta") == "ok"
+    redeem.update(selector)
+    assert launch_exchange(b, redeem, "admin") == ("denied", None)
+    assert not b.authz.bindings
+
+
 def test_launch_selectors_refuse_wrong_peer_replaced_cancelled_and_expired(store, owner, monkeypatch):
     b = broker.Broker(store, node_uid=-1)
     enrolled(b, "alpha")

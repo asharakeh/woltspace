@@ -1127,18 +1127,23 @@ class LaunchAttempts:
                 return reply
             deadline = now + ATTEMPT_TTL
             self.seen[selector] = deadline
-            self.pending[session] = principal, attempt, deadline, conversation
+            self.pending[session] = principal, attempt, deadline, conversation, wolt
             return reply
 
-    def redeem(self, session, attempt):
+    def redeem(self, session, attempt, *, managed=False):
         with self.lock:
             current = self.pending.get(session)
             if not current or current[1] != attempt:
                 return self.decision("host-admin", "launch-redeem", "denied"), None
             del self.pending[session]
-            principal, _, expires, conversation = current
+            principal, _, expires, conversation, wolt = current
             if expires <= time.monotonic():
                 return self.decision("host-admin", "launch-redeem", "denied", principal), None
+            if managed:
+                with self.authz.lock:
+                    name_matches = self.authz.names.get(wolt) == principal
+                if not name_matches or conversation is None:
+                    return self.decision("host-admin", "launch-redeem", "denied", principal), None
             try:
                 issuer, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             except OSError:
@@ -1149,6 +1154,8 @@ class LaunchAttempts:
                 if result == {"result": "ok"}:
                     if conversation is not None:
                         result = {**result, "principal": principal, "conversation": conversation}
+                    if managed:
+                        result["wolt"] = wolt
                     return result, worker
             except BaseException:
                 worker.close()
@@ -1240,13 +1247,14 @@ class Broker:
                 reply = (self.launch_control(request) if uid == self.node_uid and not descriptors
                          else self.launch_attempts.decision("worker", "launch-control", "denied"))
             elif route == "admin" and op == "launch-redeem":
-                selector = self.launch_selector(request)
+                managed = isinstance(request, dict) and request.get("managed") is True
+                selector = self.launch_selector(request, *(("managed",) if managed else ()))
                 if not owner:
                     reply = self.launch_attempts.decision("worker", "launch-redeem", "denied")
                 elif not selector or descriptors:
                     reply = self.launch_attempts.decision(caller, "launch-redeem", "invalid")
                 else:
-                    reply, endpoint = self.launch_attempts.redeem(*selector)
+                    reply, endpoint = self.launch_attempts.redeem(*selector, managed=managed)
             elif route == "create":  # any caller, ordinary create steps only; approval stays on the admin route
                 reply = (self.create("worker", request) if op in ORDINARY and not descriptors
                          else self.record("worker", "other", "denied"))

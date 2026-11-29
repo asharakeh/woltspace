@@ -103,6 +103,21 @@ def test_invalid_installation_never_executes_installed_code(monkeypatch, capsys)
     assert capsys.readouterr().err == "Native Python installation is unavailable\n"
 
 
+@pytest.mark.parametrize(("action", "diagnostics", "suffix"), [
+    ("check-mode", "1", " (tree-mode)"), ("check-mode", "", ""), ("serve", "1", ""),
+])
+def test_validation_diagnostics_are_fixed_and_fixture_only(monkeypatch, capsys, action, diagnostics, suffix):
+    def bad_tree():
+        raise boot._UnsafeInstallation("tree-mode")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot, "_trusted_path", lambda _: SimpleNamespace(st_mode=0o100644))
+    monkeypatch.setattr(boot, "verify_tree", bad_tree)
+    monkeypatch.setenv("WOLTSPACE_NATIVE_FIXTURE_DIAGNOSTICS", diagnostics)
+    assert boot.main([action]) == 255
+    assert capsys.readouterr().err == f"Native Python installation is unavailable{suffix}\n"
+
+
 def test_bootstrap_refuses_before_import_when_its_own_file_is_not_regular(monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(boot, "_trusted_path", lambda _: SimpleNamespace(st_mode=0o120777))

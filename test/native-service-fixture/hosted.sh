@@ -2,9 +2,14 @@
 # Exact native service setup and removal on a fresh disposable systemd VM.
 set -Eeuo pipefail
 
+preflight_refused() {
+    printf '::error::broker-smoke phase=preflight line=%s\n' "$1"
+    exit 1
+}
+
 if [[ ${GITHUB_ACTIONS:-} != true || $(cat /proc/1/comm) != systemd || $(id -un) != runner ]]; then
     echo "This fixture requires a disposable hosted systemd runner."
-    exit 1
+    preflight_refused "$LINENO"
 fi
 
 unit=woltspace-isolation.service
@@ -23,15 +28,16 @@ owned_roots=("$config" "$install_root" /var/lib/woltspace-node /var/lib/woltspac
 owned_files=(/run/woltspace-launch.sock "/etc/systemd/system/$unit"
     /etc/sysusers.d/woltspace-isolation.conf /etc/tmpfiles.d/woltspace-isolation.conf)
 for path in "${owned_roots[@]}" "${owned_files[@]}"; do
-    [[ ! -e $path && ! -L $path ]]
+    [[ ! -e $path && ! -L $path ]] || preflight_refused "$LINENO"
 done
 for name in woltspace-node woltspace-broker woltspace-worker woltspace-owner-bridge; do
-    if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then exit 1; fi
+    if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null; then preflight_refused "$LINENO"; fi
 done
 
 cleanup() {
     local status=$? path name
     trap - EXIT
+    trap - ERR
     set +e
     if [[ -n $occupant ]]; then
         kill "$occupant" 2>/dev/null
@@ -119,8 +125,31 @@ echo 'PASS group-writable installed Python tree refuses before service setup'
 
 phase=bootstrap-check
 mode_status=0
-product check-mode || mode_status=$?
-[[ $mode_status == 1 ]]
+mode_output=$(run env WOLTSPACE_NATIVE_FIXTURE_DIAGNOSTICS=1 /usr/bin/python3 -IBS "$bootstrap" check-mode 2>&1) ||
+    mode_status=$?
+if [[ $mode_status != 1 || -n $mode_output ]]; then
+    case "$mode_output" in
+        "Native Python installation is unavailable (tree-owner)") phase=bootstrap-owner ;;
+        "Native Python installation is unavailable (tree-mode)") phase=bootstrap-mode ;;
+        "Native Python installation is unavailable (ancestor-type)") phase=bootstrap-ancestor ;;
+        "Native Python installation is unavailable (root-type)") phase=bootstrap-root ;;
+        "Native Python installation is unavailable (system-python)") phase=bootstrap-system-python ;;
+        "Native Python installation is unavailable (link-parent)") phase=bootstrap-link-parent ;;
+        "Native Python installation is unavailable (link-escape)") phase=bootstrap-link-escape ;;
+        "Native Python installation is unavailable (link-target)") phase=bootstrap-link-target ;;
+        "Native Python installation is unavailable (tree-type)") phase=bootstrap-file-type ;;
+        "Native Python installation is unavailable (venv-python)") phase=bootstrap-venv-python ;;
+        "Native Python installation is unavailable (settings-type)") phase=bootstrap-settings-type ;;
+        "Native Python installation is unavailable (settings-size)") phase=bootstrap-settings-size ;;
+        "Native Python installation is unavailable (settings-format)") phase=bootstrap-settings-format ;;
+        "Native Python installation is unavailable (settings-home)") phase=bootstrap-settings-home ;;
+        "Native Python installation is unavailable (settings-site)") phase=bootstrap-settings-site ;;
+        "Native Python installation is unavailable (self-file)") phase=bootstrap-self-file ;;
+        "Native Python installation is unavailable (unclassified)") phase=bootstrap-unclassified ;;
+        *) phase=bootstrap-unknown-status ;;
+    esac
+    false
+fi
 
 phase=host-check
 run "$python" -IB -m woltspace isolation-host-check

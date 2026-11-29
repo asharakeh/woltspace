@@ -59,11 +59,12 @@ def test_first_native_boot_refuses_old_files_added_after_setup(enrolled, monkeyp
         service._seal_fresh(enrolled)
 
 
-@pytest.mark.parametrize("mode", ["disabled", "missing", "preparing", "fresh"])
+@pytest.mark.parametrize("mode", ["disabled", "missing", "preparing", "fresh", "unwired"])
 def test_supervised_entry_opens_no_native_worker_before_proven_fresh_admission(enrolled, monkeypatch, mode):
     calls = []
+    monkeypatch.setattr(service, "ROLE_CONSUMERS", mode != "unwired")  # unwired: as shipped in this slice
     monkeypatch.setattr(service, "_enabled", lambda: mode != "disabled")
-    if mode == "fresh":
+    if mode in ("fresh", "unwired"):
         service.enroll_fresh(enrolled)
     admission = service.import_admission.Admission.PREPARING if mode == "preparing" else service.import_admission.Admission.LEGACY
     monkeypatch.setattr(service.import_admission, "startup_admission", lambda *args, **kwargs: nullcontext(admission))
@@ -182,3 +183,7 @@ def test_protected_ready_callback_follows_real_listener_bind(monkeypatch, state)
         else:
             Supervisor._serve_protected(uvicorn, app, options, ready)
     assert notifications == (["listening"] if state == "ready" else [])
+
+
+def test_this_slice_ships_with_native_startup_refused():
+    assert service.ROLE_CONSUMERS is False  # broker, launcher and fences do not take the enrolled ids yet

@@ -11,19 +11,18 @@ import re
 import stat
 import subprocess
 
-from . import broker_startup, dummy_broker, native_bootstrap, protected_launcher
+from . import broker_startup, dummy_broker, native_accounts, native_bootstrap, protected_launcher
 from .doctor import DoctorCheck
 
-IDENTITIES = {broker_startup.SERVICE: "woltspace-broker", protected_launcher.WORKER_UID: "woltspace-worker"}
 ADMIN_GROUPS = {"root", "admin", "wheel", "sudo", "docker", "disk", "lxd"}
 LOCAL_FILESYSTEMS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "tmpfs"}
-TARGETS = {
-    dummy_broker.POLICY_DIR: (broker_startup.SERVICE, 0o700),
-    broker_startup.FOLDERS: (broker_startup.SERVICE, 0o700),
-    broker_startup.STORE.parent: (broker_startup.SERVICE, 0o700),
-    dummy_broker.SOCKET.parent: (broker_startup.SERVICE, 0o711),
-    protected_launcher.ENGINE_STATE: (0, 0o711),
-    Path("/opt/woltspace"): (0, None),
+TARGETS = {  # owner: the enrolled policy-service role, or root
+    dummy_broker.POLICY_DIR: ("service", 0o700),
+    broker_startup.FOLDERS: ("service", 0o700),
+    broker_startup.STORE.parent: ("service", 0o700),
+    dummy_broker.SOCKET.parent: ("service", 0o711),
+    protected_launcher.ENGINE_STATE: ("root", 0o711),
+    Path("/opt/woltspace"): ("root", None),
 }
 PYTHONS = (Path("/usr/bin/python3"), Path("/usr/local/bin/python3"))
 
@@ -72,19 +71,6 @@ def _lookup(get, key):
         return None
 
 
-def _identity_available(number, name, users, groups):
-    user, group = _lookup(pwd.getpwuid, number), _lookup(grp.getgrgid, number)
-    named_user, named_group = _lookup(pwd.getpwnam, name), _lookup(grp.getgrnam, name)
-    return ((user is None or (user.pw_name == name and user.pw_gid == number))
-            and (group is None or group.gr_name == name)
-            and (named_user is None or named_user.pw_uid == number)
-            and (named_group is None or named_group.gr_gid == number)
-            and all(p.pw_name == name and p.pw_uid == p.pw_gid == number for p in users
-                    if p.pw_uid == number or p.pw_name == name)
-            and all(g.gr_name == name and g.gr_gid == number for g in groups
-                    if g.gr_gid == number or g.gr_name == name))
-
-
 def _mount_types():
     mounts = {}
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -94,7 +80,7 @@ def _mount_types():
     return mounts
 
 
-def _target_available(path, uid, mode, mounts):
+def _target_available(path, owner, mode, mounts):
     try:
         ancestor = path.parent
         for candidate in (ancestor, *ancestor.parents):
@@ -110,7 +96,7 @@ def _target_available(path, uid, mode, mounts):
         except FileNotFoundError:
             resolved = path.resolve()
         else:
-            if (not stat.S_ISDIR(info.st_mode) or (info.st_uid, info.st_gid) != (uid, uid)
+            if (not stat.S_ISDIR(info.st_mode) or owner is None or (info.st_uid, info.st_gid) != owner
                     or (stat.S_IMODE(info.st_mode) != mode if mode is not None else info.st_mode & 0o022)):
                 return False
             resolved = path.resolve(strict=True)
@@ -124,7 +110,7 @@ def _node_checks(name):
     if not name:
         return [DoctorCheck("node-privileges", "warn", "No candidate node account selected")]
     node = _lookup(pwd.getpwnam, name)
-    if node is None or {node.pw_uid, node.pw_gid} & {0, *IDENTITIES}:
+    if node is None or 0 in {node.pw_uid, node.pw_gid}:
         return [_check("node-identity", False, "Candidate node account is missing or uses a reserved identity")]
     try:
         groups = [_lookup(grp.getgrgid, gid) for gid in os.getgrouplist(name, node.pw_gid)]
@@ -164,7 +150,11 @@ def run_host_check(node_user=None):
     except (OSError, ValueError, IndexError):
         mounts = {}
     python, seccomp = _runtime()
-    users, groups = pwd.getpwall(), grp.getgrall()
+    try:  # a fresh host has no enrollment yet; its role-owned targets must then be absent
+        service = native_accounts.load()["service"]
+        owners = {"root": (0, 0), "service": (service.uid, service.gid)}
+    except (OSError, ValueError):
+        owners = {"root": (0, 0)}
     return [
         _check("architecture", supported, "Native isolation requires x86_64"),
         _check("landlock", abi >= 6, f"Landlock ABI {max(abi, 0)} detected, ABI 6 required"),
@@ -172,9 +162,9 @@ def run_host_check(node_user=None):
         _check("system-python", python, "Protected system Python 3.11+ with tar extraction filters"),
         _install_root_check(),
         _check("libseccomp", seccomp, "libseccomp.so.2 loads in a clean system Python"),
-        *(_check(f"identity-{number}", _identity_available(number, name, users, groups), f"UID and GID {number} for {name}")
-          for number, name in IDENTITIES.items()),
-        *(_check(str(path), _target_available(path, uid, mode, mounts), "Safe target on a known local filesystem")
-          for path, (uid, mode) in TARGETS.items()),
+        *(_check(f"account-{role}", native_accounts.available(role), f"{name} absent or exactly enrolled")
+          for role, name in native_accounts.ROLES.items()),
+        *(_check(str(path), _target_available(path, owners.get(role), mode, mounts), "Safe target on a known local filesystem")
+          for path, (role, mode) in TARGETS.items()),
         *_node_checks(node_user),
     ]

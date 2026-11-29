@@ -15,7 +15,8 @@ def test_unit_and_fixed_accounts_match_managed_service_paths():
     assert unit["Service"]["ExecCondition"] == f"{bootstrap} check-mode"
     assert unit["Service"]["KillMode"] == "mixed"
     assert unit["Service"]["NoNewPrivileges"] == "yes"
-    assert b"woltspace-broker 990" in setup.USERS and b"woltspace-worker 991" in setup.USERS
+    assert b"u woltspace-broker - " in setup.USERS and b"u woltspace-worker - " in setup.USERS  # allocated by name
+    assert not any(line.split()[2] != b"-" for line in setup.USERS.splitlines())
     assert b"/var/lib/woltspace-workspaces 0700" in setup.DIRS
     assert set(setup.manifest()) == {setup.BOOTSTRAP_PATH, setup.UNIT_PATH, setup.USERS_PATH, setup.DIRS_PATH}
 
@@ -52,7 +53,12 @@ def test_install_requires_root_before_opening_any_host_file(monkeypatch):
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_install_enrolls_before_enabling_and_starts_only_when_chosen(monkeypatch, enabled):
-    from woltspace import isolation_host_check, native_service, native_service_config
+    from woltspace import (
+        isolation_host_check,
+        native_accounts,
+        native_service,
+        native_service_config,
+    )
 
     events = []
     monkeypatch.setattr(setup.os, "geteuid", lambda: 0)
@@ -62,9 +68,12 @@ def test_install_enrolls_before_enabling_and_starts_only_when_chosen(monkeypatch
     monkeypatch.setattr(setup, "install_files", lambda: events.append(("files",)))
     monkeypatch.setattr(setup, "_command", lambda *args: events.append(args))
     monkeypatch.setattr(native_service, "enroll_fresh", lambda config: events.append((config,)))
+    monkeypatch.setattr(native_accounts, "prepare", lambda: events.append(("accounts-pending",)))
+    monkeypatch.setattr(native_accounts, "complete", lambda: events.append(("accounts-enrolled",)))
     monkeypatch.setattr(native_service, "_enabled", lambda: enabled)
     setup.install_native()
-    assert events == [("files",), (setup.SYSUSERS, setup.USERS_PATH), (setup.TMPFILES, "--create", setup.DIRS_PATH),
+    assert events == [("files",), ("accounts-pending",), (setup.SYSUSERS, setup.USERS_PATH), ("accounts-enrolled",),
+                      (setup.TMPFILES, "--create", setup.DIRS_PATH),
                       ("enrolled",), (setup.SYSTEMCTL, "daemon-reload"), (setup.SYSTEMCTL, "enable", setup.UNIT_NAME),
                       *([(setup.SYSTEMCTL, "start", setup.UNIT_NAME)] if enabled else [])]
 

@@ -273,3 +273,24 @@ def test_stock_refused_redeem_is_an_exact_pre_spawn_failure(monkeypatch):
         selector = {"op": "launch-redeem", "session": "alpha", "attempt": "a" * 12}
         with pytest.raises(launcher.NoOwnedLaunch):
             launcher.spawn(server, os.getuid(), selector, stock=True)
+
+
+def test_native_launcher_without_fixture_refuses_before_listening_or_redeeming(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    native = SimpleNamespace(node=SimpleNamespace(uid=os.getuid()))
+    selector = {"op": "launch-redeem", "session": "alpha", "attempt": "a" * 12}
+
+    def unexpected(*_args, **_options):
+        pytest.fail("an engine became available without an adapter")
+
+    monkeypatch.setattr(launcher, "stock_enabled", lambda: False)
+    monkeypatch.setattr(launcher.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(launcher.dummy_broker, "listen", unexpected)
+    monkeypatch.setattr(launcher, "redeem", unexpected)
+    with pytest.raises(ValueError, match="protected launch refused"):
+        launcher.serve(native=native)
+    with pytest.raises(launcher.NoOwnedLaunch, match="protected launch refused"):
+        launcher.spawn(None, os.getuid(), selector, native=native)

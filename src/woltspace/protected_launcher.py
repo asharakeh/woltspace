@@ -242,15 +242,17 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None):
     selector = request(conn, node_uid) if selector is None else selector
     if selector["op"] != "launch-redeem":
         raise ValueError("protected launch refused")
+    managed_launch = native is not None
+    tracked = managed_launch or stock
+    if managed_launch and not stock:
+        raise NoOwnedLaunch("protected launch refused")
     try:
-        if native is None:
+        if not managed_launch:
             fd, identity = redeem(json.dumps(selector).encode() + b"\n")
         else:
-            if not stock:
-                raise ValueError("protected launch refused")
             fd, identity = redeem(json.dumps({**selector, "managed": True}).encode() + b"\n", managed=True)
     except (OSError, ValueError, RecursionError) as error:
-        if stock:
+        if tracked:
             raise NoOwnedLaunch("protected launch refused") from error
         raise
     try:
@@ -307,7 +309,9 @@ def serve(*, native=None):
 
     signal.signal(signal.SIGTERM, stop)
     stock = stock_enabled()
-    if native is not None and not stock:
+    managed_launch = native is not None
+    tracked = managed_launch or stock
+    if managed_launch and not stock:
         raise ValueError("protected launch refused")
     children, receipts = {}, OrderedDict()
     epoch = secrets.token_hex(16)
@@ -327,7 +331,7 @@ def serve(*, native=None):
                     code = child.poll()
                     if code is not None:
                         del children[key]
-                        if stock:
+                        if tracked:
                             remember(key, "reaped" if code == 0 else "unavailable")
                 try:
                     conn, _ = listener.accept()
@@ -338,13 +342,13 @@ def serve(*, native=None):
                         selector = request(conn, node_uid)
                         key = selector["session"], selector["attempt"]
                         if selector["op"] == "launch-receipt":
-                            if stock:
+                            if tracked:
                                 result = ("pending" if key in children
                                           else receipts.get(key, "unrecorded"))
                                 conn.sendall(json.dumps({"result": result, "epoch": epoch}).encode() + b"\n")
                         elif (len(children) < dummy_broker.BINDINGS and key not in children
-                              and (not stock or not any(name == key[0] for name, _ in children))):
-                            if stock:
+                              and (not tracked or not any(name == key[0] for name, _ in children))):
+                            if tracked:
                                 if key in receipts:
                                     continue
                                 remember(key, "unavailable")
@@ -356,7 +360,7 @@ def serve(*, native=None):
                             except NoOwnedLaunch:
                                 remember(key, "no-owned-launch")
                                 continue
-                            if stock:
+                            if tracked:
                                 for previous in [saved for saved in receipts
                                                  if saved[0] == key[0] and saved != key]:
                                     receipts[previous] = "unavailable"
@@ -366,7 +370,7 @@ def serve(*, native=None):
             failed = False
             for child in children.values():
                 try:
-                    child.terminate() if stock else child.kill()
+                    child.terminate() if tracked else child.kill()
                 except OSError:
                     failed = True
             deadline = time.monotonic() + 10

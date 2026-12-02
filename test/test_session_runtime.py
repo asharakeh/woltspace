@@ -843,14 +843,17 @@ def test_stock_profile_allows_ordinary_operations_without_a_stock_launch(tmp_pat
     sessions.delete_session("alpha")
 
 
-@pytest.mark.parametrize("stock", [True, False])
-def test_only_published_stock_launch_records_reap_obligation(tmp_path, monkeypatch, stock):
+@pytest.mark.parametrize(("stock", "managed"), [(True, False), (False, False), (False, True)])
+def test_only_published_tracked_launch_records_reap_obligation(tmp_path, monkeypatch, stock, managed):
     import sessions
 
     (tmp_path / "alpha" / "wolt").mkdir(parents=True)
     from woltspace import protected_launcher
 
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
+    monkeypatch.setenv("WOLTSPACE_PROTECTED_NATIVE", "1" if managed else "0")
     monkeypatch.setattr(sessions, "_protected_stock_enabled", lambda: stock)
+    tracked = stock or managed
     monkeypatch.setattr(protected_launcher, "launcher_epoch", lambda *_: "b" * 32)
     registry = sessions.SessionRegistry(tmp_path)
     registry.create("alpha", wolt="alpha")
@@ -858,11 +861,11 @@ def test_only_published_stock_launch_records_reap_obligation(tmp_path, monkeypat
     staged = registry.get("alpha", check_alive=False)
     assert "stock_attempt" not in staged
     monkeypatch.setattr(sessions, "_markers_on", lambda *_: False)
-    assert sessions.unresolved_launch(staged) is stock
+    assert sessions.unresolved_launch(staged) is tracked
     runtime = RuntimeHandle("alpha", "alpha", "%1").to_record()
     assert sessions.publish_runtime(registry, "alpha", "alpha", attempt, runtime)
     row = registry.get("alpha", check_alive=False)
-    assert row.get("stock_attempt") == (attempt if stock else None)
+    assert row.get("stock_attempt") == (attempt if tracked else None)
 
 
 def test_stock_failed_redeem_can_be_stopped_without_claiming_reap(tmp_path, monkeypatch):
@@ -904,7 +907,7 @@ def test_native_launch_adds_only_a_digest_of_its_saved_workdir(monkeypatch):
 
     monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
     monkeypatch.setenv("WOLTSPACE_PROTECTED_NATIVE", "1")
-    monkeypatch.setattr(sessions, "_protected_stock_enabled", lambda: True)
+    monkeypatch.setattr(sessions, "_protected_stock_enabled", lambda: pytest.fail("native redemption queried fixture selection"))
     calls = []
     monkeypatch.setattr(sessions, "_launch_control",
                         lambda *args, **kwargs: calls.append((args, kwargs)) or {"result": "ok"})

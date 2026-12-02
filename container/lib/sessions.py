@@ -1775,19 +1775,20 @@ def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: s
     if not mode and not track:
         return ""
     attempt = lifecycle.new_attempt()
-    stock = track and _protected_stock_enabled()
+    managed = _protected_native_enabled()
+    receipts = track and (managed or _protected_stock_enabled())
     epoch = None
     pilot = False
-    if stock:
+    if receipts:
         from woltspace import protected_launcher
-        pilot = protected_launcher.stock_profile() == protected_launcher.PILOT_PROFILE
+        pilot = not managed and protected_launcher.stock_profile() == protected_launcher.PILOT_PROFILE
         epoch = protected_launcher.launcher_epoch(name, attempt)
         if epoch is None:
             raise lifecycle.LifecycleUnknown("protected launcher unavailable")
     native = _native_adapters() if mode == "native" else None
     registry.update(name, wolt=wolt, launching={
         "attempt": attempt, "at": int(time.time()), "inbox_adapter": mode,
-        **({"stock": True, "stock_epoch": epoch} if stock else {}),
+        **({"stock": True, "stock_epoch": epoch} if receipts else {}),
         **({"stock_pilot": True} if pilot else {}),
         # {kind, addr: a new private attempt dir, attempt}, or None: no native input
         "native": native.prepare(registry.wolts_dir, name, resolve_harness(harness), attempt)
@@ -2359,8 +2360,8 @@ def _open_launch(name, wolt, attempt, prompt="", *, resume=False, conversation=N
                  harness=None):
     if not _protected_launch_enabled():
         return build_session_command(name, prompt, resume=True) if resume else build_session_command(name, prompt)
-    identity = {"conversation": conversation} if _protected_stock_enabled() else {}
-    if os.environ.get("WOLTSPACE_PROTECTED_NATIVE") == "1":
+    identity = {}
+    if _protected_native_enabled():
         if not workdir or not Path(workdir).is_absolute() or conversation is None:
             raise _ProtectedLaunchNotOpened(1, "protected session launch")
         from woltspace import dummy_broker
@@ -2380,6 +2381,8 @@ def _open_launch(name, wolt, attempt, prompt="", *, resume=False, conversation=N
                 if not dummy_broker.valid_cwd_suffix(suffix):
                     raise _ProtectedLaunchNotOpened(1, "protected session launch")
                 identity["cwd_suffix"] = suffix
+    elif _protected_stock_enabled():
+        identity["conversation"] = conversation
     reply = _launch_control("launch-open", name, attempt, wolt=wolt, **identity)
     if reply != {"result": "ok"}:
         if reply == {"result": "not-opened"}:
@@ -2802,6 +2805,10 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
         _tmux_paste(handle, _guard_paste_text(harness, prompt))
     return {"name": name, "url": session_url, "status": "respawned",
             "detail": respawn_detail}
+
+
+def _protected_native_enabled():
+    return _protected_launch_enabled() and os.environ.get("WOLTSPACE_PROTECTED_NATIVE") == "1"
 
 
 def _protected_stock_enabled():

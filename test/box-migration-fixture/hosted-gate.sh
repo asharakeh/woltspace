@@ -149,9 +149,16 @@ if [[ $scenario == combined ]]; then
     base_tag=$name-base:fixture
     protected_tag=$name-protected:fixture
     view_tag=$name-view:fixture
-    phase=box-build-project-view
-    git archive --format=tar HEAD | run docker build --platform linux/amd64 --file container/Dockerfile \
-        --target project-view --tag "$view_tag" -
+    for stage in pv-base pv-tools pv-fuse project-view; do
+        case $stage in
+            pv-base) phase=bpv-base ;;
+            pv-tools) phase=bpv-tools ;;
+            pv-fuse) phase=bpv-fuse ;;
+            project-view) phase=bpv-cc ;;
+        esac
+        git archive --format=tar HEAD | run docker build --platform linux/amd64 --file container/Dockerfile \
+            --target "$stage" --tag "$view_tag" -
+    done
     phase=box-build-base
     git archive --format=tar HEAD | run docker build --platform linux/amd64 --file container/Dockerfile \
         --build-arg USE_LOCAL=true --build-arg WOLTSPACE_NODE_SUDO=false --tag "$base_tag" -

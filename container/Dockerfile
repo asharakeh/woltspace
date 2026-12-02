@@ -55,10 +55,12 @@ RUN npm install -g --prefix /opt/opencode opencode-ai
 
 # --- Stage: project-view ---
 # Debian Bookworm libfuse 3.14.0-4. Only the daemon, library and license ship.
-FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS project-view
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS pv-base
+
+FROM pv-base AS pv-tools
 RUN apt-get update && apt-get install -y --no-install-recommends curl gcc-12 libc6-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY container/project-view.c container/project-view-policy.h /tmp/
+FROM pv-tools AS pv-fuse
 RUN set -eu; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
@@ -75,8 +77,11 @@ RUN set -eu; \
     done; \
     mkdir /out; \
     install -m 0644 "/tmp/fuse/lib/$triplet/libfuse3.so.3.14.0" /out/libfuse3.so.3; \
-    install -m 0644 /tmp/fuse/usr/share/doc/libfuse3-3/copyright /out/libfuse3.copyright; \
-    gcc-12 -Wall -Wextra -Werror -O2 -I /tmp/fuse/usr/include/fuse3 /tmp/project-view.c \
+    install -m 0644 /tmp/fuse/usr/share/doc/libfuse3-3/copyright /out/libfuse3.copyright
+
+FROM pv-fuse AS project-view
+COPY container/project-view.c container/project-view-policy.h /tmp/
+RUN gcc-12 -Wall -Wextra -Werror -O2 -I /tmp/fuse/usr/include/fuse3 /tmp/project-view.c \
       /out/libfuse3.so.3 -Wl,-rpath,/usr/local/lib/woltspace-project-view -o /out/project-view
 
 # --- Stage: main ---

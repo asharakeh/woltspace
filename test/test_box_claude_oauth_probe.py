@@ -47,19 +47,19 @@ def test_oauth_probe_failure_annotation_redacts_exception_details():
     )
 
 
-@pytest.mark.parametrize("entry,expected", [
-    ("0:42 / /view rw - fuse.bindfs bindfs rw", None),
-    ("0:42 / /view rw shared:3 - fuse bindfs rw", None),
-    ("0:42 / /view rw - fuse bindfs#bindfs rw", None),
-    ("0:42 / /view rw - fuse other rw", "vfy-type"),
-    ("0:42 / /view rw - ext4 bindfs rw", "vfy-type"),
-    ("0:43 / /view rw - fuse.bindfs bindfs rw", "vfy-devid"),
-    ("0:42 / /view-other rw - fuse.bindfs bindfs rw", "vfy-noent"),
-    ("0:42 /subtree /view rw - fuse.bindfs bindfs rw", "vfy-type"),
+@pytest.mark.parametrize("entry,backing,expected", [
+    ("0:42 / /view rw - fuse.bindfs /store/project rw", "/store/project", None),
+    ("0:42 / /view rw shared:3 - fuse /store/project rw", "/store/project", None),
+    (r"0:42 / /view rw - fuse.bindfs /store/with\040space\134slash rw", "/store/with space\\slash", None),
+    ("0:42 / /view rw - fuse /other/project rw", "/store/project", "vfy-source"),
+    ("0:42 / /view rw - ext4 /store/project rw", "/store/project", "vfy-fstype"),
+    ("0:43 / /view rw - fuse.bindfs /store/project rw", "/store/project", "vfy-devid"),
+    ("0:42 / /view-other rw - fuse.bindfs /store/project rw", "/store/project", "vfy-noent"),
+    ("0:42 /subtree /view rw - fuse.bindfs /store/project rw", "/store/project", "vfy-root"),
 ])
-def test_oauth_probe_matches_bindfs_mountinfo(entry, expected):
+def test_oauth_probe_matches_bindfs_mountinfo(entry, backing, expected):
     classify = runpy.run_path(str(SCRIPT))["bindfs_mount_failure"]
-    assert classify("25 18 " + entry, Path("/view"), os.makedev(0, 42)) == expected
+    assert classify("25 18 " + entry, Path("/view"), os.makedev(0, 42), Path(backing)) == expected
 
 
 def test_oauth_probe_rejects_same_device(tmp_path):
@@ -87,7 +87,7 @@ def test_oauth_probe_resolves_view_and_rejects_missing_canary(tmp_path, monkeypa
         return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", stat)
-    monkeypatch.setattr(Path, "read_text", lambda path: f"25 18 0:42 / {view} rw - fuse.bindfs bindfs rw")
+    monkeypatch.setattr(Path, "read_text", lambda path: f"25 18 0:42 / {view} rw - fuse.bindfs {backing} rw")
     with pytest.raises(FileNotFoundError):
         verify(backing, alias)
     assert verify.__globals__["PHASE"] == "vfy-canary"

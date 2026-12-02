@@ -29,7 +29,7 @@ THREAD = "11223344-5566-7788-99aa-bbccddeeff00"
 PHASE = "setup"
 FAILURE_PHASES = frozenset({
     "setup", "ns-check", "fuse-open", "fuse-mount", "control-mount",
-    "vfy-dev", "vfy-noent", "vfy-type", "vfy-devid", "vfy-canary",
+    "vfy-dev", "vfy-noent", "vfy-fstype", "vfy-source", "vfy-root", "vfy-devid", "vfy-canary",
     "seccomp", "file-controls", "claude-start", "claude-edit", "proxy", "teardown",
     "backing-readback",
 })
@@ -217,25 +217,36 @@ def exec_witness(guard, binary, environment):
             os.close(fd)
 
 
-def bindfs_mount_failure(mountinfo, view, device):
+MOUNTINFO_ESCAPES = str.maketrans({" ": r"\040", "\t": r"\011", "\n": r"\012", "\\": r"\134"})
+
+
+def bindfs_mount_failure(mountinfo, view, device, backing):
     device_field = f"{os.major(device)}:{os.minor(device)}"
-    failure = "vfy-noent"
+    view_field = str(view).translate(MOUNTINFO_ESCAPES)
+    backing_field = str(backing).translate(MOUNTINFO_ESCAPES)
+    # The original backing bind and its FUSE overlay can share a mountpoint.
+    # Report the most specific mismatch if no row satisfies all checks.
+    failures = ("vfy-noent", "vfy-fstype", "vfy-source", "vfy-root", "vfy-devid")
+    deepest = 0
     for line in mountinfo.splitlines():
         mount, separator, filesystem = line.partition(" - ")
         if not separator:
             continue
         fields, fs_fields = mount.split(), filesystem.split()
-        if len(fields) < 6 or fields[4] != str(view):
+        if len(fields) < 6 or len(fs_fields) < 3 or fields[4] != view_field:
             continue
-        if fields[3] == "/" and tuple(fs_fields[:2]) in {
-            ("fuse.bindfs", "bindfs"), ("fuse", "bindfs"), ("fuse", "bindfs#bindfs"),
-        }:
-            if fields[2] == device_field:
-                return None
-            failure = "vfy-devid"
-        elif failure == "vfy-noent":
-            failure = "vfy-type"
-    return failure
+        for index, matches in enumerate((
+            fs_fields[0] in {"fuse.bindfs", "fuse"},
+            fs_fields[1] == backing_field,
+            fields[3] == "/",
+            fields[2] == device_field,
+        ), start=1):
+            if not matches:
+                deepest = max(deepest, index)
+                break
+        else:
+            return None
+    return failures[deepest]
 
 
 def verify_bindfs_mount(backing, view):
@@ -246,7 +257,7 @@ def verify_bindfs_mount(backing, view):
     if device == backing.stat().st_dev:
         raise ValueError("expected a distinct bindfs device")
     PHASE = "vfy-noent"
-    failure = bindfs_mount_failure(Path("/proc/self/mountinfo").read_text(), view, device)
+    failure = bindfs_mount_failure(Path("/proc/self/mountinfo").read_text(), view, device, backing)
     if failure is not None:
         PHASE = failure
         raise ValueError("bindfs mount identity mismatch")
@@ -264,11 +275,12 @@ def mount_fuse_probe(backing, view):
     PHASE = "fuse-open"
     os.close(os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC))
     PHASE = "fuse-mount"
+    backing = backing.resolve(strict=True)
     # The disposable target is the populated project, covered inside this namespace.
     subprocess.run(
         ["/usr/bin/bindfs", "-o",
-         "nonempty,allow_other,default_permissions,nosuid,nodev,noexec,fsname=bindfs,subtype=bindfs,"
-         "attr_timeout=0,entry_timeout=0",
+         "nonempty,allow_other,default_permissions,nosuid,nodev,noexec,subtype=bindfs,"
+         f"attr_timeout=0,entry_timeout=0,fsname={backing}",
          str(backing), str(view)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         check=True, timeout=10,

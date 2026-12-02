@@ -58,7 +58,7 @@ def test_login_and_removal_races_keep_generation_fenced(custody, monkeypatch):
     put(lease, "codex", b"synthetic")
     with pytest.raises(store.LoginStoreRefused):
         custody.acquire(FIRST, "codex")
-    assert custody.remove(FIRST, "codex") == "refused"
+    assert custody.remove(FIRST, "codex", expected_generation=lease.generation) == "refused"
     finish(lease)
 
     def fail_detach(*_args, **_kwargs):
@@ -68,14 +68,18 @@ def test_login_and_removal_races_keep_generation_fenced(custody, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "rename", fail_detach)
-        assert custody.remove(FIRST, "codex") == "refused"
+        assert custody.remove(FIRST, "codex", expected_generation=lease.generation) == "refused"
     assert custody.status(FIRST, "codex") == "refused"
     with pytest.raises(store.LoginStoreRefused):
         custody.acquire(FIRST, "codex")
-    assert custody.remove(FIRST, "codex") == "absent"
+    assert custody.remove(FIRST, "codex", expected_generation=lease.generation) == "absent"
     next_lease = custody.acquire(FIRST, "codex")
-    assert next_lease.generation == lease.generation + 1
+    assert next_lease.generation == lease.generation + 2
+    put(next_lease, "codex", b"new synthetic credential")
     finish(next_lease)
+    assert custody.remove(FIRST, "codex", expected_generation=lease.generation) == "refused"
+    assert custody.status(FIRST, "codex") == "present"
+    assert custody.remove(FIRST, "codex", expected_generation=next_lease.generation) == "absent"
 
 
 def test_unconfirmed_lease_remains_blocked_after_launcher_state_loss(custody):
@@ -83,7 +87,7 @@ def test_unconfirmed_lease_remains_blocked_after_launcher_state_loss(custody):
     lease._cleanup.close()  # simulate loss of every launcher process descriptor
     restarted = store.LoginStores(custody.root, custody.worker)
     assert restarted.status(FIRST, "claude") == "refused"
-    assert restarted.remove(FIRST, "claude") == "refused"
+    assert restarted.remove(FIRST, "claude", expected_generation=lease.generation) == "refused"
     with pytest.raises(store.LoginStoreRefused):
         restarted.acquire(FIRST, "claude")
 
@@ -108,7 +112,53 @@ def test_unsafe_credential_shape_refuses_without_repair(custody, tmp_path, shape
         os.mkdir("hooks", 0o700, dir_fd=lease.descriptor)
     finish(lease)
     assert custody.status(FIRST, "claude") == "refused"
-    assert custody.remove(FIRST, "claude") == "refused"
+    assert custody.remove(FIRST, "claude", expected_generation=lease.generation) == "refused"
     with pytest.raises(store.LoginStoreRefused):
         custody.acquire(FIRST, "claude")
     assert outside.read_bytes() == b"synthetic witness"
+
+
+
+def test_new_writer_invalidates_delayed_remove_before_it_started(custody):
+    original = custody.acquire(FIRST, "claude")
+    finish(original)
+    refresh = custody.acquire(FIRST, "claude")
+    put(refresh, "claude", b"synthetic refresh")
+    finish(refresh)
+    assert custody.remove(FIRST, "claude", expected_generation=original.generation) == "refused"
+    assert custody.status(FIRST, "claude") == "present"
+
+
+def test_restart_discards_temp_when_process_dies_before_state_rename(custody):
+    lease = custody.acquire(FIRST, "codex")
+    put(lease, "codex", b"synthetic original")
+    finish(lease)
+    child = os.fork()
+    if child == 0:
+        try:
+            def crash(*_args, **_kwargs):
+                os._exit(73)
+            os.replace = crash
+            custody.remove(FIRST, "codex", expected_generation=lease.generation)
+        finally:
+            os._exit(1)
+
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 73
+    parent = custody.root / FIRST / "codex"
+    assert len(list(parent.glob(".generation-*"))) == 1
+    restarted = store.LoginStores(custody.root, custody.worker)
+    assert restarted.status(FIRST, "codex") == "present"
+    assert not list(parent.glob(".generation-*"))
+    assert restarted.remove(FIRST, "codex", expected_generation=lease.generation) == "absent"
+
+
+def test_untrusted_generation_temp_is_not_removed(custody, tmp_path):
+    lease = custody.acquire(FIRST, "codex")
+    finish(lease)
+    witness = tmp_path / "witness"
+    witness.write_bytes(b"untouched")
+    temp = custody.root / FIRST / "codex" / (".generation-" + "0" * 24)
+    temp.symlink_to(witness)
+    assert custody.status(FIRST, "codex") == "refused"
+    assert temp.is_symlink() and witness.read_bytes() == b"untouched"

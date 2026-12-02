@@ -18,7 +18,9 @@ RESERVED_ENGINES = frozenset({"antigravity"})
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _PRINCIPAL = re.compile(r"p-[0-9a-f]{32}")
+_STATE_TEMP = re.compile(r"\.generation-[0-9a-f]{24}")
 _STATES = frozenset({"ready", "leased", "removing"})
+_MAX_GENERATION = (1 << 63) - 1
 
 
 class LoginStoreRefused(ValueError):
@@ -65,7 +67,7 @@ def _read_state(parent, mount):
         raw = stream.read(256)
         record = json.loads(raw)
     if (not isinstance(record, list) or len(record) != 2 or type(record[0]) is not int
-            or not 0 <= record[0] < (1 << 63) or record[1] not in _STATES):
+            or not 0 <= record[0] <= _MAX_GENERATION or record[1] not in _STATES):
         raise _refuse()
     return tuple(record)
 
@@ -86,6 +88,20 @@ def _write_state(parent, generation, state):
         except FileNotFoundError:
             pass
 
+
+
+def _clear_abandoned_state_writes(parent, mount, names):
+    abandoned = {name for name in names if _STATE_TEMP.fullmatch(name)}
+    for name in abandoned:
+        fd = os.open(name, os.O_PATH | _FILE, dir_fd=parent)
+        try:
+            _check(fd, stat.S_ISREG, 0o600, ROOT_OWNER, mount)
+            os.unlink(name, dir_fd=parent)
+        finally:
+            os.close(fd)
+    if abandoned:
+        os.fsync(parent)
+    return names - abandoned
 
 def _credential_status(leaf, expected, owner, mount):
     files = os.listdir(leaf)
@@ -146,7 +162,7 @@ class LoginStores:
             _check(lock, stat.S_ISREG, 0o600, ROOT_OWNER, mount)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             state = _read_state(parent, mount)
-            names = set(os.listdir(parent))
+            names = _clear_abandoned_state_writes(parent, mount, set(os.listdir(parent)))
             if names - {"lock", "generation", "credentials", "retired"}:
                 raise _refuse()
             if state is None:
@@ -175,26 +191,29 @@ class LoginStores:
         try:
             with self._locked(principal, engine, create=True) as (parent, mount, state, cleanup):
                 generation, phase = state
-                if phase != "ready":
+                if phase != "ready" or generation == _MAX_GENERATION:
                     raise _refuse()
                 leaf = _directory(parent, "credentials", self.worker, mount, cleanup, create=True)
                 _credential_status(leaf, CREDENTIALS[engine], self.worker, mount)
+                generation += 1
                 _write_state(parent, generation, "leased")
                 return LoginLease(generation, leaf, parent, mount, cleanup.pop_all())
         except (OSError, ValueError, TypeError):
             raise _refuse() from None
 
-    def remove(self, principal, engine):
-        """Explicit owner operation, retryable while a detached generation remains."""
+    def remove(self, principal, engine, *, expected_generation):
+        """Remove only the generation bound to this authorized owner request."""
+        if type(expected_generation) is not int or not 0 <= expected_generation < _MAX_GENERATION:
+            return "refused"
         try:
             with self._locked(principal, engine) as (parent, mount, state, cleanup):
                 generation, phase = state
-                if phase == "ready":
+                if phase == "ready" and generation == expected_generation:
                     leaf = _directory(parent, "credentials", self.worker, mount, cleanup)
                     _credential_status(leaf, CREDENTIALS[engine], self.worker, mount)
                     generation += 1
                     _write_state(parent, generation, "removing")
-                elif phase != "removing":
+                elif phase != "removing" or generation != expected_generation + 1:
                     return "refused"
                 names = set(os.listdir(parent))
                 if {"credentials", "retired"} <= names:

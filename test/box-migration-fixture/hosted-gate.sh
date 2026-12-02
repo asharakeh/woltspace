@@ -26,7 +26,7 @@ if ! build=$(mktemp -d "$2/box-image.XXXXXXXX"); then
     report_failure "$LINENO"
     exit 1
 fi
-fixture= name= container= protected_name= oauth_name= export_name= base_tag= protected_tag=
+fixture= name= container= protected_name= oauth_name= export_name= base_tag= protected_tag= view_tag=
 phase=box-build-old
 cleanup() {
     local result=$? target cleanup_line=0
@@ -44,7 +44,7 @@ cleanup() {
     if [[ -n $name ]] && run docker container inspect "$name" >/dev/null 2>&1; then
         run docker rm -f "$name" >/dev/null || cleanup_line=$LINENO
     fi
-    for target in "$protected_tag" "$base_tag"; do
+    for target in "$protected_tag" "$base_tag" "$view_tag"; do
         if [[ -n $target ]] && run docker image inspect "$target" >/dev/null 2>&1; then
             run docker image rm "$target" >/dev/null || cleanup_line=$LINENO
         fi
@@ -143,11 +143,15 @@ stop() {
 
 if [[ $scenario == combined ]]; then
     phase=box-image-tags
-    for tag in "$name-base:fixture" "$name-protected:fixture"; do
+    for tag in "$name-base:fixture" "$name-protected:fixture" "$name-view:fixture"; do
         if run docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
     done
     base_tag=$name-base:fixture
     protected_tag=$name-protected:fixture
+    view_tag=$name-view:fixture
+    phase=box-build-project-view
+    git archive --format=tar HEAD | run docker build --platform linux/amd64 --file container/Dockerfile \
+        --target project-view --tag "$view_tag" -
     phase=box-build-base
     git archive --format=tar HEAD | run docker build --platform linux/amd64 --file container/Dockerfile \
         --build-arg USE_LOCAL=true --build-arg WOLTSPACE_NODE_SUDO=false --tag "$base_tag" -

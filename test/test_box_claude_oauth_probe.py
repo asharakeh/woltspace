@@ -1,6 +1,7 @@
 """Unprivileged check of the hosted prototype's wire protocol."""
 import errno
 from pathlib import Path
+import re
 import runpy
 import socket
 from threading import Thread
@@ -15,14 +16,17 @@ SCRIPT = Path(__file__).parent / "box-migration-fixture/claude-oauth-probe.py"
 
 def test_oauth_probe_failure_annotation_redacts_exception_details():
     annotation = runpy.run_path(str(SCRIPT))["failure_annotation"]
-    assert annotation("fuse-open", PermissionError(errno.EACCES, "private", "/private")) == (
-        "::error::claude-oauth-probe phase=fuse-open errno=EACCES"
-    )
+    sample = annotation("fuse-open", PermissionError(errno.EACCES, "private", "/private"))
+    marker, message = sample.split("::", 2)[1:]
+    assert marker == "error"
+    receipt = re.fullmatch(r"broker-smoke phase=([a-z0-9-]+) line=([0-9]+)", message)
+    assert receipt is not None
+    assert receipt.groups() == ("box-claude-oauth-fuse-open-eacces", "1")
     assert annotation("private\n::error::", OSError(4242, "private")) == (
-        "::error::claude-oauth-probe phase=setup errno=NONE"
+        "::error::broker-smoke phase=box-claude-oauth-setup-none line=1"
     )
     assert annotation("fuse-mount", ValueError("private")) == (
-        "::error::claude-oauth-probe phase=fuse-mount errno=NONE"
+        "::error::broker-smoke phase=box-claude-oauth-fuse-mount-none line=1"
     )
 
 

@@ -44,7 +44,7 @@ def failure_annotation(phase, error):
     phase = phase if phase in FAILURE_PHASES else "setup"
     code = getattr(error, "errno", None)
     name = FAILURE_ERRNOS.get(code, "NONE") if type(code) is int else "NONE"
-    return f"::error::claude-oauth-probe phase={phase} errno={name}"
+    return f"::error::broker-smoke phase=box-claude-oauth-{phase}-{name.lower()} line=1"
 
 
 def refused(action, errors=(errno.EACCES, errno.EPERM, errno.EROFS)):

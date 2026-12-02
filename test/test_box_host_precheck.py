@@ -32,11 +32,14 @@ def test_box_host_precheck_reports_blockers_without_disclosing_host_paths(tmp_pa
     docker = tmp_path / "docker"
     docker.write_text(
         '#!/bin/sh\n'
+        'if [ "$3" = image ]; then\n'
+        '    exec /bin/cat "$DOCKER_VOLUMES"\n'
+        'fi\n'
         'if [ "$3" = run ]; then\n'
-        '    test "$4 $5 $6 $7 $8 $9" = '
-        '"--rm --pull=never --read-only --network=none --cap-drop=ALL --security-opt=no-new-privileges" || exit 2\n'
-        '    shift 9\n'
-        f'    test "$*" = "--user=0:0 --entrypoint=/usr/bin/python3 -i {DIGEST} -IBS -" || exit 2\n'
+        '    test "$4 $5 $6 $7 $8 $9 ${10}" = '
+        '"--rm --pull=never --read-only --network=none --no-healthcheck --cap-drop=ALL --security-opt=no-new-privileges" || exit 2\n'
+        '    shift 10\n'
+        f'    test "$*" = "--user=0:0 --env=LD_PRELOAD= --env=LD_LIBRARY_PATH= --env=LD_AUDIT= --env=GLIBC_TUNABLES= --entrypoint=/usr/bin/python3 -i {DIGEST} -IBS -" || exit 2\n'
         '    /bin/cat >/dev/null\n'
         '    if [ "$DOCKER_BAD_OUTPUT" = yes ]; then\n'
         '        printf "image_trust_ok=yes\\nprivate=/private/path\\n"\n'
@@ -51,10 +54,15 @@ def test_box_host_precheck_reports_blockers_without_disclosing_host_paths(tmp_pa
         'exec /bin/cat "$DOCKER_FIXTURE"\n'
     )
     docker.chmod(0o700)
-    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    volumes = tmp_path / "volumes.json"
+    volumes.write_text("null")
+    monkeypatch.setenv("DOCKER_VOLUMES", str(volumes))
     monkeypatch.setenv("DOCKER_FIXTURE", str(fixture))
     uid = os.getuid() or 65534
     gid = os.getgid() or 65534
+
+    script = tmp_path / "host-precheck.sh"
+    script.write_text(SCRIPT.read_text().replace('"/usr/bin/docker"', json.dumps(str(docker))))
 
     def probe(threshold, claude_source):
         output = [
@@ -66,7 +74,7 @@ def test_box_host_precheck_reports_blockers_without_disclosing_host_paths(tmp_pa
         ]
         fixture.write_text("".join(json.dumps(value) + "\n" for value in output))
         result = subprocess.run(
-            ["/bin/sh", str(SCRIPT), "fixture-box", str(retained), str(staging), str(uid), str(gid), DIGEST],
+            ["/bin/sh", str(script), "fixture-box", str(retained), str(staging), str(uid), str(gid), DIGEST],
             capture_output=True, text=True, check=False,
         )
         assert result.stderr == ""
@@ -109,6 +117,14 @@ def test_box_host_precheck_reports_blockers_without_disclosing_host_paths(tmp_pa
     monkeypatch.setenv("DOCKER_BAD_OUTPUT", "yes")
     _, lines = probe("1024", claude)
     assert not any(line.startswith("image_trust_ok=") for line in lines)
+
+    monkeypatch.delenv("DOCKER_BAD_OUTPUT")
+    volumes.write_text('{"/fixture": {}}')
+    result, lines = probe("1024", claude)
+    assert result.returncode == 2 | 4 | 16
+    assert "image_ok=no" in lines
+    assert not any(line.startswith("image_trust_ok=") for line in lines)
+
     assert "image_ok=no" in lines
 
 

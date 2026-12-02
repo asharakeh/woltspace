@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 DESTINATIONS = ("/workspace/wolts", "/home/node/.claude")
-DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
+DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 SYSCTL = "net.ipv4.ip_unprivileged_port_start"
 
 
@@ -163,9 +163,17 @@ def image_census(digest, script):
         "image_fixture_free_dispatch": r"yes|no",
     }
     try:
+        volumes = subprocess.run(
+            [*DOCKER, "image", "inspect", "--format", "{{json .Config.Volumes}}", "--", digest],
+            capture_output=True, text=True, check=True, timeout=15,
+        )
+        if json.loads(volumes.stdout) not in (None, {}):
+            return False
         result = subprocess.run(
             [*DOCKER, "run", "--rm", "--pull=never", "--read-only", "--network=none",
-             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=0:0",
+             "--no-healthcheck", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=0:0",
+             "--env=LD_PRELOAD=", "--env=LD_LIBRARY_PATH=", "--env=LD_AUDIT=",
+             "--env=GLIBC_TUNABLES=",
              "--entrypoint=/usr/bin/python3", "-i", digest, "-IBS", "-"],
             input=script.with_name("image-census.py").read_bytes(), capture_output=True, timeout=120,
         )

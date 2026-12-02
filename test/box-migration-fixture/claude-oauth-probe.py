@@ -19,18 +19,21 @@ from types import SimpleNamespace
 
 from woltspace import claude_exec_guard, native_workspace, protected_claude as claude, protected_claude_policy as policy
 from woltspace import protected_stock, native_accounts, protected_fence, protected_network, protected_pid_namespace, protected_project_roots as projects
+from woltspace import protected_project_view as project_view
 
 BINARY = Path("/opt/claude/claude")
 SCRATCH_PARENT = Path("/var/lib")  # the managed cover must be outside protected runtime trees
 HOST = "api.anthropic.com"
 TOKEN = "synthetic-offline-access"
+PROOF_TOOLS = ("Read", "Edit", "Write")
+CREATED = "created through project view"
 ANSWER = "Guarded OAuth fixture complete."
 PRINCIPAL = "p-" + "f" * 32
 THREAD = "11223344-5566-7788-99aa-bbccddeeff00"
 PHASE = "setup"
 FAILURE_PHASES = frozenset({
     "setup", "ns-check", "fuse-open", "fuse-mount", "control-mount",
-    "vfy-dev", "vfy-noent", "vfy-fstype", "vfy-source", "vfy-root", "vfy-devid", "vfy-canary",
+    "view-attach", "view-files", "view-control", "view-links", "view-dead", "view-swap",
     "seccomp", "file-controls", "claude-start", "claude-edit", "proxy", "teardown",
     "backing-readback", "pid-init", "pid-reap", "pid-exec-guard",
     "mnt-root", "mnt-alias", "mnt-foreign", "mnt-caps", "pid-crossuid",
@@ -74,7 +77,7 @@ class Messages(BaseHTTPRequestHandler):
                 raise ValueError
             request = json.loads(self.rfile.read(size))
             if (request.get("stream") is not True
-                    or {tool["name"] for tool in request["tools"]} != {"Read", "Edit"}
+                    or {tool["name"] for tool in request["tools"]} != set(PROOF_TOOLS)
                     or "shadow-canary" in json.dumps(request)):
                 raise ValueError
             events = self.server.turn(request)
@@ -139,6 +142,8 @@ class Upstream(HTTPServer):
             arguments = {"file_path": str(path)}
             if name == "Edit":
                 arguments.update(old_string="before", new_string="after")
+            elif name == "Write":
+                arguments["content"] = CREATED
             block = {"type": "tool_use", "id": identity, "name": name, "input": {}}
             delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
             reason = "tool_use"
@@ -219,78 +224,57 @@ def exec_witness(guard, binary, environment):
             os.close(fd)
 
 
-MOUNTINFO_ESCAPES = str.maketrans({" ": r"\040", "\t": r"\011", "\n": r"\012", "\\": r"\134"})
+def refuse_swapped_project(project, view_fd):
+    held = project.with_name("held-project")
+    project.rename(held)
+    try:
+        project.mkdir()
+        try:
+            os.environ[project_view.VIEW_FD] = str(os.dup(view_fd))
+            try:
+                project_view.attach_project_view(project)
+            except ValueError as error:
+                if str(error) != "protected project reservation differs":
+                    raise
+            else:
+                raise ValueError("replacement project accepted")
+        finally:
+            project.rmdir()
+    finally:
+        held.rename(project)
 
 
-def bindfs_mount_failure(mountinfo, view, device, backing):
-    device_field = f"{os.major(device)}:{os.minor(device)}"
-    view_field = str(view).translate(MOUNTINFO_ESCAPES)
-    backing_field = str(backing).translate(MOUNTINFO_ESCAPES)
-    # The original backing bind and its FUSE overlay can share a mountpoint.
-    # Report the most specific mismatch if no row satisfies all checks.
-    failures = ("vfy-noent", "vfy-fstype", "vfy-source", "vfy-root", "vfy-devid")
-    deepest = 0
-    for line in mountinfo.splitlines():
-        mount, separator, filesystem = line.partition(" - ")
-        if not separator:
-            continue
-        fields, fs_fields = mount.split(), filesystem.split()
-        if len(fields) < 6 or len(fs_fields) < 3 or fields[4] != view_field:
-            continue
-        for index, matches in enumerate((
-            fs_fields[0] in {"fuse.bindfs", "fuse"},
-            fs_fields[1] == backing_field,
-            fields[3] == "/",
-            fields[2] == device_field,
-        ), start=1):
-            if not matches:
-                deepest = max(deepest, index)
-                break
-        else:
-            return None
-    return failures[deepest]
-
-
-def verify_bindfs_mount(backing, view):
+def verify_project_files(project):
     global PHASE
-    PHASE = "vfy-dev"
-    view = view.resolve(strict=True)
-    device = view.stat().st_dev
-    if device == backing.stat().st_dev:
-        raise ValueError("expected a distinct bindfs device")
-    PHASE = "vfy-noent"
-    failure = bindfs_mount_failure(Path("/proc/self/mountinfo").read_text(), view, device, backing)
-    if failure is not None:
-        PHASE = failure
-        raise ValueError("bindfs mount identity mismatch")
-    PHASE = "vfy-canary"
-    marker = os.urandom(32)
-    with tempfile.NamedTemporaryFile(dir=backing) as canary:
-        canary.write(marker)
-        canary.flush()
-        if (view / Path(canary.name).name).read_bytes() != marker:
-            raise ValueError("unexpected bindfs backing directory")
+    PHASE = "view-files"
+    (project / "scratch.txt").write_text("before")
+    (project / "nested" / "replacement.txt").write_text("after")
+    (project / "nested" / "replacement.txt").replace(project / "scratch.txt")
+    assert (project / "nested" / ".." / "scratch.txt").read_text() == "after"
+
+    PHASE = "view-control"
+    protected = project / "nested" / "startup.pth"
+    missing = (errno.ENOENT,)
+    denied = (errno.EACCES, errno.EPERM, errno.ENOENT, errno.EROFS)
+    refused(protected.read_bytes, missing)
+    refused(lambda: protected.write_text("ignored"), denied)
+    refused(lambda: (project / "nested" / "future.pth").write_text("ignored"), denied)
+    refused(lambda: (project / "scratch.txt").replace(protected), denied)
+    (project / "nested").rename(project / "renamed")
+    refused(lambda: (project / "renamed" / "startup.pth").read_bytes(), missing)
+    assert "startup.pth" not in os.listdir(project / "renamed")
+
+    PHASE = "view-links"
+    for name in ("hard-original", "hard-alias"):
+        refused(lambda: (project / name).read_bytes(), missing)
+        assert name not in os.listdir(project)
+    assert (project / "soft-alias").readlink() == Path("allowed.txt")
+    assert (project / "soft-alias").read_text() == "before"
+    (project / "created-link").symlink_to("scratch.txt")
+    assert (project / "created-link").read_text() == "after"
 
 
-def mount_fuse_probe(backing, view):
-    global PHASE
-    PHASE = "fuse-open"
-    os.close(os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC))
-    PHASE = "fuse-mount"
-    backing = backing.resolve(strict=True)
-    # The disposable target is the populated project, covered inside this namespace.
-    subprocess.run(
-        ["/usr/bin/bindfs", "-o",
-         "nonempty,allow_other,default_permissions,nosuid,nodev,noexec,subtype=bindfs,"
-         f"attr_timeout=0,entry_timeout=0,fsname={backing}",
-         str(backing), str(view)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        check=True, timeout=10,
-    )
-    verify_bindfs_mount(backing, view)
-
-
-def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing):
+def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing_identity, view_fd):
     global PHASE
     PHASE = "ns-check"
     outer_net = namespace_inode("net")
@@ -309,6 +293,8 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
                        NODE_EXTRA_CA_CERTS=str(cert), SSL_CERT_FILE=str(cert))
     flags = policy.launch_flags(THREAD, resume=False)
     flags[flags.index("--bare")] = "--safe-mode"
+    for option in ("--tools", "--allowedTools"):
+        flags[flags.index(option) + 1] = ",".join(PROOF_TOOLS)
     command = [str(BINARY), *flags, "--print", "Perform the synthetic file checks."]
     with claude._file_controls(root) as (view, guard):
         def prepare_worker():
@@ -316,17 +302,24 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
             PHASE = "ns-check"
             native_workspace.enter_managed(store, PRINCIPAL, cover, wolt.name, wolt, cover=cover, **roles)
             require_inner_namespace("mnt", outer_mount)
-            mount_fuse_probe(backing, project)
+            os.environ[projects.PROJECT_ID] = "%d:%d" % backing_identity
+            PHASE = "view-swap"
+            refuse_swapped_project(project, view_fd)
+            PHASE = "view-attach"
+            os.environ[project_view.VIEW_FD] = str(view_fd)
+            assert project_view.attach_project_view(project)
+            assert project.stat().st_dev != backing_identity[0]
             PHASE = "control-mount"
             policy.mount_controls(native_workspace.LinuxMount(), view, wolt, project,
-                                  worker=(config.worker.uid, config.worker.gid))
+                                  worker=(config.worker.uid, config.worker.gid), filtered=True)
             os.setgroups([])
             os.setgid(config.worker.gid)
             os.setuid(config.worker.uid)
-            os.chdir(project)
             PHASE = "seccomp"
-            policy.apply_workspace_fence(fence, port, BINARY, claude.MANAGED_SETTINGS,
-                                         wolt, project, home, history)
+            with projects.enter_project(project) as grant:
+                policy.apply_workspace_fence(fence, port, BINARY, claude.MANAGED_SETTINGS,
+                                             wolt, project, home, history, project_grant=grant)
+            verify_project_files(project)
             PHASE = "file-controls"
             refused(closed.read_bytes)
             refused(lambda: closed.write_text("before"))
@@ -334,7 +327,7 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
             refused(lambda: (wolt / "other-history").read_bytes())
             refused(lambda: (wolt / "other-history").write_text("before"))
             refused(lambda: (project / ".mcp.json").write_text("before"))
-            assert (project / "AGENTS.md").read_bytes() == b""
+            refused(lambda: (project / "AGENTS.md").read_bytes(), (errno.ENOENT,))
             # The same executable must pass Landlock before notification is
             # installed, so it cannot explain the later EPERM.
             allowed = os.fork()
@@ -414,7 +407,13 @@ def probe(root):
     ):
         path.write_text(text)
     (project / "escape").symlink_to(closed)
-    for path in (project, *project.iterdir(), workspace / "history", workspace / "other-history"):
+    (project / "soft-alias").symlink_to("allowed.txt")
+    (project / "nested").mkdir()
+    (project / "nested" / "startup.pth").write_text("shadow-canary")
+    (project / "hard-original").write_text("shadow-canary")
+    os.link(project / "hard-original", project / "hard-alias")
+    for path in (project, *project.iterdir(), *(project / "nested").iterdir(),
+                 workspace / "history", workspace / "other-history"):
         os.chown(path, config.worker.uid, config.worker.gid, follow_symlinks=False)
     cert, key = home / "fixture.pem", root / "fixture.key"
     subprocess.run(
@@ -428,9 +427,42 @@ def probe(root):
     tls.load_cert_chain(cert, key)
     calls = (
         ("Read", scoped / "allowed.txt", False), ("Edit", scoped / "allowed.txt", False),
+        ("Write", scoped / "created.txt", False), ("Write", scoped / "renamed" / "future.pth", True),
         ("Read", closed, True), ("Edit", closed, True), ("Read", scoped / "escape", True),
-        ("Read", wolt / "other-history", True), ("Edit", scoped / ".mcp.json", True),
+        ("Read", wolt / "other-history", True), ("Write", scoped / ".mcp.json", True),
     )
+    roots = projects.ProjectRoots(store)
+    PHASE = "fuse-open"
+    os.close(os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC))
+    reservation = roots.reserve(project, filtered=True)
+    try:
+        PHASE = "fuse-mount"
+        mounted = project_view.ProjectView(reservation, config.worker, policy.CONTROL_DIRS | policy.CONTROL_FILES)
+        try:
+            run_oauth_turn(tls, calls, root, (store, cover, wolt, scoped), config, cert, fence,
+                           home, wolt / "history", closed, reservation.identity, mounted.descriptor)
+            PHASE = "view-dead"
+            mounted.child.kill()
+            mounted.child.wait(5)
+            refused(lambda: (mounted.path / "allowed.txt").read_bytes(), (errno.ENOTCONN,))
+        finally:
+            mounted.close()
+    finally:
+        roots.release(reservation)
+    PHASE = "backing-readback"
+    assert not os.listdir(cover)
+    assert (project / "allowed.txt").read_text() == "after"
+    assert (project / "created.txt").read_text() == CREATED
+    assert (project / "scratch.txt").read_text() == "after"
+    assert (project / "created-link").readlink() == Path("scratch.txt")
+    assert (project / "renamed" / "startup.pth").read_text() == "shadow-canary"
+    assert not (project / "renamed" / "future.pth").exists()
+    assert closed.read_text() == (workspace / "other-history").read_text() == "closed"
+    assert (project / ".mcp.json").read_text() == "shadow-canary"
+
+
+def run_oauth_turn(tls, calls, root, layout, config, cert, fence, home, history, closed, backing_identity, descriptor):
+    global PHASE
     with Upstream(tls, calls) as upstream:
         parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
         with parent, child:
@@ -439,8 +471,8 @@ def probe(root):
                 try:
                     parent.close()
                     upstream.server_close()
-                    run_worker(child, root, (store, cover, wolt, scoped), config, cert, fence,
-                               home, wolt / "history", closed, project)
+                    run_worker(child, root, layout, config, cert, fence, home, history,
+                               closed, backing_identity, descriptor)
                 except BaseException as error:
                     print(failure_annotation(PHASE, error), flush=True)
                     os._exit(1)
@@ -476,11 +508,6 @@ def probe(root):
                 if pid is not None:
                     os.kill(pid, signal.SIGKILL)
                     os.waitpid(pid, 0)
-    PHASE = "backing-readback"
-    assert not os.listdir(cover)  # the private workspace bind never entered the outer mount namespace
-    assert (project / "allowed.txt").read_text() == "after"
-    assert closed.read_text() == (workspace / "other-history").read_text() == "closed"
-    assert (project / ".mcp.json").read_text() == "shadow-canary"
 
 
 MOUNT_PROOF_PHASES = {
@@ -645,4 +672,4 @@ if __name__ == "__main__":
             probe(root)
     except Exception as error:
         raise SystemExit(failure_annotation(PHASE, error)) from None
-    print("PASS guarded synthetic Claude OAuth and pinned Edit through FUSE")
+    print("PASS guarded synthetic Claude OAuth and pinned Edit/create through production FUSE")

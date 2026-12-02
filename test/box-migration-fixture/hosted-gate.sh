@@ -26,7 +26,7 @@ if ! build=$(mktemp -d "$2/box-image.XXXXXXXX"); then
     report_failure "$LINENO"
     exit 1
 fi
-fixture= name= container= protected_name= oauth_name= export_name= base_tag= protected_tag= fuse_tag=
+fixture= name= container= protected_name= oauth_name= export_name= base_tag= protected_tag=
 phase=box-build-old
 cleanup() {
     local result=$? target cleanup_line=0
@@ -44,7 +44,7 @@ cleanup() {
     if [[ -n $name ]] && run docker container inspect "$name" >/dev/null 2>&1; then
         run docker rm -f "$name" >/dev/null || cleanup_line=$LINENO
     fi
-    for target in "$fuse_tag" "$protected_tag" "$base_tag"; do
+    for target in "$protected_tag" "$base_tag"; do
         if [[ -n $target ]] && run docker image inspect "$target" >/dev/null 2>&1; then
             run docker image rm "$target" >/dev/null || cleanup_line=$LINENO
         fi
@@ -143,7 +143,7 @@ stop() {
 
 if [[ $scenario == combined ]]; then
     phase=box-image-tags
-    for tag in "$name-base:fixture" "$name-protected:fixture" "$name-fuse:fixture"; do
+    for tag in "$name-base:fixture" "$name-protected:fixture"; do
         if run docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
     done
     base_tag=$name-base:fixture
@@ -157,10 +157,6 @@ if [[ $scenario == combined ]]; then
     phase=box-image-identity
     protected_image=$(run cat "$build/protected.id")
     [[ $protected_image =~ ^sha256:[0-9a-f]{64}$ ]]
-    phase=box-build-fuse-probe
-    fuse_tag=$name-fuse:fixture
-    git show "HEAD:$helper/Dockerfile.fuse" | run docker build --platform linux/amd64 \
-        --build-arg "BASE_IMAGE=$protected_tag" --tag "$fuse_tag" -
     phase=box-seed-engines
     run docker run --rm --network none --user 1000:1000 \
         --entrypoint /usr/local/bin/woltspace-python \
@@ -302,7 +298,7 @@ EOF
     oauth_name=$name-oauth
     run docker run --rm --network none --name "$oauth_name" --device /dev/fuse:/dev/fuse:rw --cap-add SYS_ADMIN --cap-add NET_ADMIN \
         --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt no-new-privileges \
-        --entrypoint /usr/local/bin/woltspace-python "$fuse_tag" -IB /opt/fixture/claude-oauth-probe.py
+        --entrypoint /usr/local/bin/woltspace-python "$protected_image" -IB /opt/fixture/claude-oauth-probe.py
     oauth_name=
     printf '%s\n' 'PASS protected Codex and Claude resume, worker edit, interrupted stopped conversion, and old-image successor readback'
     printf '%s\n' 'PASS generated lodge seed 20261130 with 12 wolts, checked before boot and against the exact boot delta after: two own-tool edits; bytes, links and modes kept with no tolerance; protected engine edit held in the quarantine'

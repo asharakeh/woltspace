@@ -1,6 +1,5 @@
 """Unprivileged check of the hosted prototype's wire protocol."""
 import errno
-import os
 from pathlib import Path
 import re
 import runpy
@@ -45,53 +44,6 @@ def test_oauth_probe_failure_annotation_redacts_exception_details():
     assert annotation("fuse-mount", ValueError("private")) == (
         "::error::broker-smoke phase=bco-fuse-mount-none line=1"
     )
-
-
-@pytest.mark.parametrize("entry,backing,expected", [
-    ("0:42 / /view rw - fuse.bindfs /store/project rw", "/store/project", None),
-    ("0:42 / /view rw shared:3 - fuse /store/project rw", "/store/project", None),
-    (r"0:42 / /view rw - fuse.bindfs /store/with\040space\134slash rw", "/store/with space\\slash", None),
-    ("0:42 / /view rw - fuse /other/project rw", "/store/project", "vfy-source"),
-    ("0:42 / /view rw - ext4 /store/project rw", "/store/project", "vfy-fstype"),
-    ("0:43 / /view rw - fuse.bindfs /store/project rw", "/store/project", "vfy-devid"),
-    ("0:42 / /view-other rw - fuse.bindfs /store/project rw", "/store/project", "vfy-noent"),
-    ("0:42 /subtree /view rw - fuse.bindfs /store/project rw", "/store/project", "vfy-root"),
-])
-def test_oauth_probe_matches_bindfs_mountinfo(entry, backing, expected):
-    classify = runpy.run_path(str(SCRIPT))["bindfs_mount_failure"]
-    assert classify("25 18 " + entry, Path("/view"), os.makedev(0, 42), Path(backing)) == expected
-
-
-def test_oauth_probe_rejects_same_device(tmp_path):
-    verify = runpy.run_path(str(SCRIPT))["verify_bindfs_mount"]
-    with pytest.raises(ValueError, match="distinct bindfs device"):
-        verify(tmp_path, tmp_path)
-    assert verify.__globals__["PHASE"] == "vfy-dev"
-
-
-def test_oauth_probe_resolves_view_and_rejects_missing_canary(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    verify = runpy.run_path(str(SCRIPT))["verify_bindfs_mount"]
-    backing, view, alias = (tmp_path / name for name in ("backing", "view", "alias"))
-    backing.mkdir()
-    view.mkdir()
-    alias.symlink_to(view, target_is_directory=True)
-
-    real_stat = Path.stat
-    fake_device = os.makedev(0, 42)
-
-    def stat(path, *args, **kwargs):
-        if path == view:
-            return SimpleNamespace(st_dev=fake_device)
-        return real_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", stat)
-    monkeypatch.setattr(Path, "read_text", lambda path: f"25 18 0:42 / {view} rw - fuse.bindfs {backing} rw")
-    with pytest.raises(FileNotFoundError):
-        verify(backing, alias)
-    assert verify.__globals__["PHASE"] == "vfy-canary"
-    assert not list(backing.iterdir())
 
 
 @pytest.mark.parametrize("authority,allowed", [
@@ -197,3 +149,26 @@ def test_oauth_prototype_cover_passes_managed_path_validation(monkeypatch):
                             service_uid=1801, worker_uid=1802, cover=cover)
     assert calls == [((store, probe["PRINCIPAL"], cover / "fixture", (1801, 1801), (1802, 1802)),
                       {"cover": cover, "shared": None})]
+
+
+def test_production_view_proof_requests_real_write_and_requires_its_result():
+    import json
+    from types import SimpleNamespace
+
+    probe = runpy.run_path(str(SCRIPT))
+    turn = probe["Upstream"].turn
+    assert "Write" in probe["PROOF_TOOLS"]
+    server = SimpleNamespace(previous=None, sequence=0, completed=False,
+                             calls=iter([("Write", Path("/fixture/created.txt"), False)]))
+    events = turn(server, {"model": "fixture"})
+    deltas = [event["delta"] for kind, event in events if kind == "content_block_delta"]
+    assert json.loads(deltas[0]["partial_json"]) == {
+        "file_path": "/fixture/created.txt", "content": probe["CREATED"],
+    }
+    with pytest.raises(ValueError):
+        turn(server, {"model": "fixture", "messages": []})
+    tool_id, _ = server.previous
+    turn(server, {"model": "fixture", "messages": [{"content": [
+        {"type": "tool_result", "tool_use_id": tool_id, "is_error": False},
+    ]}]})
+    assert server.completed

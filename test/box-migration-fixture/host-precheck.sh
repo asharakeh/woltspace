@@ -214,8 +214,6 @@ def main():
             raise ValueError
         repos = blocked_repos(paths[0])
         print(f"blocked_repos={len(repos)}")
-        for repo in repos:
-            print("repo=" + json.dumps(repo, ensure_ascii=True))
         git_ok = not repos
     except (OSError, ValueError):
         git_ok = False

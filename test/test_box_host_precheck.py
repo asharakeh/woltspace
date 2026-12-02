@@ -67,7 +67,7 @@ def test_box_host_precheck_reports_blockers_without_disclosing_host_paths(tmp_pa
     assert counts["required_bytes"] == 6 * counts["working_bytes"] + counts["margin_bytes"]
     assert counts["margin_bytes"] * 5 >= 6 * counts["working_bytes"]
     assert "blocked_repos=2" in lines
-    assert [line for line in lines if line.startswith("repo=")] == ['repo="checkout"', 'repo="primary"']
+    assert all("checkout" not in line and "primary" not in line for line in lines)
     assert "ready=no" in lines
 
     (worktree / "gitdir").unlink()

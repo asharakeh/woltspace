@@ -22,7 +22,7 @@ import time
 import tty
 
 from . import dummy_broker, protected_chat, protected_pane, protected_pid_namespace
-from .protected_project_roots import ProjectRoots
+from .protected_project_roots import PROJECT_ID, ProjectRoots
 
 PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
@@ -217,7 +217,7 @@ def _receipt(session, attempt, timeout):
                 reply = json.loads(stream.readline(128), object_pairs_hook=dummy_broker._unique)
             if (isinstance(reply, dict) and reply.keys() == {"result", "epoch"}
                     and isinstance(reply["epoch"], str) and re.fullmatch(r"[0-9a-f]{32}", reply["epoch"])
-                    and reply["result"] in ("pending", "reaped", "no-owned-launch", "unrecorded", "unavailable")):
+                    and reply["result"] in ("pending", "reap-pending", "reaped", "no-owned-launch", "unrecorded", "unavailable")):
                 return reply
     except (OSError, ValueError, RecursionError):
         pass
@@ -291,12 +291,15 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None, roots=None
                     reservation = roots.reserve(backing, filtered=False)
                 except (OSError, ValueError):
                     raise NoOwnedLaunch("protected launch refused") from None
+                environment[PROJECT_ID] = "%d:%d" % reservation.identity
                 try:
                     child = protected_pid_namespace.launch(command, environment, conn.fileno(), fd)
                 except (OSError, ValueError):
                     roots.release(reservation)
                     raise NoOwnedLaunch("protected launch refused") from None
                 child.reservation = reservation
+                if child.reap_pending:
+                    roots.mark_unresolved(reservation)
                 return child
             return subprocess.Popen(
                 command,
@@ -344,13 +347,21 @@ def serve(*, native=None):
         try:
             while not stopped:
                 for key, child in list(children.items()):
-                    code = child.poll()
+                    try:
+                        code = child.poll()
+                    except OSError:
+                        if roots is None:
+                            raise
+                        child.reap_pending = True
+                        roots.mark_unresolved(child.reservation)
+                        continue
                     if code is not None:
                         del children[key]
                         if roots is not None:
                             roots.release(child.reservation)
                         if tracked:
-                            remember(key, "reaped" if code == 0 else "unavailable")
+                            remember(key, "reaped" if code == 0 or (roots is not None and child.reap_pending)
+                                     else "unavailable")
                 try:
                     conn, _ = listener.accept()
                 except TimeoutError:
@@ -361,8 +372,10 @@ def serve(*, native=None):
                         key = selector["session"], selector["attempt"]
                         if selector["op"] == "launch-receipt":
                             if tracked:
-                                result = ("pending" if key in children
-                                          else receipts.get(key, "unrecorded"))
+                                if key in children:
+                                    result = "reap-pending" if roots is not None and children[key].reap_pending else "pending"
+                                else:
+                                    result = receipts.get(key, "unrecorded")
                                 conn.sendall(json.dumps({"result": result, "epoch": epoch}).encode() + b"\n")
                         elif (len(children) < dummy_broker.BINDINGS and key not in children
                               and (not tracked or not any(name == key[0] for name, _ in children))):

@@ -2838,7 +2838,7 @@ def _stock_stop_evidence(name, attempt, epoch, *, not_opened=False, cancelled=Fa
                     return status
                 if status == "unrecorded" and (not_opened or cancelled):
                     return "no-owned-launch"
-                if status != "pending":
+                if status not in ("pending", "reap-pending"):
                     break
                 time.sleep(min(.05, remaining))
     raise lifecycle.LifecycleUnknown("protected engine teardown could not be confirmed")

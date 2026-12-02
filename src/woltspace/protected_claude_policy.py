@@ -258,9 +258,11 @@ def executable_reads(binary):
     return binary, loader
 
 
-def apply_workspace_fence(fence, port, binary, settings, wolt, project, scratch, history):
+def apply_workspace_fence(fence, port, binary, settings, wolt, project, scratch, history, *, project_grant=None):
     """Apply the file-only fixture fence to the scoped workspace objects."""
     scratch, writable = workspace_grants(wolt, project, scratch, history)
+    if project_grant is not None:
+        writable = (history, project_grant)
     fence(scratch, port, executable_reads(binary), folders=(settings,), writable=writable, file_only=True)
 
 

@@ -21,6 +21,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from . import broker_startup, dummy_broker, native_history, native_service, native_workspace, protected_pane, protected_stock
+from .protected_project_roots import enter_project
 from . import protected_launcher as launcher
 from . import claude_exec_guard, protected_claude_policy
 
@@ -271,9 +272,6 @@ def serve(fd, state, principal, host, wolt, digest, suffix=None):
             os.setgroups([])
             os.setgid(host.worker.gid)
             os.setuid(host.worker.uid)
-            os.chdir(workdir)
-            if Path.cwd() != workdir:
-                raise ValueError("protected Claude cwd differs")
             bind_history(home, history)
             settings = claude_endpoint.worker_settings(workdir)
             # Replace an old settings file inside the worker home without following it.
@@ -285,12 +283,14 @@ def serve(fd, state, principal, host, wolt, digest, suffix=None):
                 finally:
                     Path(config.name).unlink(missing_ok=True)
             fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
-            if file_fixture is None:
-                fence.fence(home, endpoint.server_port, (binary, MANAGED_SETTINGS),
-                            folders=(native_workspace.SHARED_VIEW, workdir), writable=(history, workdir))
-            else:
-                protected_claude_policy.apply_workspace_fence(
-                    fence.fence, endpoint.server_port, binary, MANAGED_SETTINGS, root, workdir, home, history)
+            with enter_project(workdir) as project:
+                if file_fixture is None:
+                    fence.fence(home, endpoint.server_port, (binary, MANAGED_SETTINGS),
+                                folders=(native_workspace.SHARED_VIEW, project), writable=(history, project))
+                else:
+                    protected_claude_policy.apply_workspace_fence(
+                        fence.fence, endpoint.server_port, binary, MANAGED_SETTINGS, root, workdir, home, history,
+                        project_grant=project)
 
         endpoint.enable_edit(state / "control")
         try:

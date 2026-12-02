@@ -69,6 +69,7 @@ class NamespaceChild:
         os.set_inheritable(pidfd, False)
         self._pidfd = pidfd
         self.returncode = None
+        self.reap_pending = False
 
     def poll(self):
         if self.returncode is None:
@@ -118,14 +119,21 @@ def launch(command, environment, terminal, broker):
             for pidfd in pidfds:
                 os.close(pidfd)
             raise ValueError("protected namespace handoff unavailable")
-        child = NamespaceChild(pidfds[0])
+        return _authorize(parent, NamespaceChild(pidfds[0]))
+
+
+def _authorize(channel, child):
+    try:
+        channel.sendall(b"A")
+        if channel.recv(1) != b"R":
+            raise ValueError("protected namespace init unavailable")
+        channel.sendall(b"G")
+    except (OSError, ValueError):
         try:
-            parent.sendall(b"A")
-            if parent.recv(1) != b"R":
-                raise ValueError("protected namespace init unavailable")
-            parent.sendall(b"G")
-        except (OSError, ValueError):
             child.terminate()
             child.wait(5)
-            raise
-        return child
+        except OSError:
+            child.reap_pending = True
+            return child
+        raise
+    return child

@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from woltspace.protected_project_roots import ProjectBusy, ProjectRoots
+from woltspace.protected_project_roots import PROJECT_ID, ProjectBusy, ProjectRoots, enter_project
 
 
 @pytest.mark.parametrize("raw_is_ancestor", [True, False])
@@ -54,3 +54,39 @@ def test_backing_resolution_refuses_symlink_parents(tmp_path):
     (tmp_path / "alias").symlink_to(tmp_path / "real", target_is_directory=True)
     with pytest.raises(OSError):
         ProjectRoots().reserve(tmp_path / "alias" / "project", filtered=True)
+
+
+
+def test_worker_refuses_replacement_and_uses_pinned_grant(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    roots = ProjectRoots()
+    reservation = roots.reserve(project, filtered=False)
+    monkeypatch.setenv(PROJECT_ID, "%d:%d" % reservation.identity)
+    original_cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    moved = tmp_path / "moved"
+    try:
+        with enter_project(project) as grant:
+            project.rename(moved)
+            project.mkdir()
+            info = grant.stat()
+            assert (info.st_dev, info.st_ino) == reservation.identity
+        with pytest.raises(ValueError, match="reservation differs"):
+            with enter_project(project):
+                pytest.fail("replacement project entered")
+    finally:
+        os.fchdir(original_cwd)
+        os.close(original_cwd)
+        roots.release(reservation)
+
+
+def test_unresolved_raw_reservation_refuses_even_raw_retry(tmp_path):
+    roots = ProjectRoots()
+    reservation = roots.reserve(tmp_path, filtered=False)
+    roots.mark_unresolved(reservation)
+    try:
+        with pytest.raises(ProjectBusy, match="retry"):
+            roots.reserve(tmp_path, filtered=False)
+    finally:
+        roots.release(reservation)
+    roots.release(roots.reserve(tmp_path, filtered=False))

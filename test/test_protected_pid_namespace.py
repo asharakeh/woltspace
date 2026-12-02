@@ -1,7 +1,8 @@
 import os
 import signal
+from unittest.mock import Mock
 
-from woltspace.protected_pid_namespace import NamespaceChild
+from woltspace.protected_pid_namespace import NamespaceChild, _authorize
 
 
 def test_namespace_handle_waits_for_exact_child_and_reaps_it():
@@ -40,3 +41,16 @@ def test_namespace_handle_kills_and_reaps_the_pinned_process():
     finally:
         child.terminate()
         child.wait(5)
+
+
+
+def test_failed_authorization_returns_the_unconfirmed_namespace_to_launcher():
+    channel = Mock()
+    channel.recv.return_value = b""
+    child = Mock(reap_pending=False)
+    child.wait.side_effect = TimeoutError("unconfirmed")
+    assert _authorize(channel, child) is child
+    assert child.reap_pending
+    child.terminate.assert_called_once_with()
+    child.wait.assert_called_once_with(5)
+    channel.sendall.assert_called_once_with(b"A")

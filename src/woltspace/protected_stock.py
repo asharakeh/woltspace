@@ -18,6 +18,7 @@ import types
 from types import SimpleNamespace
 
 from . import dummy_broker, native_workspace, protected_launcher as launcher
+from .protected_project_roots import enter_project
 from .broker_startup import protected
 from .protected_network import interfaces as _interfaces, isolated_network as _isolated_network
 
@@ -321,12 +322,10 @@ enabled = false
                         if managed_view is None:
                             fence.fence(home, endpoint.server_port, reads, writes)
                         else:
-                            os.chdir(workdir)
-                            if Path.cwd() != workdir:
-                                raise ValueError("protected launch refused")
-                            writable = (workdir,) if history is None else (workdir, history)
-                            fence.fence(home, endpoint.server_port, reads, writes,
-                                        folders=(native_workspace.SHARED_VIEW,), writable=writable)
+                            with enter_project(workdir) as project:
+                                writable = (project,) if history is None else (project, history)
+                                fence.fence(home, endpoint.server_port, reads, writes,
+                                            folders=(native_workspace.SHARED_VIEW,), writable=writable)
                         binary = str(launcher.STOCK / "codex")
                         if diagnose:
                             progress[0] = 4

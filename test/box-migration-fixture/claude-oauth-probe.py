@@ -11,6 +11,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -215,6 +216,21 @@ def exec_witness(guard, binary, environment):
             os.close(fd)
 
 
+def is_bindfs_mount(mountinfo, view, device):
+    device_field = f"{os.major(device)}:{os.minor(device)}"
+    for line in mountinfo.splitlines():
+        mount, separator, filesystem = line.partition(" - ")
+        if not separator:
+            continue
+        fields, fs_fields = mount.split(), filesystem.split()
+        if (len(fields) >= 6 and fields[2:5] == [device_field, "/", str(view)]
+                and tuple(fs_fields[:2]) in {
+                    ("fuse.bindfs", "bindfs"), ("fuse", "bindfs"), ("fuse", "bindfs#bindfs"),
+                }):
+            return True
+    return False
+
+
 def mount_fuse_probe(backing, view):
     global PHASE
     PHASE = "fuse-open"
@@ -222,19 +238,23 @@ def mount_fuse_probe(backing, view):
     PHASE = "fuse-mount"
     # The disposable target is the populated project, covered inside this namespace.
     subprocess.run(
-        ["/usr/bin/bindfs", "-o", "nonempty,allow_other,default_permissions,nosuid,nodev,noexec",
+        ["/usr/bin/bindfs", "-o",
+         "nonempty,allow_other,default_permissions,nosuid,nodev,noexec,fsname=bindfs,subtype=bindfs",
          str(backing), str(view)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         check=True, timeout=10,
     )
     PHASE = "mount-verify"
-    if view.stat().st_dev == backing.stat().st_dev:
-        raise ValueError("FUSE mount missing")
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        mount, filesystem = line.split(" - ", 1)
-        if mount.split()[4] == str(view) and filesystem.split()[0] == "fuse.bindfs":
-            return
-    raise ValueError("expected a bindfs mount")
+    device = view.stat().st_dev
+    mountinfo = Path("/proc/self/mountinfo").read_text()
+    if device == backing.stat().st_dev or not is_bindfs_mount(mountinfo, view, device):
+        raise ValueError("expected a distinct bindfs mount")
+    marker = os.urandom(32)
+    with tempfile.NamedTemporaryFile(dir=backing) as canary:
+        canary.write(marker)
+        canary.flush()
+        if (view / Path(canary.name).name).read_bytes() != marker:
+            raise ValueError("unexpected bindfs backing directory")
 
 
 def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing):
@@ -431,8 +451,6 @@ def probe(root):
 
 
 if __name__ == "__main__":
-    import tempfile
-
     try:
         assert os.geteuid() == 0 and protected_stock._interfaces() == ["lo"]
         with tempfile.TemporaryDirectory(prefix="claude-oauth-", dir=SCRATCH_PARENT) as temp:

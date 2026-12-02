@@ -1,5 +1,6 @@
 """Unprivileged check of the hosted prototype's wire protocol."""
 import errno
+import os
 from pathlib import Path
 import re
 import runpy
@@ -44,6 +45,21 @@ def test_oauth_probe_failure_annotation_redacts_exception_details():
     assert annotation("fuse-mount", ValueError("private")) == (
         "::error::broker-smoke phase=bco-fuse-mount-none line=1"
     )
+
+
+@pytest.mark.parametrize("entry,expected", [
+    ("0:42 / /view rw - fuse.bindfs bindfs rw", True),
+    ("0:42 / /view rw shared:3 - fuse bindfs rw", True),
+    ("0:42 / /view rw - fuse bindfs#bindfs rw", True),
+    ("0:42 / /view rw - fuse other rw", False),
+    ("0:42 / /view rw - ext4 bindfs rw", False),
+    ("0:43 / /view rw - fuse.bindfs bindfs rw", False),
+    ("0:42 / /view-other rw - fuse.bindfs bindfs rw", False),
+    ("0:42 /subtree /view rw - fuse.bindfs bindfs rw", False),
+])
+def test_oauth_probe_matches_bindfs_mountinfo(entry, expected):
+    is_bindfs_mount = runpy.run_path(str(SCRIPT))["is_bindfs_mount"]
+    assert is_bindfs_mount("25 18 " + entry, Path("/view"), os.makedev(0, 42)) is expected
 
 
 @pytest.mark.parametrize("authority,allowed", [

@@ -1,17 +1,19 @@
 #!/bin/sh
 # Run on the Docker host as root:
-# host-precheck.sh CONTAINER RETAINED_PARENT STAGING_PARENT HOST_NODE_UID HOST_NODE_GID
+# host-precheck.sh CONTAINER RETAINED_PARENT STAGING_PARENT HOST_NODE_UID HOST_NODE_GID IMAGE_DIGEST
 # Use the host-mapped UID and GID of the enrolled node. The parent directories
 # must already exist. This script reserves no space and makes no layout changes.
-exec /usr/bin/python3 -IB - "$@" <<'PY'
+exec /usr/bin/python3 -IB - "$0" "$@" <<'PY'
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
 import sys
 
 DESTINATIONS = ("/workspace/wolts", "/home/node/.claude")
+DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SYSCTL = "net.ipv4.ip_unprivileged_port_start"
 
 
@@ -30,7 +32,7 @@ def inspect(container):
     # Query only the fields needed for readiness. Never retrieve Config.Env.
     template = "{{json .State.Running}}\n{{json .HostConfig.Sysctls}}\n{{json .Mounts}}"
     result = subprocess.run(
-        ["docker", "--host", "unix:///var/run/docker.sock", "inspect",
+        [*DOCKER, "inspect",
          "--type", "container", "--format", template, "--", container],
         capture_output=True, text=True, check=True, timeout=15,
     )
@@ -151,12 +153,45 @@ def blocked_repos(wolts):
     return sorted(repos)
 
 
+def image_census(digest, script):
+    labels = {
+        "image_trust_ok": r"yes|no",
+        "image_trusted_paths": r"[1-9][0-9]{0,7}",
+        "image_markers_absent": r"yes|no",
+        "image_debug_switches_absent": r"yes|no",
+        "image_launcher_loads": r"yes|no",
+        "image_fixture_free_dispatch": r"yes|no",
+    }
+    try:
+        result = subprocess.run(
+            [*DOCKER, "run", "--rm", "--pull=never", "--read-only", "--network=none",
+             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=0:0",
+             "--entrypoint=/usr/bin/python3", "-i", digest, "-IBS", "-"],
+            input=script.with_name("image-census.py").read_bytes(), capture_output=True, timeout=120,
+        )
+        values = {}
+        for line in result.stdout.decode("ascii").splitlines():
+            name, value = line.split("=", 1)
+            if name not in labels or name in values or not re.fullmatch(labels[name], value):
+                return False
+            values[name] = value
+        for name in labels:
+            if name in values:
+                print(f"{name}={values[name]}")
+        return (result.returncode == 0 and values.keys() == labels.keys()
+                and all(values[name] == "yes" for name in labels if name != "image_trusted_paths"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def main():
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 8:
         yes("arguments_ok", False)
         return 64
-    container, retained_arg, staging_arg, uid_arg, gid_arg = sys.argv[1:]
+    script, container, retained_arg, staging_arg, uid_arg, gid_arg, digest = sys.argv[1:]
     try:
+        if not re.fullmatch(r"(?:[a-z0-9][a-z0-9./:_-]*@)?sha256:[a-f0-9]{64}", digest):
+            raise ValueError
         uid, gid = int(uid_arg), int(gid_arg)
         if not (0 < uid < 2**32 - 1 and 0 < gid < 2**32 - 1):
             raise ValueError
@@ -221,8 +256,13 @@ def main():
     if not git_ok:
         failed |= 8
 
+    image_ok = image_census(digest, Path(script))
+    yes("image_ok", image_ok)
+    if not image_ok:
+        failed |= 16
+
     yes("ready", failed == 0)
-    # Exit bits: 1 ports/running, 2 layout/binds, 4 disk, 8 git; 64 arguments.
+    # Exit bits: 1 ports/running, 2 layout/binds, 4 disk, 8 git, 16 image; 64 arguments.
     return failed
 
 

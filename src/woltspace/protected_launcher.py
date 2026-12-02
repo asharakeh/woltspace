@@ -21,7 +21,8 @@ import termios
 import time
 import tty
 
-from . import dummy_broker, protected_chat, protected_pane
+from . import dummy_broker, protected_chat, protected_pane, protected_pid_namespace
+from .protected_project_roots import ProjectRoots
 
 PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
@@ -238,7 +239,7 @@ class NoOwnedLaunch(ValueError):
     """The exact launch could not reach process creation."""
 
 
-def spawn(conn, node_uid, selector=None, stock=False, *, native=None):
+def spawn(conn, node_uid, selector=None, stock=False, *, native=None, roots=None):
     selector = request(conn, node_uid) if selector is None else selector
     if selector["op"] != "launch-redeem":
         raise ValueError("protected launch refused")
@@ -271,7 +272,7 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None):
                     from .native_workspace import provision
 
                     logical = getattr(native, "logical_prefix", None) or native.managed_prefix
-                    managed_cwd(logical, *managed)
+                    workdir = managed_cwd(logical, *managed)
                     provision(native.workspaces, principal, service_uid=native.service.uid, worker_uid=native.worker.uid,
                               service_gid=native.service.gid, worker_gid=native.worker.gid)
                     state = private_engine_state(principal, conversation, worker_owner=(native.worker.uid, native.worker.gid))
@@ -283,9 +284,23 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None):
             command = [sys.executable, "-I", "-m", f"woltspace.{module}", str(fd), str(state), principal]
             if native is not None:
                 command.extend(["managed", *managed])
+            environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+            if roots is not None:
+                backing = native.workspaces / principal / "w" / workdir.relative_to(logical / managed[0])
+                try:
+                    reservation = roots.reserve(backing, filtered=False)
+                except (OSError, ValueError):
+                    raise NoOwnedLaunch("protected launch refused") from None
+                try:
+                    child = protected_pid_namespace.launch(command, environment, conn.fileno(), fd)
+                except (OSError, ValueError):
+                    roots.release(reservation)
+                    raise NoOwnedLaunch("protected launch refused") from None
+                child.reservation = reservation
+                return child
             return subprocess.Popen(
                 command,
-                cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                cwd="/", env=environment,
                 start_new_session=True, stdin=conn, stdout=conn, stderr=subprocess.DEVNULL,
                 pass_fds=(fd,),
             )
@@ -314,6 +329,7 @@ def serve(*, native=None):
     if managed_launch and not stock:
         raise ValueError("protected launch refused")
     children, receipts = {}, OrderedDict()
+    roots = ProjectRoots() if native is not None and native.box else None
     epoch = secrets.token_hex(16)
 
     def remember(key, result):
@@ -331,6 +347,8 @@ def serve(*, native=None):
                     code = child.poll()
                     if code is not None:
                         del children[key]
+                        if roots is not None:
+                            roots.release(child.reservation)
                         if tracked:
                             remember(key, "reaped" if code == 0 else "unavailable")
                 try:
@@ -356,7 +374,7 @@ def serve(*, native=None):
                                 if native is None:
                                     children[key] = spawn(conn, node_uid, selector, stock)
                                 else:
-                                    children[key] = spawn(conn, node_uid, selector, stock, native=native)
+                                    children[key] = spawn(conn, node_uid, selector, stock, native=native, roots=roots)
                             except NoOwnedLaunch:
                                 remember(key, "no-owned-launch")
                                 continue
@@ -377,7 +395,9 @@ def serve(*, native=None):
             for child in children.values():
                 try:
                     child.wait(timeout=max(0, deadline - time.monotonic()))
-                except (OSError, subprocess.TimeoutExpired):
+                    if roots is not None:
+                        roots.release(child.reservation)
+                except (OSError, TimeoutError, subprocess.TimeoutExpired):
                     failed = True
             PATH.unlink(missing_ok=True)
             if failed:

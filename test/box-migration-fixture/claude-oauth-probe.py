@@ -11,13 +11,14 @@ import signal
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from types import SimpleNamespace
 
-from woltspace import native_workspace, protected_claude as claude, protected_claude_policy as policy
-from woltspace import protected_stock, native_accounts, protected_fence, protected_network
+from woltspace import claude_exec_guard, native_workspace, protected_claude as claude, protected_claude_policy as policy
+from woltspace import protected_stock, native_accounts, protected_fence, protected_network, protected_pid_namespace
 
 BINARY = Path("/opt/claude/claude")
 SCRATCH_PARENT = Path("/var/lib")  # the managed cover must be outside protected runtime trees
@@ -31,7 +32,7 @@ FAILURE_PHASES = frozenset({
     "setup", "ns-check", "fuse-open", "fuse-mount", "control-mount",
     "vfy-dev", "vfy-noent", "vfy-fstype", "vfy-source", "vfy-root", "vfy-devid", "vfy-canary",
     "seccomp", "file-controls", "claude-start", "claude-edit", "proxy", "teardown",
-    "backing-readback",
+    "backing-readback", "pid-init", "pid-reap", "pid-exec-guard",
 })
 FAILURE_ERRNOS = {
     code: errno.errorcode[code] for code in (
@@ -481,9 +482,56 @@ def probe(root):
     assert (project / ".mcp.json").read_text() == "shadow-canary"
 
 
+def pid_namespace_child():
+    if os.getpid() != 1:
+        raise ValueError("namespace init differs")
+    try:
+        with claude_exec_guard.guard() as guard:
+            with exec_witness(guard, BINARY, os.environ) as (witness, check_exec):
+                command = [sys.executable, "-I", "-c", "import time; time.sleep(20)"]
+                with claude.terminal(command, os.environ, lambda: None, exec_guard=witness):
+                    check_exec()
+    except Exception:
+        os.write(1, b"E")
+        return 1
+    if os.fork() == 0:
+        os.setsid()
+        os.write(1, b"R")
+    while True:
+        signal.pause()
+
+
+def prove_pid_namespace():
+    global PHASE
+    PHASE = "pid-init"
+    parent, terminal = socket.socketpair()
+    with parent, terminal, open(os.devnull, "rb") as broker:
+        parent.settimeout(10)
+        command = [sys.executable, "-IB", __file__, "--pid-proof"]
+        child = protected_pid_namespace.launch(command, os.environ, terminal.fileno(), broker.fileno())
+        terminal.close()
+        try:
+            ready = parent.recv(1)
+            if ready == b"E":
+                PHASE = "pid-exec-guard"
+                raise ValueError("exec guard attribution mismatch")
+            if ready != b"R":
+                raise ValueError("namespace descendant did not start")
+            PHASE = "pid-reap"
+            child.terminate()
+            if child.wait(5) != -signal.SIGKILL or parent.recv(1) != b"":
+                raise ValueError("namespace tree still alive")
+        finally:
+            child.terminate()
+            child.wait(5)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--pid-proof"]:
+        raise SystemExit(pid_namespace_child())
     try:
         assert os.geteuid() == 0 and protected_stock._interfaces() == ["lo"]
+        prove_pid_namespace()
         with tempfile.TemporaryDirectory(prefix="claude-oauth-", dir=SCRATCH_PARENT) as temp:
             root = Path(temp)
             root.chmod(0o755)

@@ -174,3 +174,50 @@ def test_image_census_checks_synthetic_trust_chain_and_fixture_markers(tmp_path,
     marker.parent.mkdir(parents=True)
     marker.symlink_to("missing")
     assert fixture_status(tmp_path, package) == (False, False)
+
+
+@pytest.mark.parametrize("unsafe", ["loader-alias", "shell-target"])
+def test_image_census_rejects_unsafe_interpreter_paths(tmp_path, monkeypatch, unsafe):
+    census = runpy.run_path(str(SCRIPT.with_name("image-census.py")))
+    root = tmp_path / "image"
+    venv = root / "opt/woltspace/tools/woltspace"
+    package = venv / "lib/python3.13/site-packages/woltspace"
+    for path in (
+        root / "usr/bin/python3", root / "usr/bin/tini", root / "usr/bin/dash",
+        root / "usr/local/bin/woltspace", root / "usr/local/bin/woltspace-python",
+        root / "workspace/woltspace", root / "etc/profile.d/woltspace-path.sh",
+        root / "etc/tmux.conf", root / "etc/woltspace/isolation.json",
+        root / "etc/woltspace/isolation-mode", root / "etc/woltspace/accounts.json",
+        root / "etc/claude-code/managed-settings.json",
+        root / "usr/local/share/woltspace/protected-box", root / "opt/claude/claude",
+        venv / "bin/python", venv / "pyvenv.cfg",
+        *(package / f"{module}.py" for module in (
+            "native_service", "broker_startup", "protected_launcher", "protected_stock", "protected_claude",
+        )),
+        root / "usr/lib/ld.so",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (root / "bin").symlink_to("usr/bin")
+    (root / "usr/bin/sh").symlink_to("dash")
+    alias = root / "lib64"
+    alias.symlink_to("usr/lib")
+
+    original_lstat = Path.lstat
+    foreign = set()
+
+    def root_owned(path):
+        info = original_lstat(path)
+        mode = info.st_mode if path.is_relative_to(root) else 0o40755
+        return SimpleNamespace(st_uid=int(path in foreign), st_gid=0, st_mode=mode)
+
+    monkeypatch.setattr(Path, "lstat", root_owned)
+    monkeypatch.setattr(os, "listxattr", lambda path: [])
+    assert census["trusted_layout"](root, package) > 0
+
+    if unsafe == "loader-alias":
+        foreign.add(alias)
+    else:
+        (root / "usr/bin/dash").chmod(0o775)
+    with pytest.raises(ValueError):
+        census["trusted_layout"](root, package)

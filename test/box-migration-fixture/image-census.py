@@ -46,7 +46,7 @@ def walk_error(error):
 
 def trusted_layout(root, package):
     checked = set()
-    for name in ("/usr/bin/python3", "/usr/bin/tini", "/usr/local/bin/woltspace", PYTHON,
+    for name in ("/bin/sh", "/usr/bin/python3", "/usr/bin/tini", "/usr/local/bin/woltspace", PYTHON,
                  TOOLS / "bin/python", TOOLS / "pyvenv.cfg", "/workspace/woltspace",
                  "/etc/profile.d/woltspace-path.sh", "/etc/tmux.conf",
                  "/etc/woltspace/isolation.json", "/etc/woltspace/isolation-mode",
@@ -56,8 +56,12 @@ def trusted_layout(root, package):
     for module in ("native_service", "broker_startup", "protected_launcher", "protected_stock", "protected_claude"):
         trusted(package / f"{module}.py", checked)
     venv = root / TOOLS.relative_to("/")
-    libraries = {path.resolve(strict=True) for name in ("lib", "lib64", "usr/lib", "usr/local/lib")
-                 if os.path.lexists(path := root / name)}
+    libraries = set()
+    for name in ("lib", "lib64", "usr/lib", "usr/local/lib"):
+        path = root / name
+        if os.path.lexists(path):
+            trusted(path, checked)
+            libraries.add(path.resolve(strict=True))
     for tree in {venv, (venv / "bin/python").resolve().parent.parent, *libraries}:
         trusted(tree, checked)
         for directory, dirs, files in os.walk(tree, onerror=walk_error):

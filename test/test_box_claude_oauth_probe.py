@@ -12,6 +12,22 @@ from woltspace import protected_network
 
 
 SCRIPT = Path(__file__).parent / "box-migration-fixture/claude-oauth-probe.py"
+# Mirror gh-read's annotation parser, including its 32-character phase limit.
+ANNOTATION = re.compile(r"broker-smoke phase=([a-z][a-z0-9-]{0,31}) line=([0-9]{1,6})")
+
+
+def test_oauth_probe_all_closed_annotations_fit_gh_read():
+    probe = runpy.run_path(str(SCRIPT))
+    annotate = probe["failure_annotation"]
+    error_names = {**probe["FAILURE_ERRNOS"], None: "NONE"}
+    for phase in sorted(probe["FAILURE_PHASES"]):
+        for code, name in error_names.items():
+            error = OSError(code, "private") if code is not None else ValueError("private")
+            prefix, message = annotate(phase, error).rsplit("::", 1)
+            assert prefix == "::error"
+            receipt = ANNOTATION.fullmatch(message)
+            assert receipt is not None, (phase, name)
+            assert receipt.groups() == (f"bco-{phase}-{name.lower()}", "1")
 
 
 def test_oauth_probe_failure_annotation_redacts_exception_details():
@@ -19,14 +35,14 @@ def test_oauth_probe_failure_annotation_redacts_exception_details():
     sample = annotation("fuse-open", PermissionError(errno.EACCES, "private", "/private"))
     marker, message = sample.split("::", 2)[1:]
     assert marker == "error"
-    receipt = re.fullmatch(r"broker-smoke phase=([a-z0-9-]+) line=([0-9]+)", message)
+    receipt = ANNOTATION.fullmatch(message)
     assert receipt is not None
-    assert receipt.groups() == ("box-claude-oauth-fuse-open-eacces", "1")
+    assert receipt.groups() == ("bco-fuse-open-eacces", "1")
     assert annotation("private\n::error::", OSError(4242, "private")) == (
-        "::error::broker-smoke phase=box-claude-oauth-setup-none line=1"
+        "::error::broker-smoke phase=bco-setup-none line=1"
     )
     assert annotation("fuse-mount", ValueError("private")) == (
-        "::error::broker-smoke phase=box-claude-oauth-fuse-mount-none line=1"
+        "::error::broker-smoke phase=bco-fuse-mount-none line=1"
     )
 
 

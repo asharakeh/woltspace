@@ -196,7 +196,24 @@ def exec_witness(guard, binary, environment):
             os.close(fd)
 
 
-def run_worker(channel, root, layout, config, cert, fence, home, history, closed):
+def mount_fuse_probe(backing, view):
+    # Exercise the FUSE kernel path with a disposable write-through view.
+    subprocess.run(
+        ["/usr/bin/bindfs", "-o", "allow_other,default_permissions,nosuid,nodev,noexec",
+         str(backing), str(view)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        check=True, timeout=10,
+    )
+    if view.stat().st_dev == backing.stat().st_dev:
+        raise ValueError("FUSE mount missing")
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount, filesystem = line.split(" - ", 1)
+        if mount.split()[4] == str(view) and filesystem.split()[0] == "fuse.bindfs":
+            return
+    raise ValueError("expected a bindfs mount")
+
+
+def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing):
     global PHASE
     PHASE = "netns"
     outer_net = namespace_inode("net")
@@ -220,6 +237,7 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
         def prepare():
             native_workspace.enter_managed(store, PRINCIPAL, cover, wolt.name, wolt, cover=cover, **roles)
             require_inner_namespace("mnt", outer_mount)
+            mount_fuse_probe(backing, project)
             policy.mount_controls(native_workspace.LinuxMount(), view, wolt, project,
                                   worker=(config.worker.uid, config.worker.gid))
             os.setgroups([])
@@ -329,7 +347,7 @@ def probe(root):
                     parent.close()
                     upstream.server_close()
                     run_worker(child, root, (store, cover, wolt, scoped), config, cert, fence,
-                               home, wolt / "history", closed)
+                               home, wolt / "history", closed, project)
                 except BaseException:
                     print(f"::error::claude-oauth-probe phase={PHASE}", flush=True)
                     os._exit(1)
@@ -382,4 +400,4 @@ if __name__ == "__main__":
             probe(root)
     except (OSError, ValueError, AssertionError, subprocess.SubprocessError):
         raise SystemExit(f"::error::claude-oauth-probe phase={PHASE}") from None
-    print("PASS guarded synthetic Claude OAuth and file boundaries")
+    print("PASS guarded synthetic Claude OAuth and pinned Edit through FUSE")

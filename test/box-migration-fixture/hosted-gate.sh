@@ -296,7 +296,7 @@ EOF
     phase=box-claude-oauth
     if run docker container inspect "$name-oauth" >/dev/null 2>&1; then exit 1; fi
     oauth_name=$name-oauth
-    run docker run --rm --network none --name "$oauth_name" --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+    run docker run --rm --network none --name "$oauth_name" --device /dev/fuse --cap-add SYS_ADMIN --cap-add NET_ADMIN \
         --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt no-new-privileges \
         --entrypoint /usr/local/bin/woltspace-python "$protected_image" -IB /opt/fixture/claude-oauth-probe.py
     oauth_name=

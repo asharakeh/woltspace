@@ -28,7 +28,8 @@ PRINCIPAL = "p-" + "f" * 32
 THREAD = "11223344-5566-7788-99aa-bbccddeeff00"
 PHASE = "setup"
 FAILURE_PHASES = frozenset({
-    "setup", "ns-check", "fuse-open", "fuse-mount", "mount-verify", "control-mount",
+    "setup", "ns-check", "fuse-open", "fuse-mount", "control-mount",
+    "vfy-dev", "vfy-noent", "vfy-type", "vfy-devid", "vfy-canary",
     "seccomp", "file-controls", "claude-start", "claude-edit", "proxy", "teardown",
     "backing-readback",
 })
@@ -216,19 +217,46 @@ def exec_witness(guard, binary, environment):
             os.close(fd)
 
 
-def is_bindfs_mount(mountinfo, view, device):
+def bindfs_mount_failure(mountinfo, view, device):
     device_field = f"{os.major(device)}:{os.minor(device)}"
+    failure = "vfy-noent"
     for line in mountinfo.splitlines():
         mount, separator, filesystem = line.partition(" - ")
         if not separator:
             continue
         fields, fs_fields = mount.split(), filesystem.split()
-        if (len(fields) >= 6 and fields[2:5] == [device_field, "/", str(view)]
-                and tuple(fs_fields[:2]) in {
-                    ("fuse.bindfs", "bindfs"), ("fuse", "bindfs"), ("fuse", "bindfs#bindfs"),
-                }):
-            return True
-    return False
+        if len(fields) < 6 or fields[4] != str(view):
+            continue
+        if fields[3] == "/" and tuple(fs_fields[:2]) in {
+            ("fuse.bindfs", "bindfs"), ("fuse", "bindfs"), ("fuse", "bindfs#bindfs"),
+        }:
+            if fields[2] == device_field:
+                return None
+            failure = "vfy-devid"
+        elif failure == "vfy-noent":
+            failure = "vfy-type"
+    return failure
+
+
+def verify_bindfs_mount(backing, view):
+    global PHASE
+    PHASE = "vfy-dev"
+    view = view.resolve(strict=True)
+    device = view.stat().st_dev
+    if device == backing.stat().st_dev:
+        raise ValueError("expected a distinct bindfs device")
+    PHASE = "vfy-noent"
+    failure = bindfs_mount_failure(Path("/proc/self/mountinfo").read_text(), view, device)
+    if failure is not None:
+        PHASE = failure
+        raise ValueError("bindfs mount identity mismatch")
+    PHASE = "vfy-canary"
+    marker = os.urandom(32)
+    with tempfile.NamedTemporaryFile(dir=backing) as canary:
+        canary.write(marker)
+        canary.flush()
+        if (view / Path(canary.name).name).read_bytes() != marker:
+            raise ValueError("unexpected bindfs backing directory")
 
 
 def mount_fuse_probe(backing, view):
@@ -239,22 +267,13 @@ def mount_fuse_probe(backing, view):
     # The disposable target is the populated project, covered inside this namespace.
     subprocess.run(
         ["/usr/bin/bindfs", "-o",
-         "nonempty,allow_other,default_permissions,nosuid,nodev,noexec,fsname=bindfs,subtype=bindfs",
+         "nonempty,allow_other,default_permissions,nosuid,nodev,noexec,fsname=bindfs,subtype=bindfs,"
+         "attr_timeout=0,entry_timeout=0",
          str(backing), str(view)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         check=True, timeout=10,
     )
-    PHASE = "mount-verify"
-    device = view.stat().st_dev
-    mountinfo = Path("/proc/self/mountinfo").read_text()
-    if device == backing.stat().st_dev or not is_bindfs_mount(mountinfo, view, device):
-        raise ValueError("expected a distinct bindfs mount")
-    marker = os.urandom(32)
-    with tempfile.NamedTemporaryFile(dir=backing) as canary:
-        canary.write(marker)
-        canary.flush()
-        if (view / Path(canary.name).name).read_bytes() != marker:
-            raise ValueError("unexpected bindfs backing directory")
+    verify_bindfs_mount(backing, view)
 
 
 def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing):

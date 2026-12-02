@@ -48,18 +48,50 @@ def test_oauth_probe_failure_annotation_redacts_exception_details():
 
 
 @pytest.mark.parametrize("entry,expected", [
-    ("0:42 / /view rw - fuse.bindfs bindfs rw", True),
-    ("0:42 / /view rw shared:3 - fuse bindfs rw", True),
-    ("0:42 / /view rw - fuse bindfs#bindfs rw", True),
-    ("0:42 / /view rw - fuse other rw", False),
-    ("0:42 / /view rw - ext4 bindfs rw", False),
-    ("0:43 / /view rw - fuse.bindfs bindfs rw", False),
-    ("0:42 / /view-other rw - fuse.bindfs bindfs rw", False),
-    ("0:42 /subtree /view rw - fuse.bindfs bindfs rw", False),
+    ("0:42 / /view rw - fuse.bindfs bindfs rw", None),
+    ("0:42 / /view rw shared:3 - fuse bindfs rw", None),
+    ("0:42 / /view rw - fuse bindfs#bindfs rw", None),
+    ("0:42 / /view rw - fuse other rw", "vfy-type"),
+    ("0:42 / /view rw - ext4 bindfs rw", "vfy-type"),
+    ("0:43 / /view rw - fuse.bindfs bindfs rw", "vfy-devid"),
+    ("0:42 / /view-other rw - fuse.bindfs bindfs rw", "vfy-noent"),
+    ("0:42 /subtree /view rw - fuse.bindfs bindfs rw", "vfy-type"),
 ])
 def test_oauth_probe_matches_bindfs_mountinfo(entry, expected):
-    is_bindfs_mount = runpy.run_path(str(SCRIPT))["is_bindfs_mount"]
-    assert is_bindfs_mount("25 18 " + entry, Path("/view"), os.makedev(0, 42)) is expected
+    classify = runpy.run_path(str(SCRIPT))["bindfs_mount_failure"]
+    assert classify("25 18 " + entry, Path("/view"), os.makedev(0, 42)) == expected
+
+
+def test_oauth_probe_rejects_same_device(tmp_path):
+    verify = runpy.run_path(str(SCRIPT))["verify_bindfs_mount"]
+    with pytest.raises(ValueError, match="distinct bindfs device"):
+        verify(tmp_path, tmp_path)
+    assert verify.__globals__["PHASE"] == "vfy-dev"
+
+
+def test_oauth_probe_resolves_view_and_rejects_missing_canary(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    verify = runpy.run_path(str(SCRIPT))["verify_bindfs_mount"]
+    backing, view, alias = (tmp_path / name for name in ("backing", "view", "alias"))
+    backing.mkdir()
+    view.mkdir()
+    alias.symlink_to(view, target_is_directory=True)
+
+    real_stat = Path.stat
+    fake_device = os.makedev(0, 42)
+
+    def stat(path, *args, **kwargs):
+        if path == view:
+            return SimpleNamespace(st_dev=fake_device)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "read_text", lambda path: f"25 18 0:42 / {view} rw - fuse.bindfs bindfs rw")
+    with pytest.raises(FileNotFoundError):
+        verify(backing, alias)
+    assert verify.__globals__["PHASE"] == "vfy-canary"
+    assert not list(backing.iterdir())
 
 
 @pytest.mark.parametrize("authority,allowed", [

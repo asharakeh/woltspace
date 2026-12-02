@@ -26,6 +26,25 @@ ANSWER = "Guarded OAuth fixture complete."
 PRINCIPAL = "p-" + "f" * 32
 THREAD = "11223344-5566-7788-99aa-bbccddeeff00"
 PHASE = "setup"
+FAILURE_PHASES = frozenset({
+    "setup", "ns-check", "fuse-open", "fuse-mount", "mount-verify", "control-mount",
+    "seccomp", "file-controls", "claude-start", "claude-edit", "proxy", "teardown",
+    "backing-readback",
+})
+FAILURE_ERRNOS = {
+    code: errno.errorcode[code] for code in (
+        errno.EACCES, errno.EBUSY, errno.EINVAL, errno.EIO, errno.ENOENT, errno.ENODEV,
+        errno.ENOSPC, errno.ENOSYS, errno.ENOTCONN, errno.ENOTDIR, errno.EOPNOTSUPP,
+        errno.EPERM, errno.EROFS, errno.ETIMEDOUT,
+    )
+}
+
+
+def failure_annotation(phase, error):
+    phase = phase if phase in FAILURE_PHASES else "setup"
+    code = getattr(error, "errno", None)
+    name = FAILURE_ERRNOS.get(code, "NONE") if type(code) is int else "NONE"
+    return f"::error::claude-oauth-probe phase={phase} errno={name}"
 
 
 def refused(action, errors=(errno.EACCES, errno.EPERM, errno.EROFS)):
@@ -197,13 +216,18 @@ def exec_witness(guard, binary, environment):
 
 
 def mount_fuse_probe(backing, view):
-    # Exercise the FUSE kernel path with a disposable write-through view.
+    global PHASE
+    PHASE = "fuse-open"
+    os.close(os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC))
+    PHASE = "fuse-mount"
+    # The disposable target is the populated project, covered inside this namespace.
     subprocess.run(
-        ["/usr/bin/bindfs", "-o", "allow_other,default_permissions,nosuid,nodev,noexec",
+        ["/usr/bin/bindfs", "-o", "nonempty,allow_other,default_permissions,nosuid,nodev,noexec",
          str(backing), str(view)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         check=True, timeout=10,
     )
+    PHASE = "mount-verify"
     if view.stat().st_dev == backing.stat().st_dev:
         raise ValueError("FUSE mount missing")
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -215,7 +239,7 @@ def mount_fuse_probe(backing, view):
 
 def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing):
     global PHASE
-    PHASE = "netns"
+    PHASE = "ns-check"
     outer_net = namespace_inode("net")
     outer_mount = namespace_inode("mnt")
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
@@ -234,18 +258,23 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
     flags[flags.index("--bare")] = "--safe-mode"
     command = [str(BINARY), *flags, "--print", "Perform the synthetic file checks."]
     with claude._file_controls(root) as (view, guard):
-        def prepare():
+        def prepare_worker():
+            global PHASE
+            PHASE = "ns-check"
             native_workspace.enter_managed(store, PRINCIPAL, cover, wolt.name, wolt, cover=cover, **roles)
             require_inner_namespace("mnt", outer_mount)
             mount_fuse_probe(backing, project)
+            PHASE = "control-mount"
             policy.mount_controls(native_workspace.LinuxMount(), view, wolt, project,
                                   worker=(config.worker.uid, config.worker.gid))
             os.setgroups([])
             os.setgid(config.worker.gid)
             os.setuid(config.worker.uid)
             os.chdir(project)
+            PHASE = "seccomp"
             policy.apply_workspace_fence(fence, port, BINARY, claude.MANAGED_SETTINGS,
                                          wolt, project, home, history)
+            PHASE = "file-controls"
             refused(closed.read_bytes)
             refused(lambda: closed.write_text("before"))
             refused(lambda: (project / "escape").read_bytes())
@@ -271,12 +300,23 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
                 with proxy.makefile("rb") as reply:
                     assert reply.readline(128).startswith(b"HTTP/1.1 403 ")
 
-        PHASE = "guarded-turn"
-        with (exec_witness(guard, BINARY, environment) as (witness, check_exec),
-              claude.terminal(command, environment, prepare, timeout=15, exec_guard=witness,
-                              reap_descendants=lambda: protected_stock.reap(protected_stock.load_stock("lane"))) as master):
-            check_exec()
-            claude.observe(master, ANSWER.encode(), 60, threading.Event())
+        # pty.fork replaces standard error. Keep a separate route for fixed annotations.
+        with os.fdopen(os.dup(2), "wb", buffering=0) as diagnostics:
+            def prepare():
+                try:
+                    prepare_worker()
+                except Exception as error:
+                    diagnostics.write((failure_annotation(PHASE, error) + "\n").encode("ascii"))
+                    raise
+
+            PHASE = "claude-start"
+            with (exec_witness(guard, BINARY, environment) as (witness, check_exec),
+                  claude.terminal(command, environment, prepare, timeout=15, exec_guard=witness,
+                                  reap_descendants=lambda: protected_stock.reap(protected_stock.load_stock("lane"))) as master):
+                check_exec()
+                PHASE = "claude-edit"
+                claude.observe(master, ANSWER.encode(), 60, threading.Event())
+                PHASE = "teardown"
 
 
 def credentials(home, cert, worker, project):
@@ -348,8 +388,8 @@ def probe(root):
                     upstream.server_close()
                     run_worker(child, root, (store, cover, wolt, scoped), config, cert, fence,
                                home, wolt / "history", closed, project)
-                except BaseException:
-                    print(f"::error::claude-oauth-probe phase={PHASE}", flush=True)
+                except BaseException as error:
+                    print(failure_annotation(PHASE, error), flush=True)
                     os._exit(1)
                 os._exit(0)
             child.close()
@@ -383,6 +423,7 @@ def probe(root):
                 if pid is not None:
                     os.kill(pid, signal.SIGKILL)
                     os.waitpid(pid, 0)
+    PHASE = "backing-readback"
     assert not os.listdir(cover)  # the private workspace bind never entered the outer mount namespace
     assert (project / "allowed.txt").read_text() == "after"
     assert closed.read_text() == (workspace / "other-history").read_text() == "closed"
@@ -398,6 +439,6 @@ if __name__ == "__main__":
             root = Path(temp)
             root.chmod(0o755)
             probe(root)
-    except (OSError, ValueError, AssertionError, subprocess.SubprocessError):
-        raise SystemExit(f"::error::claude-oauth-probe phase={PHASE}") from None
+    except Exception as error:
+        raise SystemExit(failure_annotation(PHASE, error)) from None
     print("PASS guarded synthetic Claude OAuth and pinned Edit through FUSE")

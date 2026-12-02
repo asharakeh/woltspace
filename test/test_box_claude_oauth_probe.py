@@ -1,4 +1,5 @@
 """Unprivileged check of the hosted prototype's wire protocol."""
+import errno
 from pathlib import Path
 import runpy
 import socket
@@ -10,6 +11,19 @@ from woltspace import protected_network
 
 
 SCRIPT = Path(__file__).parent / "box-migration-fixture/claude-oauth-probe.py"
+
+
+def test_oauth_probe_failure_annotation_redacts_exception_details():
+    annotation = runpy.run_path(str(SCRIPT))["failure_annotation"]
+    assert annotation("fuse-open", PermissionError(errno.EACCES, "private", "/private")) == (
+        "::error::claude-oauth-probe phase=fuse-open errno=EACCES"
+    )
+    assert annotation("private\n::error::", OSError(4242, "private")) == (
+        "::error::claude-oauth-probe phase=setup errno=NONE"
+    )
+    assert annotation("fuse-mount", ValueError("private")) == (
+        "::error::claude-oauth-probe phase=fuse-mount errno=NONE"
+    )
 
 
 @pytest.mark.parametrize("authority,allowed", [

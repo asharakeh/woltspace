@@ -58,7 +58,7 @@ RUN npm install -g --prefix /opt/opencode opencode-ai
 FROM node:22-slim AS project-view
 RUN apt-get update && apt-get install -y --no-install-recommends curl gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY container/project-view.c /tmp/project-view.c
+COPY container/project-view.c container/project-view-policy.h /tmp/
 RUN set -eu; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \

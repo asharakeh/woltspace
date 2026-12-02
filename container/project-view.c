@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "project-view-policy.h"
+
 struct inode {
     struct inode *next;
     fuse_ino_t id;
@@ -30,50 +32,12 @@ struct project {
     char **blocked;
 };
 
-static int allowed(struct project *project, const char *name)
-{
-    if (!*name || *name == '.' || strchr(name, '/'))
-        return 0;
-    for (char **blocked = project->blocked; *blocked; ++blocked)
-        if (!strcmp(name, *blocked))
-            return 0;
-    return 1;
-}
-
-static int visible(struct project *project, int fd, struct stat *info)
-{
-    if (fstat(fd, info) < 0)
-        return errno;
-    if (info->st_dev != project->device ||
-        !(S_ISDIR(info->st_mode) || ((S_ISREG(info->st_mode) || S_ISLNK(info->st_mode)) &&
-                                     info->st_nlink <= 1)))
-        return ENOENT;
-    return 0;
-}
-
 static int inode_fd(struct project *project, fuse_ino_t id)
 {
     for (struct inode *node = &project->root; node; node = node->next)
         if (node->id == id)
             return node->fd;
     errno = ESTALE;
-    return -1;
-}
-
-static int pin_name(struct project *project, int parent, const char *name, struct stat *info)
-{
-    if (!allowed(project, name)) {
-        errno = ENOENT;
-        return -1;
-    }
-    int fd = openat(parent, name, O_PATH | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
-        return -1;
-    int error = visible(project, fd, info);
-    if (!error)
-        return fd;
-    close(fd);
-    errno = error;
     return -1;
 }
 
@@ -130,7 +94,7 @@ static void lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 {
     struct project *project = fuse_req_userdata(req);
     struct fuse_entry_param entry = {0};
-    int fd = pin_name(project, inode_fd(project, parent), name, &entry.attr);
+    int fd = project_pin(project->device, project->blocked, inode_fd(project, parent), name, &entry.attr);
     if (fd < 0)
         return (void)fuse_reply_err(req, errno);
     struct inode *node = record(project, fd, &entry.attr, &entry);
@@ -151,7 +115,7 @@ static void getattr(fuse_req_t req, fuse_ino_t id, struct fuse_file_info *fi)
     (void)fi;
     struct project *project = fuse_req_userdata(req);
     struct stat info;
-    int error = visible(project, inode_fd(project, id), &info);
+    int error = project_visible(project->device, inode_fd(project, id), &info);
     if (error)
         return (void)fuse_reply_err(req, error);
     fuse_reply_attr(req, &info, 0);
@@ -162,7 +126,7 @@ static void read_link(fuse_req_t req, fuse_ino_t id)
     struct project *project = fuse_req_userdata(req);
     int fd = inode_fd(project, id);
     struct stat info;
-    int error = visible(project, fd, &info);
+    int error = project_visible(project->device, fd, &info);
     if (error || !S_ISLNK(info.st_mode))
         return (void)fuse_reply_err(req, error ? error : EINVAL);
     char target[PATH_MAX];
@@ -178,7 +142,7 @@ static void open_file(fuse_req_t req, fuse_ino_t id, struct fuse_file_info *fi)
     struct project *project = fuse_req_userdata(req);
     int pin = inode_fd(project, id);
     struct stat info;
-    int error = visible(project, pin, &info);
+    int error = project_visible(project->device, pin, &info);
     if (error || !S_ISREG(info.st_mode))
         return (void)fuse_reply_err(req, error ? error : EINVAL);
     int fd = reopen(pin, fi->flags & (O_ACCMODE | O_APPEND | O_TRUNC | O_SYNC | O_DSYNC));
@@ -193,19 +157,17 @@ static void open_file(fuse_req_t req, fuse_ino_t id, struct fuse_file_info *fi)
 static void create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode, struct fuse_file_info *fi)
 {
     struct project *project = fuse_req_userdata(req);
-    if (!allowed(project, name))
-        return (void)fuse_reply_err(req, EACCES);
     int directory = inode_fd(project, parent);
-    int fd = openat(directory, name, (fi->flags & (O_ACCMODE | O_APPEND | O_SYNC | O_DSYNC)) |
-                    O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    int fd = project_create(project->blocked, directory, name, fi->flags, mode);
     if (fd < 0)
         return (void)fuse_reply_err(req, errno);
     struct fuse_entry_param entry = {0};
-    int pin = pin_name(project, directory, name, &entry.attr);
+    int error = project_visible(project->device, fd, &entry.attr);
+    int pin = error ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 3);
     if (pin < 0) {
-        int error = errno;
+        int failure = error ? error : errno;
         close(fd);
-        return (void)fuse_reply_err(req, error);
+        return (void)fuse_reply_err(req, failure);
     }
     struct inode *node = record(project, pin, &entry.attr, &entry);
     if (!node) {
@@ -224,7 +186,7 @@ static void read_file(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, 
 {
     (void)id;
     struct stat info;
-    int error = visible(fuse_req_userdata(req), (int)fi->fh, &info);
+    int error = project_visible(((struct project *)fuse_req_userdata(req))->device, (int)fi->fh, &info);
     if (error)
         return (void)fuse_reply_err(req, error);
     char *buffer = malloc(size ? size : 1);
@@ -243,7 +205,7 @@ static void write_file(fuse_req_t req, fuse_ino_t id, const char *data, size_t s
 {
     (void)id;
     struct stat info;
-    int error = visible(fuse_req_userdata(req), (int)fi->fh, &info);
+    int error = project_visible(((struct project *)fuse_req_userdata(req))->device, (int)fi->fh, &info);
     if (error)
         return (void)fuse_reply_err(req, error);
     ssize_t bytes = pwrite((int)fi->fh, data, size, offset);
@@ -268,7 +230,7 @@ static void sync_file(fuse_req_t req, fuse_ino_t id, int data_only, struct fuse_
 static void make_dir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode)
 {
     struct project *project = fuse_req_userdata(req);
-    if (!allowed(project, name))
+    if (!project_name_allowed(project->blocked, name))
         return (void)fuse_reply_err(req, EACCES);
     if (mkdirat(inode_fd(project, parent), name, mode & 0777) < 0)
         return (void)fuse_reply_err(req, errno);
@@ -278,7 +240,7 @@ static void make_dir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t
 static void make_link(fuse_req_t req, const char *target, fuse_ino_t parent, const char *name)
 {
     struct project *project = fuse_req_userdata(req);
-    if (!allowed(project, name))
+    if (!project_name_allowed(project->blocked, name))
         return (void)fuse_reply_err(req, EACCES);
     if (symlinkat(target, inode_fd(project, parent), name) < 0)
         return (void)fuse_reply_err(req, errno);
@@ -290,7 +252,7 @@ static void remove_name(fuse_req_t req, fuse_ino_t parent, const char *name, int
     struct project *project = fuse_req_userdata(req);
     int directory = inode_fd(project, parent);
     struct stat info;
-    int fd = pin_name(project, directory, name, &info);
+    int fd = project_pin(project->device, project->blocked, directory, name, &info);
     if (fd < 0)
         return (void)fuse_reply_err(req, errno);
     close(fd);
@@ -311,27 +273,9 @@ static void rename_name(fuse_req_t req, fuse_ino_t parent, const char *name,
                         fuse_ino_t destination, const char *new_name, unsigned int flags)
 {
     struct project *project = fuse_req_userdata(req);
-    if (!allowed(project, name) || !allowed(project, new_name))
-        return (void)fuse_reply_err(req, EACCES);
-    if (flags & ~RENAME_NOREPLACE)
-        return (void)fuse_reply_err(req, EINVAL);
     int from = inode_fd(project, parent);
     int to = inode_fd(project, destination);
-    struct stat info;
-    int old = pin_name(project, from, name, &info);
-    if (old < 0)
-        return (void)fuse_reply_err(req, errno);
-    close(old);
-    int existing = openat(to, new_name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-    if (existing >= 0) {
-        int error = visible(project, existing, &info);
-        close(existing);
-        if (error)
-            return (void)fuse_reply_err(req, error);
-    } else if (errno != ENOENT) {
-        return (void)fuse_reply_err(req, errno);
-    }
-    fuse_reply_err(req, renameat2(from, name, to, new_name, flags) < 0 ? errno : 0);
+    fuse_reply_err(req, project_rename(project->device, project->blocked, from, name, to, new_name, flags));
 }
 
 static void set_attributes(fuse_req_t req, fuse_ino_t id, struct stat *attr, int change,
@@ -341,7 +285,7 @@ static void set_attributes(fuse_req_t req, fuse_ino_t id, struct stat *attr, int
     struct project *project = fuse_req_userdata(req);
     int pin = inode_fd(project, id);
     struct stat info;
-    int error = visible(project, pin, &info);
+    int error = project_visible(project->device, pin, &info);
     if (error || S_ISLNK(info.st_mode) || (change & (FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID)))
         return (void)fuse_reply_err(req, error ? error : EPERM);
     int fd = reopen(pin, change & FUSE_SET_ATTR_SIZE ? O_WRONLY : O_RDONLY | O_NONBLOCK);
@@ -361,7 +305,7 @@ static void set_attributes(fuse_req_t req, fuse_ino_t id, struct stat *attr, int
         && futimens(fd, times) < 0)
         error = errno;
     if (!error)
-        error = visible(project, fd, &info);
+        error = project_visible(project->device, fd, &info);
     close(fd);
     if (error)
         return (void)fuse_reply_err(req, error);
@@ -405,7 +349,7 @@ static void read_directory(fuse_req_t req, fuse_ino_t id, size_t size, off_t off
             break;
         }
         struct stat info;
-        int fd = pin_name(project, dirfd(directory), row->d_name, &info);
+        int fd = project_pin(project->device, project->blocked, dirfd(directory), row->d_name, &info);
         if (fd < 0) {
             if (errno == ENOENT)
                 continue;

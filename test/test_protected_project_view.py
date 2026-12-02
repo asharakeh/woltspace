@@ -35,3 +35,23 @@ def test_dead_view_refuses_replacement_while_referenced(monkeypatch):
     assert view.references == 1
     registry.release(first)
     view.close.assert_called_once_with()
+
+
+def test_daemon_backing_operations(tmp_path):
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("C compiler unavailable")
+    repo = Path(__file__).resolve().parents[1]
+    executable = tmp_path / "view-policy-test"
+    subprocess.run(
+        [compiler, "-Wall", "-Wextra", "-Werror", "-I", str(repo / "container"),
+         str(repo / "test/box-migration-fixture/project-view-policy-test.c"), "-o", str(executable)],
+        check=True, timeout=30,
+    )
+    backing = tmp_path / "backing"
+    backing.mkdir()
+    subprocess.run([str(executable), str(backing)], check=True, timeout=5)

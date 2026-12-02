@@ -9,6 +9,7 @@ Usage: uv run pytest test/test_container_entrypoint.py -v
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -171,6 +172,20 @@ def _sent(calls):
 
 
 class TestGreetingBranches:
+    @pytest.mark.parametrize("first_run", [False, True])
+    def test_isolation_refuses_automatic_launch(self, tmp_path, fake_tmux, capsys,
+                                                monkeypatch, first_run):
+        monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
+        marker = tmp_path / "home" / ".claude" / ".first-run"
+        if first_run:
+            marker.touch()
+
+        boot.open_tmux_window("mywolt", tmp_path / "wolt", tmp_path / "wolts")
+
+        assert _sent(fake_tmux) == []
+        assert marker.exists() is first_run
+        assert "automatic wolt launch refused" in capsys.readouterr().out
+
     def test_harness_cli_owns_auth_when_a_wolt_exists(self, tmp_path, fake_tmux, capsys):
         boot.open_tmux_window("mywolt", tmp_path / "wolt", tmp_path / "wolts")
 
@@ -359,12 +374,15 @@ class TestPhaseDispatch:
         monkeypatch.setenv("HOME", "/root")
 
     @pytest.fixture(autouse=True)
-    def _root_tools(self, monkeypatch):
+    def _root_tools(self, monkeypatch, tmp_path):
         """Tools resolve only through ROOT_PATH, never the image's PATH."""
+        monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
+        monkeypatch.delenv("WOLTSPACE_WOLTS_DIR", raising=False)
+        monkeypatch.delenv("WOLTS_DIR", raising=False)
         monkeypatch.setattr(boot.shutil, "which", lambda name, path=None:
                             f"/root-path/{name}" if path == boot.ROOT_PATH else None)
 
-    def test_root_does_the_uid_fixup_then_re_execs_itself_as_node(self, monkeypatch):
+    def test_root_does_the_uid_fixup_then_execs_node_under_the_lease(self, monkeypatch):
         commands, paths = [], set()
         monkeypatch.setattr(boot.os, "getuid", lambda: 0)
 
@@ -376,7 +394,7 @@ class TestPhaseDispatch:
         monkeypatch.setenv("HOST_GID", "20")
         monkeypatch.setenv("PATH", "/node-owned/bin:/usr/bin")
         execs = []
-        monkeypatch.setattr(boot.os, "execv", lambda f, a: execs.append((f, a)))
+        monkeypatch.setattr(boot.os, "execv", lambda file, argv: execs.append((file, argv)))
 
         boot.main()
 
@@ -387,9 +405,7 @@ class TestPhaseDispatch:
         # ...and the bundle, which boot writes the derived worktui skill into
         assert commands[4][:3] == ["/root-path/chown", "-R", "node:node"]
         assert paths == {boot.ROOT_PATH}
-        assert execs == [("/root-path/gosu", [
-            "gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint",
-        ])]
+        assert execs == [("/root-path/gosu", ["gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint"])]
         # the node phase keeps the image's PATH
         assert boot.os.environ["PATH"] == "/node-owned/bin:/usr/bin"
 
@@ -408,7 +424,7 @@ class TestPhaseDispatch:
                             lambda command, **kw: commands.append(list(command)))
         monkeypatch.delenv("HOST_UID", raising=False)
         monkeypatch.delenv("HOST_GID", raising=False)
-        monkeypatch.setattr(boot.os, "execv", lambda f, a: None)
+        monkeypatch.setattr(boot.os, "execv", lambda *_: None)
 
         boot.main()
 
@@ -418,7 +434,7 @@ class TestPhaseDispatch:
         """gosu leaves the environment alone; root's HOME is /root."""
         monkeypatch.setattr(boot.os, "getuid", lambda: 0)
         monkeypatch.setattr(boot.subprocess, "run", lambda command, **kw: None)
-        monkeypatch.setattr(boot.os, "execv", lambda f, a: None)
+        monkeypatch.setattr(boot.os, "execv", lambda *_: None)
 
         boot.main()
 
@@ -457,3 +473,194 @@ def test_the_image_boots_through_tini():
     ]
     apt_list = "\n".join(lines).split("apt-get install -y \\\n", 1)[1].split("&&", 1)[0]
     assert "tini" in apt_list.split()
+
+
+
+@pytest.mark.parametrize("isolation", ["true", "false"])
+@pytest.mark.parametrize("override", [None, "WOLTSPACE_WOLTS_DIR", "WOLTS_DIR"])
+def test_offline_data_lock_excludes_common_entry(tmp_path, monkeypatch, isolation, override):
+    from woltspace.lodge_storage import data_lock
+
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", isolation)
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
+    monkeypatch.setattr(boot.os, "getuid", lambda: 0)
+    monkeypatch.delenv("WOLTSPACE_WOLTS_DIR", raising=False)
+    monkeypatch.delenv("WOLTS_DIR", raising=False)
+    root = tmp_path
+    if override is not None:
+        root = tmp_path / "override"
+        root.mkdir()
+        alias = tmp_path / "configured"
+        alias.symlink_to(root, target_is_directory=True)
+        monkeypatch.setenv(override, str(alias))
+        if override == "WOLTSPACE_WOLTS_DIR":
+            monkeypatch.setenv("WOLTS_DIR", str(tmp_path))
+
+    def admitted():
+        assert boot._container_data_root() == root
+        assert boot.os.environ["WOLTSPACE_WOLTS_DIR"] == boot.os.environ["WOLTS_DIR"] == str(root)
+        with pytest.raises(BlockingIOError):
+            with data_lock(root, exclusive=True):
+                pytest.fail("entry released its shared lock")
+        return 7
+
+    monkeypatch.setattr(boot, "run_root_phase", admitted)
+    with data_lock(root, exclusive=True):
+        assert boot.main() == 1
+    assert boot.main() == 7
+
+
+
+@pytest.mark.parametrize("uid", [0, 1000])
+def test_direct_node_and_root_use_the_same_data_lease(tmp_path, monkeypatch, uid):
+    from woltspace.lodge_storage import data_lock
+
+    monkeypatch.setattr(boot.os, "getuid", lambda: uid)
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(tmp_path))
+    monkeypatch.setenv("WOLTS_DIR", str(tmp_path))
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "false")
+    inherited = []
+    real = boot.os.set_inheritable
+
+    def record(fd, setting):
+        inherited.append(setting)
+        real(fd, setting)
+
+    monkeypatch.setattr(boot.os, "set_inheritable", record)
+    monkeypatch.setattr(boot, "run_root_phase", lambda: 7)
+    monkeypatch.setattr(boot, "run_node_phase", lambda: 9)
+    with data_lock(tmp_path, exclusive=True):
+        assert boot.main() == 1
+    assert boot.main() == (7 if uid == 0 else 9)
+    assert inherited == ([True] if uid == 0 else [])
+
+
+def test_flag_off_lease_survives_exec_without_a_signal_proxy(tmp_path):
+    import select
+    import signal
+    import subprocess
+    import sys
+
+    from woltspace.lodge_storage import data_lock
+
+    code = """
+import os, sys
+from woltspace.lodge_storage import data_lock
+with data_lock(sys.argv[1], exclusive=False) as fd:
+    os.set_inheritable(fd, True)
+    os.execv(sys.executable, [sys.executable, '-u', '-c', 'import sys; print("ready"); sys.stdin.read()'])
+"""
+    child = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert select.select([child.stdout], [], [], 5)[0]
+        assert child.stdout.readline() == b"ready\n"
+        with pytest.raises(BlockingIOError):
+            with data_lock(tmp_path, exclusive=True):
+                pytest.fail("exec dropped the shared lock")
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(5) == -signal.SIGTERM
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)
+    with data_lock(tmp_path, exclusive=True):
+        pass
+
+
+@pytest.mark.parametrize("uid", [0, 1000])
+def test_restored_data_root_cannot_start_under_either_offline_lease(tmp_path, monkeypatch, uid):
+    from woltspace.lodge_storage import data_lock
+
+    volume = tmp_path / "volume"
+    active = volume / "ready/wolts"
+    active.mkdir(parents=True)
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(volume))
+    monkeypatch.setattr(boot.os, "getuid", lambda: uid)
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(active))
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "false")
+
+    def admitted():
+        for path in (volume, active):
+            with pytest.raises(BlockingIOError):
+                with data_lock(path, exclusive=True):
+                    pytest.fail("admission left the writable volume or root unlocked")
+        return 7
+
+    monkeypatch.setattr(boot, "run_root_phase", admitted)
+    monkeypatch.setattr(boot, "run_node_phase", admitted)
+    for path in (volume, active):
+        with data_lock(path, exclusive=True):
+            assert boot.main() == 1
+    assert boot.main() == 7
+
+
+def test_missing_override_is_created_by_node_under_the_volume_lease(tmp_path, monkeypatch):
+    from woltspace.lodge_storage import data_lock
+
+    active = tmp_path / "new/wolts"
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(tmp_path))
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(active))
+    uid = 0
+    monkeypatch.setattr(boot.os, "getuid", lambda: uid)
+    monkeypatch.setattr(boot, "run_root_phase", lambda: 7)
+    assert boot.main() == 7
+    assert not active.exists()
+
+    def admitted():
+        assert active.is_dir()
+        for path in (tmp_path, active):
+            with pytest.raises(BlockingIOError):
+                with data_lock(path, exclusive=True):
+                    pytest.fail("new writable root was initialized without both leases")
+        return 9
+
+    uid = 1000
+    monkeypatch.setattr(boot, "run_node_phase", admitted)
+    assert boot.main() == 9
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_restored_boot_uses_nested_seed_paths_and_preserves_explicit_overrides(tmp_path, monkeypatch, custom):
+    from woltspace import cli
+
+    monkeypatch.setattr(boot.os, "environ", os.environ.copy())
+
+    outer = tmp_path / "volume"
+    active = outer / "ready/wolts"
+    active.mkdir(parents=True)
+    codex = tmp_path / "explicit-codex" if custom else outer / ".codex"
+    worktui = tmp_path / "explicit-worktui" if custom else outer / ".worktui"
+    monkeypatch.setattr(boot, "DEFAULT_WOLTS_DIR", str(outer))
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(active))
+    monkeypatch.setenv("WOLTSPACE_FEATURE_ISOLATION", "true")
+    monkeypatch.setenv("CODEX_HOME", str(codex))
+    monkeypatch.setenv("WORKTUI_DIR", str(worktui))
+    monkeypatch.setattr(boot, "resolve_install_root", lambda *_: tmp_path / "bundle")
+    for method in ("scaffold_lodge", "derive_worktui_skill", "sync_claude_md_platform_section", "configure_git",
+                   "write_trust_config", "write_settings_json", "open_tmux_window", "start_tunnel_report"):
+        monkeypatch.setattr(boot, method, lambda *_: None)
+    monkeypatch.setattr(boot, "resolve_wolt_name", lambda *_: "")
+    monkeypatch.setattr(cli, "serve", lambda **_: 7)
+
+    outer.chmod(0o555)
+    try:
+        assert boot.run_node_phase() == 7
+    finally:
+        outer.chmod(0o755)
+    assert not (outer / ".codex").exists()
+    assert (codex if custom else active / ".codex").is_dir()
+    assert os.environ["WORKTUI_DIR"] == str(worktui if custom else active / ".worktui")
+
+
+def test_box_profile_enters_native_before_ordinary_mount_locks(monkeypatch):
+    from woltspace import container_entrypoint, native_service, native_service_config
+
+    monkeypatch.setattr(native_service_config, "box_profile", lambda: True)
+    monkeypatch.setattr(container_entrypoint, "_container_data_root",
+                        lambda: pytest.fail("box startup entered ordinary startup"))
+    calls = []
+    monkeypatch.setattr(native_service, "run", lambda **kwargs: calls.append(kwargs) or 0)
+    assert container_entrypoint.main() == 0
+    assert calls == [{"container": True}]

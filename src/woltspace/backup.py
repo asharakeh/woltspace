@@ -846,7 +846,7 @@ def keep_secrets(wolts_dir: Path, scan: Scan) -> None:
 
 
 @contextmanager
-def sealed_file(path: Path, encryption: tuple[str, str] | None):
+def sealed_file(path: Path, encryption: tuple[str, str] | None, *, age_env=None):
     """A new 0600 file to write into, through `age` when encrypting, so no
     plaintext reaches the disk. It is written under a hidden temporary name and
     renamed only once age has finished well, so a killed run never leaves a
@@ -860,11 +860,12 @@ def sealed_file(path: Path, encryption: tuple[str, str] | None):
             try:
                 age = subprocess.Popen(
                     [encryption[0], "-r", encryption[1]],
-                    stdin=subprocess.PIPE, stdout=fd, stderr=subprocess.PIPE,
+                    stdin=subprocess.PIPE, stdout=fd, env=age_env,
+                    stderr=subprocess.PIPE if age_env is None else subprocess.DEVNULL,
                 )
             finally:
                 os.close(fd)
-            assert age.stdin is not None and age.stderr is not None  # both piped above
+            assert age.stdin is not None
             sink = age.stdin
         else:
             sink = os.fdopen(fd, "wb")
@@ -889,6 +890,25 @@ def sealed_file(path: Path, encryption: tuple[str, str] | None):
         raise
 
 
+def _backup_scan(wolts_dir, *, full=False):
+    scan = scan_tree(wolts_dir, full=full)
+    for item in scan.unreadable:
+        if item["path"] in (".space", LODGE_DB):
+            raise ValueError(f"lodge.db could not be read: {item['path']}: {item['error']}")
+    return scan
+
+
+def write_ordinary_backup(wolts_dir, tag, stream):
+    """Write ordinary bytes to a trusted parent that encrypts the stream."""
+    wolts_dir = Path(wolts_dir)
+    scan = _backup_scan(wolts_dir)
+    keep_secrets(wolts_dir, scan)
+    manifest = build_manifest(wolts_dir, tag, scan)
+    manifest["secrets"] = {"present": True}
+    with tarfile.open(fileobj=stream, mode="w|gz") as tar:
+        _write_members(tar, scan, manifest)
+
+
 def create_backup(
     wolts_dir: Path | str, *, out_dir: Path | str | None = None, tag: str | None = None,
     full: bool = False,
@@ -908,10 +928,7 @@ def create_backup(
     encryption = _encryption()
     archive = out / archive_name(tag, encrypted=bool(encryption))
 
-    scan = scan_tree(wolts_dir, full=full)
-    for item in scan.unreadable:
-        if item["path"] in (".space", LODGE_DB):
-            raise ValueError(f"lodge.db could not be read: {item['path']}: {item['error']}")
+    scan = _backup_scan(wolts_dir, full=full)
     if encryption:
         keep_secrets(wolts_dir, scan)
         secrets = {"present": True, "recipient": encryption[1]}
@@ -1346,7 +1363,7 @@ def _refuse_native_state(target: Path, wolts_dir: Path) -> None:
             shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -> None:
+def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict, rebase_to: Path | None = None) -> None:
     """Disarm the copy's own `lodge.db`, the one under the restore target.
 
     Sessions, auto-mode approvals and app state live here from 0.5.23 on. A
@@ -1358,6 +1375,7 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
     cannot read is refused before anything is opened for writing
     (_refuse_native_state); readable inbox state restores as it is.
     """
+    rebase_to = rebase_to or wolts_dir
     _refuse_native_state(target, wolts_dir)
     db = _guard(wolts_dir, wolts_dir / LODGE_DB)
     for companion in SQLITE_COMPANIONS:
@@ -1405,7 +1423,7 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
                     continue
                 if not isinstance(record, dict):
                     continue
-                rebased, outside = _disarm_session(record, source, wolts_dir, report)
+                rebased, outside = _disarm_session(record, source, rebase_to, report)
                 if outside:
                     rel = f"{_safe_name(rebased.get('wolt'))}/.state/sessions/{_safe_name(name)}.json"
                     aside = target / QUARANTINE_NAME / rel
@@ -1426,7 +1444,7 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
             rows = conn.execute(
                 "SELECT rowid, wolt_id, scope FROM grants WHERE kind='auto'").fetchall()
             for rowid, wolt_id, scope in rows:
-                moved = _rebase(scope, source, wolts_dir) if isinstance(scope, str) else None
+                moved = _rebase(scope, source, rebase_to) if isinstance(scope, str) else None
                 if moved is None:
                     conn.execute("DELETE FROM grants WHERE rowid=?", (rowid,))
                     report["grants_dropped"].append(scope)
@@ -1438,13 +1456,14 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
         conn.execute("COMMIT")
 
 
-def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dict) -> None:
+def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dict, rebase_to: Path | None = None) -> None:
     """The same disarm for the state files a release before lodge.db wrote.
 
     An older archive holds nothing else, and the copy's first boot imports
     them into its lodge.db. The `.imported` copies an import leaves behind
     are disarmed too: going back to an older release puts them back.
     """
+    rebase_to = rebase_to or wolts_dir
     apps_state = _guard(wolts_dir, wolts_dir / ".space" / "apps")
     if apps_state.is_dir():
         for path in sorted(apps_state.iterdir()):
@@ -1466,7 +1485,7 @@ def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dic
                 record = _read_json(_guard(wolts_dir, path)) if path.is_file() else None
                 if not isinstance(record, dict):
                     continue
-                rebased, outside = _disarm_session(record, source, wolts_dir, report)
+                rebased, outside = _disarm_session(record, source, rebase_to, report)
                 rel = _rel(wolts_dir, path)
                 if outside:
                     aside = target / QUARANTINE_NAME / rel
@@ -1487,7 +1506,7 @@ def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dic
         kept = []
         for grant in grants["grants"]:
             workdir = grant.get("canonical_workdir") if isinstance(grant, dict) else None
-            moved = _rebase(workdir, source, wolts_dir) if isinstance(workdir, str) else None
+            moved = _rebase(workdir, source, rebase_to) if isinstance(workdir, str) else None
             if moved is None:
                 report["grants_dropped"].append(workdir)
                 continue  # approval for a folder the copy does not hold: ask again
@@ -1497,7 +1516,7 @@ def _disarm_legacy_files(wolts_dir: Path, source: str, target: Path, report: dic
         _write_json(grants_path, grants)
 
 
-def disarm(wolts_dir: Path, source: str, target: Path) -> dict:
+def disarm(wolts_dir: Path, source: str, target: Path, *, rebase_to: Path | None = None) -> dict:
     """Make a restored lodge a copy that cannot reach the lodge it came from.
 
     A copy restored on the machine that made it shares that machine's process
@@ -1525,8 +1544,9 @@ def disarm(wolts_dir: Path, source: str, target: Path) -> dict:
         if path.is_file():
             path.unlink()
             report["runtime_records"].append(rel)
-    _disarm_lodge_db(wolts_dir, source, target, report)
-    _disarm_legacy_files(wolts_dir, source, target, report)
+    destination = rebase_to or wolts_dir
+    _disarm_lodge_db(wolts_dir, source, target, report, destination)
+    _disarm_legacy_files(wolts_dir, source, target, report, destination)
 
     marker = _guard(wolts_dir, wolts_dir / RESTORED_MARKER)
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -1542,6 +1562,7 @@ def disarm(wolts_dir: Path, source: str, target: Path) -> dict:
 
 def restore_backup(
     archive: Path | str, *, to: Path | str | None = None, identity: bytes | None = None,
+    rebase_to: Path | None = None,
 ) -> RestoreResult:
     """Extract a snapshot into a NEW directory. Never over a populated one.
 
@@ -1583,10 +1604,29 @@ def restore_backup(
             audit_members(members, target)
             _refuse_disarm_links(members)
             tar.extractall(target, members=members, filter=_restore_filter)
+    return _finish_restore(target, members, rebase_to)
+
+
+def restore_ordinary_backup(stream, *, to, rebase_to=None):
+    """Extract a seekable ordinary archive descriptor supplied by the root caller."""
+    target = Path(to)
+    if target.exists() and any(target.iterdir()):
+        raise FileExistsError("ordinary archive restore requires an empty destination")
+    target.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=stream, mode="r:gz") as tar:
+        members = tar.getmembers()
+        audit_members(members, target)
+        _refuse_disarm_links(members)
+        tar.extractall(target, members=members, filter=_restore_filter)
+    return _finish_restore(target, members, rebase_to)
+
+
+def _finish_restore(target, members, rebase_to):
     manifest = json.loads((target / MANIFEST_NAME).read_text())
     wolts_dir = target / manifest.get("archive_root", ARCHIVE_ROOT)
     _inspect_root(target, wolts_dir)  # before is_dir() can pass over an unsafe root
-    disarmed = disarm(wolts_dir, manifest.get("source") or "", target) if wolts_dir.is_dir() else {}
+    disarmed = disarm(wolts_dir, manifest.get("source") or "", target,
+                      rebase_to=rebase_to) if wolts_dir.is_dir() else {}
     return RestoreResult(
         target=target,
         wolts_dir=wolts_dir,
@@ -1597,30 +1637,35 @@ def restore_backup(
 
 
 @contextmanager
-def _decrypted(archive: Path, identity: bytes):
+def _decrypted(archive: Path, identity: bytes, *, age_executable=None, age_env=None):
     """`age -d` of `archive` as a stream; the key goes in on stdin, never to disk."""
-    age = shutil.which("age")
+    age = age_executable or shutil.which("age")
     if not age:
         raise OSError("age is not on PATH — it is needed to open an encrypted backup")
     proc = subprocess.Popen(
-        [age, "-d", "-i", "-", str(archive)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        [age, "-d", "-i", "-", str(archive)], env=age_env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if age_env is None else subprocess.DEVNULL,
     )
-    proc.stdin.write(identity)
-    proc.stdin.close()
+    assert proc.stdin is not None and proc.stdout is not None
     try:
+        with proc.stdin as key:
+            key.write(identity)
         yield proc.stdout
-        proc.stdout.read()  # the tar's trailing padding, so age can finish
+        while proc.stdout.read(64 * 1024):
+            pass  # drain trailing authenticated padding
     except BaseException as exc:
         proc.kill()
-        error = proc.stderr.read().decode(errors="replace").strip()
+        error = proc.stderr.read().decode(errors="replace").strip() if proc.stderr else ""
         proc.wait()
         if error:
             raise OSError(f"age could not decrypt {archive.name}: {error}") from exc
         raise
-    error = proc.stderr.read().decode(errors="replace").strip()
+    finally:
+        proc.stdout.close()
+    error = proc.stderr.read().decode(errors="replace").strip() if proc.stderr else ""
     if proc.wait() != 0:
-        raise OSError(f"age could not decrypt {archive.name}: {error}")
+        raise OSError(f"age could not decrypt {archive.name}: {error}" if age_env is None else "native age decryption failed")
 
 
 def _same_members(tar: tarfile.TarFile, audited: list[tarfile.TarInfo]):

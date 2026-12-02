@@ -1,0 +1,73 @@
+:root {
+  color-scheme: dark;
+  --bg: #121614;
+  --surface: #1d231f;
+  --line: #374239;
+  --text: #eff2e9;
+  --muted: #b7c1b8;
+  --green: #bfec9d;
+  font: 15px/1.5 Inter, system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--bg); color: var(--text) }
+header { border-bottom: 1px solid var(--line) }
+main, .bar { max-width: 1030px; margin: auto; padding: 0 38px }
+main { padding-bottom: 40px }
+.bar, .account, .brand, .heading, .boardhead, .controls, .row, .member, .dialoghead, .actions { display: flex; align-items: center; gap: 12px }
+.bar, .heading, .boardhead, .dialoghead { justify-content: space-between }
+.bar { height: 64px; color: var(--muted); font-size: 13px }
+.brand { color: var(--text); font-size: 16px }
+.brand i { width: 25px; height: 24px; background: var(--green); clip-path: polygon(0 48%,40% 7%,60% 7%,100% 48%,100% 93%,66% 93%,66% 56%,50% 39%,34% 56%,34% 93%,0 93%) }
+.heading { margin: 35px 0 23px }
+h1, h2, h3, p { margin: 0 }
+h1 { font-size: clamp(36px,5vw,55px); letter-spacing: -.06em; line-height: 1.2 }
+h2 { font-size: 21px; letter-spacing: -.03em }
+h3 { font-size: 15px; margin: 20px 0 6px }
+p { color: var(--muted) }
+.heading p { margin-top: 6px }
+button, input { color: var(--text); font: inherit; border-radius: 8px; border: 1px solid #506154; padding: 8px 13px }
+button { background: #29322c; font-size: 14px; font-weight: 580; cursor: pointer }
+button:disabled { opacity: .5; cursor: default }
+button:hover:enabled { filter: brightness(1.12) }
+:focus-visible { outline: 2px solid var(--green); outline-offset: 3px }
+.primary { background: var(--green); border-color: var(--green); color: #192815 }
+input { background: #131915; width: 100%; min-width: 0 }
+.controls button, .boardhead button { flex-shrink: 0 }
+.controls { max-width: 470px; gap: 9px }
+label { display: block; margin: 0 0 5px; font-weight: 580; font-size: 14px }
+.panel, .board, dialog { background: var(--surface); border: 1px solid var(--line); border-radius: 14px }
+.panel, .boardhead { padding: 18px 22px }
+#pairForm { margin-top: 18px }
+#board { margin-top: 14px; overflow: hidden }
+.boardhead p, #context { font-size: 13px; overflow-wrap: anywhere }
+.row { width: 100%; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; padding: 16px 22px; text-align: left }
+.row:hover:enabled { background: #29322b }
+.folder { flex: none; position: relative; width: 32px; height: 21px; border: 1.5px solid #adbe98; border-radius: 4px; background: #343f30; margin-top: 3px }
+.folder::before { content: ''; position: absolute; top: -6px; left: -1.5px; height: 5px; width: 13px; border: 1.5px solid #adbe98; border-bottom: 0; border-radius: 4px 4px 0 0; background: #343f30 }
+.path, .names, .member strong, #confirm, #title { overflow-wrap: anywhere; min-width: 0 }
+.names { margin-left: auto; text-align: right; color: var(--muted); font-size: 13px; font-weight: 450 }
+.chevron { color: var(--muted); font-size: 20px }
+.empty { padding: 0 22px 18px }
+dialog { width: min(430px,calc(100% - 28px)); padding: 23px; max-height: 90vh; color: var(--text); border-color: #536052 }
+dialog::backdrop { background: #080c0abc }
+#close { background: none; border: 0; font-size: 23px; line-height: 1 }
+#context, #pathField { margin-bottom: 14px }
+.hint, .member small { font-size: 12px; color: var(--muted) }
+.hint { margin-top: 6px }
+.member { border-top: 1px solid var(--line); padding: 10px 0; flex-wrap: wrap }
+.member small { margin-right: auto }
+.member button { font-size: 12px }
+#confirm { padding: 12px; background: var(--bg); border-radius: 8px }
+.actions { justify-content: flex-end; margin-top: 10px }
+[role=status]:not(:empty) { padding: 10px 0; color: var(--green); font-size: 14px }
+[hidden] { display: none !important }
+@media(max-width:650px) {
+  main, .bar { padding-inline: 18px }
+  .bar { height: 54px }
+  .heading { margin: 26px 0 18px; align-items: flex-start }
+  .account button { padding: 5px 9px }
+  .panel, .boardhead, .row { padding: 14px }
+  .boardhead { align-items: flex-start; flex-wrap: wrap }
+  .row { gap: 9px }
+  .folder { width: 26px }
+}

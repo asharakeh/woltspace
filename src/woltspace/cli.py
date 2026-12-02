@@ -70,9 +70,62 @@ def _doctor(args) -> int:
     return 0 if doctor_ok(checks) else 1
 
 
+def _isolation_host_check(args) -> int:
+    from .doctor import doctor_ok
+    from .isolation_host_check import run_host_check
+
+    checks = run_host_check(args.node_user)
+    ok = doctor_ok(checks)
+    if args.json:
+        print(json.dumps({"ok": ok, "checks": [check.to_record() for check in checks]}, indent=2))
+    else:
+        for check in checks:
+            print(f"{check.status} {check.name}: {check.detail}")
+    return 0 if ok else 1
+
+
+def _isolation_service(args) -> int:
+    import sqlite3
+    import subprocess
+
+    from .native_systemd import install_native, prepare_host, uninstall_native
+
+    with_pair = args.action in ("migrate", "undo")
+    if (with_pair and (args.identity is None or args.recipient is None)
+            or not with_pair and (args.identity is not None or args.recipient is not None)):
+        print("migrate and undo require --identity and --recipient", file=sys.stderr)
+        return 2
+    try:
+        if args.action == "migrate":
+            from .native_migration import migrate
+
+            # Host preparation and the setup tail (enroll, enable; isolation mode unchanged) hold the same
+            # invocation lock as the migration itself.
+            migrate(args.identity, args.recipient, before=prepare_host, after=install_native)
+        elif args.action == "undo":
+            from .native_conversion import ConversionConflict, convert
+
+            try:
+                convert(args.identity, args.recipient)
+            except ConversionConflict:
+                print("Ordinary conversion found conflicting data. Both copies are retained.", file=sys.stderr)
+                return 1
+        else:
+            (install_native if args.action == "setup" else uninstall_native)()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error):
+        print("Native isolation service operation failed", file=sys.stderr)
+        return 1
+    print({"setup": "Native isolation service setup complete",
+           "migrate": "Stopped native migration committed. Protected startup admits it once isolation is enabled.",
+           "undo": "Ordinary home restored from the stopped protected generation.",
+           "uninstall": "Native isolation service removed. Protected data remains sealed."}[args.action])
+    return 0
+
+
 def serve(
     *, host: str = "", port: int = 0, isolation: str = "", reload: bool = False,
     no_doctor: bool = False, log_level: str = "info", instance_id: str = "",
+    env_file_keys: set[str] | None = None,
 ) -> int:
     """Run the control plane in this process.
 
@@ -105,9 +158,9 @@ def serve(
         json=False,
     )):
         return 1
-    from .supervisor import Supervisor
-    from .instance import InstanceConflict
     from .doctor import DataRootConflict, MountError
+    from .instance import InstanceConflict
+    from .supervisor import NativeStartRefused, Supervisor
 
     supervisor = Supervisor(
         layout,
@@ -115,9 +168,11 @@ def serve(
         log_level=log_level,
         **({"instance_id": instance_id} if instance_id else {}),
     )
+    if env_file_keys is not None:
+        supervisor._env_file_keys = set(env_file_keys)
     try:
         supervisor.run()
-    except (InstanceConflict, MountError, DataRootConflict) as exc:
+    except (InstanceConflict, MountError, DataRootConflict, NativeStartRefused) as exc:
         lore.failure(f"serve failed: {exc}")
         return 1
     return 0
@@ -1559,6 +1614,17 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--isolation", choices=("host", "external"), default="host")
     doctor.add_argument("--no-port", action="store_true", help=argparse.SUPPRESS)
     doctor.set_defaults(func=_doctor)
+
+    host_check = sub.add_parser("isolation-host-check", help="read-only native Linux isolation prerequisites")
+    host_check.add_argument("--node-user", help="candidate unprivileged service account to inspect")
+    host_check.add_argument("--json", action="store_true")
+    host_check.set_defaults(func=_isolation_host_check)
+
+    isolation_service = sub.add_parser("isolation-service", help="prepare or remove the supervised native service")
+    isolation_service.add_argument("action", choices=("setup", "migrate", "undo", "uninstall"))
+    isolation_service.add_argument("--identity", type=Path, help="migrate or undo: root-held age identity file")
+    isolation_service.add_argument("--recipient", help="migrate or undo: age recipient for the recovery pair")
+    isolation_service.set_defaults(func=_isolation_service)
 
     serve = sub.add_parser("serve", help="run the control plane in the foreground")
     serve.add_argument("--host", default="")

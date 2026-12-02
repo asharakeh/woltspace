@@ -9,10 +9,36 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import re
 
 
 _WOLT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def native_view_prefix():
+    if os.environ.get("WOLTSPACE_PROTECTED_NATIVE") == "1":
+        value = os.environ.get("WOLTSPACE_NATIVE_LOGICAL_PREFIX")
+        if value:
+            return Path(value)
+    return None
+
+
+def native_worker_target(workdir, wolt, wolts_dir):
+    """Translate only an exact per-wolt path into the worker namespace."""
+    view = native_view_prefix()
+    if view is None:
+        return None
+    physical = Path(wolts_dir) / wolt
+    logical = view / wolt
+    path = Path(workdir)
+    if not _WOLT_ID_RE.fullmatch(wolt) or ".." in path.parts:
+        raise ValueError("invalid managed workdir")
+    if path.is_relative_to(logical):
+        return path
+    if path.is_relative_to(physical):
+        return logical / path.relative_to(physical)
+    raise ValueError("invalid managed workdir")
 
 
 @dataclass(frozen=True)
@@ -77,7 +103,10 @@ class SessionTarget:
             or record.get("dir")
             or (Path(wolts_dir) / wolt_id if wolt_id else Path(wolts_dir))
         )
-        canonical = Path(raw_workdir).expanduser().resolve(strict=False)
+        requested = Path(raw_workdir).expanduser()
+        view = native_view_prefix()
+        canonical = (requested if view is not None and requested.is_relative_to(view)
+                     else requested.resolve(strict=False))
         return cls(wolt_id=wolt_id, canonical_workdir=canonical)
 
     def to_record(self) -> dict[str, str]:

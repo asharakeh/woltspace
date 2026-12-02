@@ -1,0 +1,73 @@
+name: Native protected service readiness
+on:
+  push:
+    branches: [test/native-isolation-service]
+permissions:
+  contents: read
+jobs:
+  native-archive-source:
+    if: github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: |
+          env -i PATH=/usr/local/bin:/usr/bin:/bin GITHUB_ACTIONS=true \
+            bash test/native-service-fixture/export-pair.sh "$RUNNER_TEMP/native-archive-pair" "$GITHUB_RUN_ID:$GITHUB_SHA"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: native-fixture-pair-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/native-archive-pair/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+  native-isolation-service:
+    if: github.event.repository.fork == true
+    needs: native-archive-source
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: native-fixture-pair-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/native-archive-pair
+      - run: |
+          env -i PATH=/usr/local/bin:/usr/bin:/bin GITHUB_ACTIONS=true \
+            bash test/native-service-fixture/hosted.sh lifecycle "$RUNNER_TEMP/native-archive-pair" "$GITHUB_RUN_ID:$GITHUB_SHA"
+  native-stopped-migration:
+    if: github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [migration, home-migration]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: |
+          env -i PATH=/usr/local/bin:/usr/bin:/bin GITHUB_ACTIONS=true \
+            bash test/native-service-fixture/hosted.sh "$MIGRATION_SCENARIO" "$GITHUB_RUN_ID:$GITHUB_SHA"
+        env:
+          MIGRATION_SCENARIO: ${{ matrix.scenario }}
+  box-generation-gate:
+    if: github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          env -i PATH=/usr/local/bin:/usr/bin:/bin GITHUB_ACTIONS=true \
+            bash test/box-migration-fixture/hosted-gate.sh "$GITHUB_SHA" "$RUNNER_TEMP"
+      - run: |
+          env -i PATH=/usr/local/bin:/usr/bin:/bin GITHUB_ACTIONS=true \
+            bash test/box-migration-fixture/hosted-gate.sh "$GITHUB_SHA" "$RUNNER_TEMP" combined

@@ -7,8 +7,8 @@ wheel ships no bash: what used to be `container/entrypoint.sh` (root) →
 command with two phases, dispatched on uid.
 
 Phase 1 (root) moves the `node` user onto the host's uid/gid, re-owns the two
-trees that mount and boot both write, and re-execs *this same command* as node
-through gosu.
+trees that mount and boot both write, and runs *this same command* as node
+through gosu while retaining the data-mount lease.
 
 Phase 2 (node) scaffolds the lodge and the wolt, seeds harness trust/settings
 into the per-wolt HOME (container-only by design — native reuses your own login
@@ -24,6 +24,8 @@ release ran that release's entrypoint. Now there is only one artifact.
 """
 
 from __future__ import annotations
+
+from contextlib import ExitStack
 
 import json
 import os
@@ -70,6 +72,12 @@ def run_root_phase() -> int:
     host side; everything in the bundle has to belong to node because boot
     writes a derived skill into it.
     """
+    enabled = os.environ.get("WOLTSPACE_FEATURE_ISOLATION", "false")
+    if enabled not in {"true", "false"}:
+        raise ValueError("WOLTSPACE_FEATURE_ISOLATION must be true or false")
+    if enabled == "true":
+        from .broker_startup import preflight
+        preflight()  # before any uid/ownership preparation
     host_uid = os.environ.get("HOST_UID") or "1000"
     host_gid = os.environ.get("HOST_GID") or "1000"
     root_env = {**os.environ, "PATH": ROOT_PATH}
@@ -94,8 +102,12 @@ def run_root_phase() -> int:
     os.environ["HOME"] = str(HOME)
     # The node phase keeps the image's PATH; only gosu itself is looked up
     # in ROOT_PATH.
-    os.execv(_root_tool("gosu"), ["gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint"])
-    return 1  # unreachable — execv either replaces this process or raises
+    node = ["gosu", "node", "/usr/local/bin/woltspace", "container-entrypoint"]
+    if enabled == "true":
+        from .broker_startup import supervise
+        return supervise([_root_tool("gosu"), *node[1:]])
+    os.execv(_root_tool("gosu"), node)
+    return 1  # unreachable if exec succeeds
 
 
 def _root_tool(name: str) -> str:
@@ -415,6 +427,10 @@ def open_tmux_window(wolt_name: str, wolt_dir: Path, wolts_dir: Path) -> None:
     )
     subprocess.run(["tmux", "set", "-g", "mouse", "on"], check=True)
 
+    if wolt_name and os.environ.get("WOLTSPACE_FEATURE_ISOLATION") == "true":
+        print("automatic wolt launch refused: protected session launch required")
+        return
+
     runtime_lib_on_path(resolve_install_root(os.environ.get("WOLTSPACE_DIR")))
     from harnesses import build_command, platform_skill_invoke
 
@@ -516,9 +532,23 @@ def start_tunnel_report(wolts_dir: Path, env: dict[str, str]) -> threading.Threa
 # Phase 2 — node
 # ---------------------------------------------------------------------------
 
+def _container_data_root() -> Path:
+    return Path(get_env("WOLTSPACE_WOLTS_DIR") or DEFAULT_WOLTS_DIR).expanduser().resolve()
+
+
+
 def run_node_phase() -> int:
     woltspace_dir = resolve_install_root(os.environ.get("WOLTSPACE_DIR"))
-    wolts_dir = Path(get_env("WOLTSPACE_WOLTS_DIR") or DEFAULT_WOLTS_DIR)
+    wolts_dir = _container_data_root()
+    env_file_keys = None
+    if os.environ.get("WOLTSPACE_FEATURE_ISOLATION") == "true":
+        from .supervisor import load_environment
+        env_file_keys = load_environment(wolts_dir / ".env")
+
+    # Docker's image defaults follow the active lodge when it is a nested restore.
+    for name, subdir in (("CODEX_HOME", ".codex"), ("WORKTUI_DIR", ".worktui")):
+        if os.environ.get(name) == str(Path(DEFAULT_WOLTS_DIR) / subdir):
+            os.environ[name] = str(wolts_dir / subdir)
 
     # Lodge infrastructure — always, regardless of whether any wolts exist
     scaffold_lodge(wolts_dir, woltspace_dir)
@@ -574,11 +604,38 @@ def run_node_phase() -> int:
     # instead of a shell that would leave them orphaned.
     from .cli import serve
 
+    if env_file_keys is not None:
+        return serve(host="0.0.0.0", port=7777, isolation="external", no_doctor=True, env_file_keys=env_file_keys)
     return serve(host="0.0.0.0", port=7777, isolation="external", no_doctor=True)
 
 
 def main() -> int:
+    from .lodge_storage import startup_data_locks
+
+    from .native_service_config import box_profile
+
+    try:
+        if box_profile():
+            from . import native_service
+
+            return native_service.run(container=True)
+    except (OSError, ValueError):
+        print("Protected box profile unavailable.", file=sys.stderr)
+        return 1
     warn_legacy_once()
-    if os.getuid() == 0:
+    wolts_dir = _container_data_root()
+    volume = Path(DEFAULT_WOLTS_DIR).resolve()
+    root = os.getuid() == 0
+    with ExitStack() as stack:
+        try:
+            leases = stack.enter_context(startup_data_locks(volume, wolts_dir, prepare=not root))
+        except BlockingIOError:
+            print("Lodge data is locked for offline recovery.", file=sys.stderr)
+            return 1
+        os.environ.update(export_both({"WOLTSPACE_WOLTS_DIR": str(wolts_dir)}))
+        if not root:
+            return run_node_phase()
+        if os.environ.get("WOLTSPACE_FEATURE_ISOLATION", "false") == "false":
+            for fd in leases:
+                os.set_inheritable(fd, True)  # the ordinary gosu exec keeps the leases
         return run_root_phase()
-    return run_node_phase()

@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 import uuid
-
-from dotenv import dotenv_values
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .layout import RuntimeLayout
-from .instance import DataRootLock
+from dotenv import dotenv_values
+
 from .adoption import adopt_runtime_sessions
-from .doctor import ensure_container_mounts, ensure_data_root_available
+from .channel_supervisor import ChannelSupervisor, publish_socket_connectors
 from .channels import (
     TOKEN_BUSY_DETAIL,
     TOKEN_BUSY_REMEDY,
@@ -22,15 +22,32 @@ from .channels import (
     plan_connectors,
     telegram_token_is_busy,
 )
-from .channel_supervisor import ChannelSupervisor, publish_socket_connectors
+from .doctor import ensure_container_mounts, ensure_data_root_available
+from .instance import DataRootLock
+from .layout import RuntimeLayout
 
 # How long uvicorn may wait for in-flight handlers (open websockets included)
 # once told to stop. Well inside `woltspace stop`'s own 10s patience.
 GRACEFUL_SHUTDOWN_SECONDS = 3.0
 
 
+class NativeStartRefused(RuntimeError):
+    """The host owns admission to this native lodge."""
+
+
 def _note_signal(signum, frame) -> None:
     """Swallow the SIGTERM uvicorn re-raises after shutdown; see Supervisor.run."""
+
+
+def load_environment(env_file) -> set[str]:
+    """Read lodge settings only after privilege drop; return keys that came from dotenv."""
+    loaded = set()
+    if env_file.is_file():
+        for key, value in dotenv_values(env_file).items():
+            if value is not None and key not in os.environ:
+                os.environ[key] = value
+                loaded.add(key)
+    return loaded
 
 
 @dataclass
@@ -40,6 +57,8 @@ class Supervisor:
     log_level: str = "info"
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     probe_token: Callable[[str], bool] = staticmethod(telegram_token_is_busy)
+    _env_file_keys: set[str] = field(default_factory=set, init=False, repr=False)
+    _native_ready: Callable[[], None] | None = field(default=None, init=False, repr=False)
 
     def prepare(self) -> None:
         ensure_container_mounts(self.layout)
@@ -54,14 +73,9 @@ class Supervisor:
         # (config.json, applied in channel_supervisor) > .env. The keys loaded
         # here are remembered so connector config can override a stale .env
         # value without ever clobbering an explicit shell export. In the
-        # container this is a no-op: PID1 already carries every .env key.
-        self._env_file_keys: set[str] = set()
-        env_file = self.layout.wolts_dir / ".env"
-        if env_file.is_file():
-            for key, value in dotenv_values(env_file).items():
-                if value is not None and key not in os.environ:
-                    os.environ[key] = value
-                    self._env_file_keys.add(key)
+        # legacy container this is a no-op. Opted-in node boot loads early and
+        # explicitly hands its provenance here; privileged startup never reads it.
+        self._env_file_keys = set(self._env_file_keys) | load_environment(self.layout.wolts_dir / ".env")
         self.layout.platform_state.mkdir(parents=True, exist_ok=True)
         self.layout.logs_dir.mkdir(parents=True, exist_ok=True)
         os.environ["WOLTSPACE_INSTANCE_ID"] = self.instance_id
@@ -154,6 +168,30 @@ class Supervisor:
         )
 
     def run(self) -> None:
+        if sys.platform != "linux" or self.layout.isolation != "host":
+            self._run()
+            return
+        from . import native_start_guard
+        from .lodge_storage import startup_data_locks
+
+        root = self.layout.wolts_dir
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(startup_data_locks(root, root, prepare=True))
+                opt_in = native_start_guard.requested(root)
+                admitted = native_start_guard.admit(root, opt_in=opt_in)
+                if admitted and opt_in:
+                    if self.reload:
+                        raise ValueError("protected native reload is unavailable")
+                    ready = stack.enter_context(native_start_guard.readiness_pipe())
+                    self._native_ready = lambda: ready.write(native_start_guard.READY_FRAME)
+            except (OSError, ValueError):
+                admitted = False
+            if not admitted:
+                raise NativeStartRefused("native isolation requires the enrolled supervisor")
+            self._run()
+
+    def _run(self) -> None:
         self.prepare()
         import uvicorn
         # uvicorn captures SIGTERM for the length of serve() and, on the way
@@ -195,6 +233,19 @@ class Supervisor:
                     return
 
                 from server.app import app
-                uvicorn.run(app, **serve_options)
+                if self._native_ready is None:
+                    uvicorn.run(app, **serve_options)
+                else:
+                    self._serve_protected(uvicorn, app, serve_options, self._native_ready)
             finally:
                 channels.stop()
+
+    @staticmethod
+    def _serve_protected(uvicorn, app, options, ready):
+        class ProtectedServer(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets=sockets)
+                if self.started and not self.should_exit:
+                    ready()
+
+        ProtectedServer(uvicorn.Config(app, **options)).run()

@@ -1,0 +1,25 @@
+name: Private folder proofs
+on:
+  push:
+    branches: [test/private-folder-lodge, test/private-folder-backup, test/private-folders-proof]
+permissions:
+  contents: read
+jobs:
+  disposable-lodge:
+    if: github.event.repository.fork && github.ref_name != 'test/private-folder-backup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: env -i PATH=/usr/local/bin:/usr/bin:/bin bash test/telegram-notice-fixture/hosted.sh stock-pilot folders
+  disposable-v3-backup:
+    if: github.event.repository.fork && github.ref_name != 'test/private-folder-lodge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: env -i PATH=/usr/local/bin:/usr/bin:/bin bash test/protected-backup-fixture/hosted.sh

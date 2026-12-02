@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import lifecycle
@@ -61,7 +61,7 @@ from skills_sync import wolt_skills_delivery
 from sites import ensure_site
 from session_expiry import hold_active, public_hold
 from session_runtime import RuntimeHandle, get_runtime
-from session_targets import SessionTarget, normalize_session_target
+from session_targets import SessionTarget, native_view_prefix, native_worker_target, normalize_session_target
 from execution_policy import (
     AutoGrantStore,
     ExecutionPolicy,
@@ -775,11 +775,10 @@ class SessionRegistry:
         """Check all 'running' sessions against tmux. Mark dead ones as orphaned."""
         live_sessions = _tmux_sessions()
         orphaned = []
-        markers = _markers_on(self.wolts_dir)
         with self._tx() as conn:
             for data in self._rows(conn):
                 if (data.get("status") == "running" and data.get("name") not in live_sessions
-                        and not (markers and data.get("launching"))):  # an unresolved launch stays unknown
+                        and not unresolved_launch(data, self.wolts_dir)):
                     data["status"] = "orphaned"
                     data["orphaned_reason"] = ORPHAN_TMUX_MISSING
                     data["last_activity"] = int(time.time())
@@ -878,6 +877,10 @@ class SessionRegistry:
         handle = RuntimeHandle.from_record(data)
         if runtime.is_alive(handle):
             runtime.stop(handle)
+        try:
+            _settle_protected_reap(self, name, wolt, data)
+        except lifecycle.LifecycleUnknown:
+            return {"session": name, "wolt": wolt, "status": STOPPING}
         now = int(time.time())
         with self.edit(name, wolt=wolt) as current:
             if current is not None and current.get("status") == STOPPING:
@@ -1063,7 +1066,7 @@ def _await_agent(session: str | dict | RuntimeHandle, harness: str | None,
     limit = _AGENT_APPEAR_TIMEOUT if timeout is None else timeout
     deadline = time.monotonic() + limit
     while True:
-        if resolve_agent_handle(session, harness, include_launching=True) is not None:
+        if resolve_agent_handle(session, harness, include_launching=not _protected_launch_enabled()) is not None:
             return True
         if time.monotonic() >= deadline:
             return False
@@ -1761,17 +1764,31 @@ def inbox_mode(root) -> str | None:
     return "native" if inbox.native_hints(root) else "paste"
 
 
-def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: str, mode: str | None) -> str:
+def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: str, mode: str | None,
+                   track: bool = False) -> str:
     """Commit a new launch attempt (its inbox mode, and in native mode its locator)
     before the external launch. Call under the agent's lifecycle lock. With the inbox
     off (mode None) nothing is written and the attempt is "": the launch runs as it did
-    before markers. In paste mode there is no locator: the command is the original one."""
-    if not mode:
+    before markers, unless `track` asks for a plain attempt (no inbox, no locator) so the
+    launch outcome is recorded: a protected first create needs that to tell a definite
+    non-start from an uncertain one. In paste mode there is no locator."""
+    if not mode and not track:
         return ""
     attempt = lifecycle.new_attempt()
+    stock = track and _protected_stock_enabled()
+    epoch = None
+    pilot = False
+    if stock:
+        from woltspace import protected_launcher
+        pilot = protected_launcher.stock_profile() == protected_launcher.PILOT_PROFILE
+        epoch = protected_launcher.launcher_epoch(name, attempt)
+        if epoch is None:
+            raise lifecycle.LifecycleUnknown("protected launcher unavailable")
     native = _native_adapters() if mode == "native" else None
     registry.update(name, wolt=wolt, launching={
         "attempt": attempt, "at": int(time.time()), "inbox_adapter": mode,
+        **({"stock": True, "stock_epoch": epoch} if stock else {}),
+        **({"stock_pilot": True} if pilot else {}),
         # {kind, addr: a new private attempt dir, attempt}, or None: no native input
         "native": native.prepare(registry.wolts_dir, name, resolve_harness(harness), attempt)
         if native else None})
@@ -1787,11 +1804,18 @@ def publish_runtime(registry: "SessionRegistry", name: str, wolt: str, attempt: 
             if current is not None:
                 current.update(fields, runtime=runtime, last_activity=int(time.time()))
                 current.pop("launching", None)
+                current.pop("stock_pilot_attempt", None)
             return current is not None
         marker = (current or {}).get("launching") or {}
         if marker.get("attempt") != attempt:
             return False
         current.update(fields, runtime=runtime, attempt=attempt, last_activity=int(time.time()))
+        if marker.get("stock") is True:
+            current.update(stock_attempt=attempt, stock_epoch=marker["stock_epoch"])
+        if marker.get("stock") is True and marker.get("stock_pilot") is True:
+            current["stock_pilot_attempt"] = attempt
+        else:
+            current.pop("stock_pilot_attempt", None)
         current.pop("launching")
         for key in ("native", "inbox_adapter"):
             if marker.get(key):
@@ -1820,7 +1844,8 @@ def _markers_on(root=None) -> bool:
 
 
 def unresolved_launch(data: dict | None, root=None) -> bool:
-    return bool(data and data.get("launching")) and _markers_on(root)
+    marker = (data or {}).get("launching") or {}
+    return bool(marker) and (marker.get("stock") is True or _markers_on(root))
 
 
 def refuse_unresolved(data: dict | None) -> None:
@@ -1862,6 +1887,11 @@ def stop_and_settle(registry: "SessionRegistry", name: str, seen: dict, stop, se
                 return None
             invalidate_native(registry, name, wolt or seen.get("wolt") or "", seen)
             stopped = bool(stop(seen))
+            if "stock_attempt" in seen:
+                try:
+                    _settle_protected_reap(registry, name, wolt or seen.get("wolt"), seen)
+                except lifecycle.LifecycleUnknown:
+                    return False  # leave STOPPING for reconciliation
             with registry.edit(name, wolt=wolt) as current:
                 if current is not None and current.get("status") == STOPPING:
                     if stopped:
@@ -2173,6 +2203,7 @@ def start_session(
     workdir: str | Path | None = None,
     execution_policy: str | None = None,
     name: str = "",
+    track_attempt: bool = False,
 ) -> dict:
     """Start an agent session for a specific wolt.
 
@@ -2250,7 +2281,7 @@ def start_session(
 
     registry = SessionRegistry()
     with lifecycle.agent_lock(WOLTS_DIR, wolt):
-        _create_and_launch(registry, name, wolt, harness, target, prompt, dict(
+        conversation = _create_and_launch(registry, name, wolt, harness, target, prompt, dict(
             creature=creature or "",
             model=model or "",
             execution_policy=policy,
@@ -2261,7 +2292,7 @@ def start_session(
             user_id=str((routing or {}).get("user_id", "")),
             thread_ts=str((routing or {}).get("thread_ts", "")),
             session_url=session_url,
-        ))
+        ), track_attempt)
     _schedule_pickup(wolt)  # after publication: whichever of this and the backend's ready call comes later hints
 
     result = {
@@ -2275,6 +2306,8 @@ def start_session(
         "auto_grant": grant.to_record() if grant else None,
         "harness": harness,
     }
+    if conversation:  # a protected launch's conversation id, carried from this start itself
+        result["conversation"] = conversation
     if app:
         result["app"] = app
     if creature:
@@ -2305,15 +2338,80 @@ def start_session(
     return result
 
 
-def _create_and_launch(registry, name, wolt, harness, target, prompt, fields) -> None:
+def _protected_launch_enabled() -> bool:
+    return os.environ.get("WOLTSPACE_FEATURE_ISOLATION") == "true"
+
+
+def _launch_control(op, name, attempt, **fields):
+    from woltspace import dummy_broker
+
+    return dummy_broker.call(
+        {"op": op, "session": name, "attempt": attempt, **fields},
+        dummy_broker.SOCKET.with_name(dummy_broker.LAUNCH),
+    )
+
+
+class _ProtectedLaunchNotOpened(subprocess.CalledProcessError):
+    """The exact request was refused before issuing launch authority."""
+
+
+def _open_launch(name, wolt, attempt, prompt="", *, resume=False, conversation=None, workdir=None,
+                 harness=None):
+    if not _protected_launch_enabled():
+        return build_session_command(name, prompt, resume=True) if resume else build_session_command(name, prompt)
+    identity = {"conversation": conversation} if _protected_stock_enabled() else {}
+    if os.environ.get("WOLTSPACE_PROTECTED_NATIVE") == "1":
+        if not workdir or not Path(workdir).is_absolute() or conversation is None:
+            raise _ProtectedLaunchNotOpened(1, "protected session launch")
+        from woltspace import dummy_broker
+
+        try:
+            worker_cwd = native_worker_target(workdir, wolt, WOLTS_DIR)
+        except ValueError:
+            raise _ProtectedLaunchNotOpened(1, "protected session launch") from None
+        identity = {"conversation": conversation, "cwd_digest": hashlib.sha256(os.fsencode(worker_cwd or workdir)).hexdigest()}
+        if os.environ.get("WOLTSPACE_PROTECTED_BOX") == "1" and harness == "claude":
+            if not resume or worker_cwd is None or not dummy_broker.CHECKS["conversation"].fullmatch(conversation):
+                raise _ProtectedLaunchNotOpened(1, "protected session launch")
+            identity["engine"] = "claude"
+        if worker_cwd is not None:
+            suffix = "/".join(worker_cwd.relative_to(native_view_prefix() / wolt).parts)
+            if suffix:
+                if not dummy_broker.valid_cwd_suffix(suffix):
+                    raise _ProtectedLaunchNotOpened(1, "protected session launch")
+                identity["cwd_suffix"] = suffix
+    reply = _launch_control("launch-open", name, attempt, wolt=wolt, **identity)
+    if reply != {"result": "ok"}:
+        if reply == {"result": "not-opened"}:
+            raise _ProtectedLaunchNotOpened(1, "protected session launch")
+        raise subprocess.CalledProcessError(1, "protected session launch")
+    return shlex.join([sys.executable, "-I", "-m", "woltspace.protected_launcher", "bridge", name, attempt])
+
+
+def _create_and_launch(registry, name, wolt, harness, target, prompt, fields, track=False) -> str | None:
     """Create the row, mark the attempt, spawn, publish: under the agent's lock."""
     mode = inbox_mode(registry.wolts_dir)  # before the row: a malformed switch starts nothing
-    registry.create(name, wolt=wolt, harness=harness, dir=str(target.canonical_workdir),
-                    target=target, prompt=prompt, **fields)
-    attempt = mark_launching(registry, name, wolt, harness, mode)
+    logical = native_worker_target(target.canonical_workdir, wolt, WOLTS_DIR)
+    saved = target if logical is None else SessionTarget(wolt, logical)
+    registry.create(name, wolt=wolt, harness=harness, dir=str(saved.canonical_workdir),
+                    target=saved, prompt=prompt, **fields)
+    protected = _protected_launch_enabled()
+    conversation = str(uuid.uuid4()) if protected else None  # issued once, under the lock, for this exact row
+    if protected:
+        registry.update(name, wolt=wolt, harness_session_id=conversation)
+    attempt = mark_launching(registry, name, wolt, harness, mode, track or protected)
     with _launch_step(registry, name, wolt, attempt, name, settle=True):
-        handle = _tmux_spawn(name, str(target.canonical_workdir), build_session_command(name, prompt))
+        command = _open_launch(name, wolt, attempt, prompt, conversation=conversation,
+                               workdir=target.canonical_workdir, harness=harness)
+        handle = _tmux_spawn(name, str(target.canonical_workdir), command)
+        if protected and not _await_agent(handle, harness):
+            if _tmux_exists(handle) is not False:
+                _tmux_stop(handle)
+            raise RuntimeError("protected session did not start")
     publish_runtime(registry, name, wolt, attempt, handle.to_record())
+    if protected and prompt:
+        _tmux_paste(handle, _guard_paste_text(harness, prompt))
+    return conversation
 
 
 def _tmux_exists(where) -> bool | None:
@@ -2330,8 +2428,20 @@ def _launch_step(registry, name: str, wolt: str, attempt: str, where, *, settle:
     try:
         yield
     except Exception as exc:
-        if attempt and (isinstance(exc, subprocess.CalledProcessError) or _tmux_exists(where) is False):
+        row = registry.get(name, wolt=wolt, check_alive=False) if attempt else None
+        marker = (row or {}).get("launching") or {}
+        if marker.get("attempt") == attempt and marker.get("stock") is True:
+            try:
+                _stock_stop_evidence(name, attempt, marker.get("stock_epoch"),
+                                     not_opened=isinstance(exc, _ProtectedLaunchNotOpened))
+            except lifecycle.LifecycleUnknown:
+                raise exc from None  # preserve the unresolved attempt and the launch error
             _launch_failed(registry, name, wolt, attempt, settle=settle)
+        else:
+            if attempt and _protected_launch_enabled():
+                _launch_control("launch-cancel", name, attempt)
+            if attempt and (isinstance(exc, subprocess.CalledProcessError) or _tmux_exists(where) is False):
+                _launch_failed(registry, name, wolt, attempt, settle=settle)
         raise
 
 
@@ -2375,18 +2485,34 @@ def _paste_into_live_agent(registry: "SessionRegistry", wolt: str, name: str,
     target = resolve_agent_handle(seen, harness, include_launching=False)
     if target is None:
         return False
+    attempt = seen.get("attempt")
+    pilot = bool(attempt and not seen.get("launching")
+                 and seen.get("stock_pilot_attempt") == seen.get("stock_attempt") == attempt
+                 and target == RuntimeHandle.from_record(seen))
+    identity = ("runtime", "attempt", "stock_attempt", "stock_pilot_attempt")
     with registry.edit(name, wolt=wolt) as current:
-        lost = not still_as_seen(current, seen)
+        lost = not still_as_seen(current, seen) or (pilot and any(
+            current.get(key) != seen.get(key) for key in identity
+        ))
         if not lost:
             current["status"] = "running"
             current["runtime"] = target.to_record()
+            if not pilot:
+                current.pop("stock_pilot_attempt", None)
             current["last_activity"] = int(time.time())  # a message is use
     if lost:
         wait_out_stopping(registry, name)
         return False
     if prompt:
-        with _paste_lock(name, registry.db_dir):
-            _tmux_paste(target, _guard_paste_text(harness, prompt),
+        lock = lifecycle.agent_lock(registry.wolts_dir, wolt) if pilot else nullcontext()
+        with lock, _paste_lock(name, registry.db_dir):
+            if pilot:
+                fresh = registry.get(name, wolt=wolt, check_alive=False)
+                if (not fresh or fresh.get("status") != "running" or fresh.get("launching")
+                        or any(fresh.get(key) != seen.get(key) for key in identity)):
+                    return False
+            text = prompt if pilot else prompt.replace("\n", " ")
+            _tmux_paste(target, _guard_paste_text(harness, text),
                         settle=get_harness(harness).get("paste_settle", 0.0))
     return True
 
@@ -2406,9 +2532,24 @@ def _relaunch(registry: "SessionRegistry", name: str, wolt: str, harness: str, o
                              or any(unresolved_launch(r) for r in registry.records(wolt=wolt))):
             raise ResumeFailed(f"session '{name}' is no longer resting, was stopped by the owner, or the agent"
                                " is launching; the wake does not revive it")
+        _settle_protected_reap(registry, name, wolt, current)
         mode = inbox_mode(registry.wolts_dir)  # chosen afresh, before the old locator is retired
         invalidate_native(registry, name, wolt, current)
-        yield mark_launching(registry, name, wolt, harness, mode)
+        yield mark_launching(registry, name, wolt, harness, mode, _protected_launch_enabled())
+
+
+def _settle_resume_timeout(registry, name, wolt, attempt):
+    with lifecycle.agent_lock(registry.wolts_dir, wolt):
+        row = registry.get(name, wolt=wolt, check_alive=False)
+        if row is None or row.get("attempt") != attempt:
+            return
+        if "stock_attempt" in row:
+            try:
+                _settle_protected_reap(registry, name, wolt, row)
+            except lifecycle.LifecycleUnknown:
+                pass  # a failed readiness check cannot settle an outstanding attempt
+        else:
+            _launch_control("launch-cancel", name, attempt)
 
 
 def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -> dict:
@@ -2469,7 +2610,7 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
     if tmux_alive and (agent_running or booting):
         # Agent is running — paste the prompt into the TUI as a single buffer paste.
         # A resume prompt is a single logical instruction, so we flatten \n here
-        # for EVERY harness (pre-existing behavior): a bare \n can submit the
+        # for ordinary harnesses and the old fixture: a bare \n can submit the
         # input early mid-message. This is deliberately different from the IWCL
         # deliver_message path, which preserves newlines for paste-aware TUIs so
         # the multi-line attributed message renders intact — hence the flatten
@@ -2489,8 +2630,7 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
                 f"was not taking input after {INPUT_READY_TIMEOUT}s, so the "
                 f"message was not sent"
             )
-        if _paste_into_live_agent(registry, wolt, name, data.get("status"), harness,
-                                  prompt.replace("\n", " ")):
+        if _paste_into_live_agent(registry, wolt, name, data.get("status"), harness, prompt):
             _schedule_pickup(wolt)
             return {"name": name, "url": session_url, "status": "delivered",
                     "detail": "agent running, message sent"}
@@ -2517,6 +2657,9 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
     # different runtime (container vs native share a migrated data root).
     # Its transcript and paths are not here — a --resume would die on arrival
     # while this function reported success, silently eating the message.
+    if native_worker_target(work_dir, wolt, WOLTS_DIR) is not None:
+        # Node-side tmux uses the catalog, while the worker validates the saved path inside its mount.
+        work_dir = str(Path(WOLTS_DIR) / wolt)
     if work_dir and not Path(work_dir).is_dir():
         raise ValueError(
             f"session '{name}' belongs to a different runtime — "
@@ -2546,7 +2689,8 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
     # It reads dir/model/harness from the registry, builds the agent command
     # via prepare_session_command, and closes out the lifecycle (finish status,
     # viewport reset) when the agent exits — which raw agent commands skipped.
-    resume_cmd = build_session_command(name, prompt, resume=True)
+    protected = _protected_launch_enabled()
+    resume_cmd = "" if protected else build_session_command(name, prompt, resume=True)
     respawn_detail = "tmux was dead, created new tmux with --resume"
 
     if tmux_alive and not agent_running:
@@ -2557,7 +2701,10 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
                 try:
                     with _launch_step(registry, name, wolt, attempt, target, settle=False), \
                             _paste_lock(name, registry.db_dir):
-                        _tmux_paste(target, resume_cmd)
+                        command = resume_cmd if not protected else _open_launch(
+                            name, wolt, attempt, resume=True, conversation=stored_resume_id(data),
+                            workdir=data.get("dir"), harness=harness)
+                        _tmux_paste(target, command)
                 except subprocess.CalledProcessError as exc:
                     raise ResumeFailed(f"session '{name}': the resume command could not be pasted ({exc})") from exc
                 publish_runtime(registry, name, wolt, attempt, target.to_record(), status="running")
@@ -2570,7 +2717,10 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
             with _relaunch(registry, name, wolt, harness, only_resting) as attempt:
                 try:
                     with _launch_step(registry, name, wolt, attempt, target, settle=False):
-                        target = _tmux_spawn_in_session(target, work_dir or "/workspace", resume_cmd)
+                        command = resume_cmd if not protected else _open_launch(
+                            name, wolt, attempt, resume=True, conversation=stored_resume_id(data),
+                            workdir=data.get("dir"), harness=harness)
+                        target = _tmux_spawn_in_session(target, work_dir or "/workspace", command)
                 except subprocess.CalledProcessError as exc:
                     raise ResumeFailed(f"session '{name}': no window could be opened for the resume ({exc})") from exc
                 publish_runtime(registry, name, wolt, attempt, target.to_record(), status="running")
@@ -2580,8 +2730,13 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
             data = {**data, "runtime": target.to_record()}
             detail = "agent pane was gone, restarted with --resume in a new window"
         if _await_agent(target, harness, _AGENT_REVIVE_TIMEOUT):
+            if protected and prompt:
+                _tmux_paste(target, _guard_paste_text(harness, prompt))
             return {"name": name, "url": session_url,
                     "status": "revived", "detail": detail}
+        if protected:
+            _settle_resume_timeout(registry, name, wolt, attempt)
+            raise ResumeFailed("protected session startup could not be confirmed in its existing tmux session")
         # In-place revival did not take. The pane we pasted into may be a
         # leftover login shell in a state that swallows the command, or the
         # wrapper died on arrival. Escalate to a clean tmux — but only after
@@ -2611,17 +2766,24 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
     # session) — create a fresh tmux session running the wrapper.
     with _relaunch(registry, name, wolt, harness, only_resting) as attempt:
         with _launch_step(registry, name, wolt, attempt, name, settle=True):  # a fresh new-session
-            handle = _tmux_spawn(name, work_dir or "/workspace", resume_cmd)
+            command = resume_cmd if not protected else _open_launch(
+                name, wolt, attempt, resume=True, conversation=stored_resume_id(data),
+                workdir=data.get("dir"), harness=harness)
+            handle = _tmux_spawn(name, work_dir or "/workspace", command)
         publish_runtime(registry, name, wolt, attempt, handle.to_record(), status="running")
     _schedule_pickup(wolt)
     if not _await_agent(handle, harness):
+        if protected:
+            _settle_resume_timeout(registry, name, wolt, attempt)
+            if resolve_agent_handle(handle, harness, include_launching=False) is None:
+                raise ResumeFailed("protected session startup could not be confirmed in its new tmux session")
         # run-session.sh may have exited before an agent appeared: a prepare
         # failure, a missing harness binary, an auth wall. Reporting
         # "respawned" here is what let the TUI attach to an empty shell and
         # call it a wake. But the wait running out is also just evidence about
         # our patience — the boot path is three python subprocesses deep before
         # the agent execs — so look once more, session-wide, before saying no.
-        if session_has_agent_process(_session_scope(handle), harness) is True:
+        elif session_has_agent_process(_session_scope(handle), harness) is True:
             return {"name": name, "url": session_url, "status": "respawned",
                     "detail": f"{respawn_detail}; the agent surfaced just past the wait"}
         # Still nothing. Report the failure, but do NOT stamp the record:
@@ -2629,14 +2791,77 @@ def resume_session(name: str, prompt: str = "", *, only_resting: bool = False) -
         # "running"), so a slow-but-healthy agent stamped here would stay
         # hidden from the TUI forever with a live conversation inside it.
         # Left "running", list() tells the truth from the process table.
-        raise ResumeFailed(
-            f"session '{name}': respawned its tmux with --resume but no "
-            f"{harness} process appeared within {_AGENT_APPEAR_TIMEOUT:.0f}s — "
-            f"the launcher died on arrival. Run "
-            f"`session-reg prepare {name} resume` to see why"
-        )
+        else:
+            raise ResumeFailed(
+                f"session '{name}': respawned its tmux with --resume but no "
+                f"{harness} process appeared within {_AGENT_APPEAR_TIMEOUT:.0f}s — "
+                f"the launcher died on arrival. Run "
+                f"`session-reg prepare {name} resume` to see why"
+            )
+    if protected and prompt:
+        _tmux_paste(handle, _guard_paste_text(harness, prompt))
     return {"name": name, "url": session_url, "status": "respawned",
             "detail": respawn_detail}
+
+
+def _protected_stock_enabled():
+    if not _protected_launch_enabled():
+        return False
+    from woltspace import protected_launcher
+
+    return protected_launcher.stock_enabled()
+
+
+def _stock_stop_evidence(name, attempt, epoch, *, not_opened=False, cancelled=False,
+                         record_cancellation=None):
+    """Cancellation and authoritative launcher evidence must agree on the attempt lifetime."""
+    from woltspace import protected_launcher
+
+    if attempt and epoch:
+        cancellation = _launch_control("launch-cancel", name, attempt, proof=True)
+        if cancellation in ({"result": "ok"}, {"result": "cancelled-before-redeem"}):
+            if cancellation == {"result": "cancelled-before-redeem"}:
+                cancelled = True
+                if record_cancellation is not None:
+                    record_cancellation()
+            deadline = time.monotonic() + 8
+            while (remaining := deadline - time.monotonic()) > 0:
+                status = protected_launcher.reap_status(name, attempt, min(1, remaining), epoch)
+                if status in ("reaped", "no-owned-launch"):
+                    return status
+                if status == "unrecorded" and (not_opened or cancelled):
+                    return "no-owned-launch"
+                if status != "pending":
+                    break
+                time.sleep(min(.05, remaining))
+    raise lifecycle.LifecycleUnknown("protected engine teardown could not be confirmed")
+
+
+def _settle_protected_reap(registry, name, wolt, data):
+    if "stock_attempt" not in data:
+        return
+    attempt, epoch = data["stock_attempt"], data.get("stock_epoch")
+    if attempt != data.get("attempt"):
+        raise lifecycle.LifecycleUnknown("protected attempt identity changed")
+    def require_exact(current):
+        if (current is None or current.get("stock_attempt") != attempt
+                or current.get("attempt") != attempt or current.get("stock_epoch") != epoch):
+            raise lifecycle.LifecycleUnknown("protected attempt identity changed")
+
+    def record_cancellation():
+        with registry.edit(name, wolt=wolt) as current:
+            require_exact(current)
+            current["stock_cancelled_attempt"] = attempt
+
+    _stock_stop_evidence(name, attempt, epoch,
+                         cancelled=data.get("stock_cancelled_attempt") == attempt,
+                         record_cancellation=record_cancellation)
+    with registry.edit(name, wolt=wolt) as current:
+        require_exact(current)
+        del current["stock_attempt"]
+        del current["stock_epoch"]
+        current.pop("stock_cancelled_attempt", None)
+        current.pop("stock_pilot_attempt", None)
 
 
 @contextmanager
@@ -2649,9 +2874,17 @@ def _ending(registry: "SessionRegistry", data: dict):
         data = registry.get(data["name"], wolt=wolt, check_alive=False) or data
         invalidate_native(registry, data["name"], wolt, data)
         tmux_alive = _tmux_alive(data)
+        if "stock_attempt" in data:
+            registry.update(data["name"], wolt=wolt, status=STOPPING)
         if tmux_alive:
             _tmux_stop(data)
-        refuse_unresolved(data)
+        marker = data.get("launching") or {}
+        if marker.get("stock") is True:
+            _stock_stop_evidence(data["name"], marker["attempt"], marker.get("stock_epoch"))
+            _launch_failed(registry, data["name"], wolt, marker["attempt"], settle=False)
+        else:
+            refuse_unresolved(data)
+        _settle_protected_reap(registry, data["name"], wolt, data)
         yield wolt, tmux_alive
 
 

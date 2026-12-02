@@ -259,3 +259,110 @@ def test_frame_checks_refuse(frame):
 def test_an_oversized_frame_is_refused():
     with pytest.raises(wire.FrameError):
         wire.encode({"type": "say", "reply": {"text": "x" * wire.MAX_FRAME_BYTES}})
+
+
+@pytest.mark.parametrize("owners,enabled,uid_matches,native,delivered,accepted", [
+    (["42"], True, True, False, True, True),
+    (["42"], False, True, False, True, False),
+    (["42", "43"], True, True, False, True, False),
+    (["42"], True, False, False, True, False),
+    (["42"], True, True, True, True, True),
+    (["42"], True, True, True, False, True),
+    (["42"], True, False, True, True, False),
+])
+def test_fixed_telegram_route_from_connector_host(
+    run_dir, monkeypatch, owners, enabled, uid_matches, native, delivered, accepted,
+):
+    import json
+    import os
+    import socket
+    from contextlib import ExitStack
+    from threading import Thread
+
+    import connector_host
+    from woltspace import dummy_broker
+
+    async def main():
+        root = run_dir.parent
+        effect_path = root / "effect.sock"
+        policy = root / "policy"
+        policy.mkdir(mode=0o700)
+        protected = dummy_broker.Broker(policy, os.getuid(), effect=True)
+        listener = dummy_broker.listen(effect_path)
+        Thread(target=dummy_broker.serve_effect, args=(protected, listener), daemon=True).start()
+        monkeypatch.setattr(connector_host, "EFFECT_SOCKET", str(effect_path))
+        service_uid = os.getuid() + (not uid_matches)
+        if native:
+            monkeypatch.setenv("WOLTSPACE_PROTECTED_NATIVE", "1")
+            monkeypatch.setenv("WOLTSPACE_BROKER_TELEGRAM_UID", str(service_uid))
+        else:
+            monkeypatch.setattr(connector_host, "EFFECT_SERVICE_UID", service_uid)
+            monkeypatch.setenv("WOLTSPACE_BROKER_TELEGRAM", str(int(enabled)))
+        connector_host.write_lodge_file(root, [{"name": "telegram", "owners": owners}])
+        host_path = connector_host.run_dir(root)
+        token = broker_mod.new_token(host_path, "telegram")
+        got = []
+
+        async def on_send(frame):
+            got.append((frame["route"], frame["method"], frame["text"]))
+            return {"status": "delivered" if delivered else "failed"}
+
+        client = client_mod.Client("telegram", socket_path=str(broker_mod.socket_path(host_path, "telegram")),
+                                   token=token, on_send=on_send)
+        action = dummy_broker.TELEGRAM
+
+        def admin(op, **fields):
+            return protected.apply({"op": op, **fields})
+
+        await connector_host.start(root)
+        try:
+            await client.connect()
+            with ExitStack() as sockets:
+                async def launch(name):
+                    principal = admin("enroll", wolt=name)["id"]
+                    endpoint, worker = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                    sockets.enter_context(worker)
+                    worker.setblocking(False)
+                    with endpoint:
+                        assert protected.worker_channels.attach(principal, name, endpoint.fileno()) == {"result": "ok"}
+                    hello = json.loads(await asyncio.wait_for(loop.sock_recv(worker, 256), 3))
+                    assert hello.pop("result") == "ok"
+                    return worker, hello
+
+                async def request(worker, hello):
+                    await loop.sock_sendall(worker, json.dumps({**hello, "action": action}).encode())
+                    return json.loads(await asyncio.wait_for(loop.sock_recv(worker, 256), 3))["result"]
+
+                loop = asyncio.get_running_loop()
+                alpha = await launch("alpha")
+                beta = await launch("beta")
+                assert admin("register", action=action) == {"result": "ok"}
+                assert admin("grant", wolt="alpha", action=action) == {"result": "ok"}
+                assert admin("arm", action=action)["result"] == "ok"
+                assert await request(*beta) == "denied"
+                if accepted:
+                    async def wait_for_peer():
+                        while protected.dispatch.peer is None:
+                            await asyncio.sleep(.01)
+                    await asyncio.wait_for(wait_for_peer(), 3)
+                    assert await request(*alpha) == ("ok" if delivered else "unknown")
+                    await asyncio.wait_for(wait_for_peer(), 3)
+                    assert await request(*alpha) == "unavailable"
+                    assert admin("revoke", wolt="alpha", action=action) == {"result": "ok"}
+                    assert await request(*alpha) == "denied"
+                    assert got == [({"chat_id": "42"}, "message", "Woltspace broker notice.")]
+                else:
+                    if enabled and len(owners) == 1:
+                        # Connect directly so the peer-id refusal is deterministic.
+                        await connector_host._telegram_once(
+                            connector_host.connector_broker.current(), "42", connector_host._telegram_service_uid())
+                    else:
+                        assert connector_host._effect_task is None
+                    assert await request(*alpha) == "unavailable"
+                    assert not got
+        finally:
+            await client.close()
+            await connector_host.stop()
+            listener.shutdown(socket.SHUT_RDWR)
+            listener.close()
+    asyncio.run(main())

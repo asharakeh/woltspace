@@ -121,13 +121,14 @@ def require_no_mount_capability():
 
 
 @contextmanager
-def enter_project(path):
+def enter_project(path, *, trusted=False):
     """Enter the verified worker-visible inode and keep it pinned for Landlock."""
     with ExitStack() as cleanup:
         descriptor = _open_project(path, cleanup)
         expected = os.environ.get(PROJECT_ID)
         if expected is not None:
-            require_no_mount_capability()
+            if not trusted:
+                require_no_mount_capability()
             if expected != "%d:%d" % _identity(descriptor):
                 raise ValueError("protected project reservation differs")
         os.fchdir(descriptor)

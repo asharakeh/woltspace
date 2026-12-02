@@ -28,7 +28,7 @@ def _mount_supervisor_proc(mount):
         raise ValueError("protected supervisor proc is outside its PID namespace")
 
 
-def _init(channel, command, environment, terminal, broker):
+def _init(channel, command, environment, terminal, broker, mount_fd):
     from . import native_workspace
 
     if channel.recv(1) != b"A":
@@ -51,19 +51,23 @@ def _init(channel, command, environment, terminal, broker):
     os.dup2(terminal, 1)
     with open(os.devnull, "wb", buffering=0) as null:
         os.dup2(null.fileno(), 2)
-    os.set_inheritable(broker, True)
-    os.closerange(3, broker)
-    os.closerange(broker + 1, os.sysconf("SC_OPEN_MAX"))
+    keep = (broker,) if mount_fd is None else sorted((broker, mount_fd))
+    start = 3
+    for descriptor in keep:
+        os.set_inheritable(descriptor, True)
+        os.closerange(start, descriptor)
+        start = descriptor + 1
+    os.closerange(start, os.sysconf("SC_OPEN_MAX"))
     os.execve(command[0], command, environment)
 
 
-def _handoff(channel, command, environment, terminal, broker):
+def _handoff(channel, command, environment, terminal, broker, mount_fd):
     libc = ctypes.CDLL(None, use_errno=True)
     _checked(libc.unshare, CLONE_NEWPID)
     pid = os.fork()
     if pid == 0:
         try:
-            _init(channel, command, environment, terminal, broker)
+            _init(channel, command, environment, terminal, broker, mount_fd)
         finally:
             os._exit(127)
     pidfd = os.pidfd_open(pid)
@@ -105,7 +109,7 @@ class NamespaceChild:
         return self.poll()
 
 
-def launch(command, environment, terminal, broker):
+def launch(command, environment, terminal, broker, *, mount_fd=None):
     """Adopt the namespace init before authorizing it to launch a worker."""
     libc = ctypes.CDLL(None, use_errno=True)
     _checked(libc.prctl, PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
@@ -116,7 +120,7 @@ def launch(command, environment, terminal, broker):
         if intermediary == 0:
             parent.close()
             try:
-                _handoff(helper, command, environment, terminal, broker)
+                _handoff(helper, command, environment, terminal, broker, mount_fd)
             except BaseException:
                 os._exit(1)
             os._exit(0)

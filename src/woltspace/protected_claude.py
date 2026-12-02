@@ -22,6 +22,7 @@ from pathlib import Path
 
 from . import broker_startup, dummy_broker, native_history, native_service, native_workspace, protected_pane, protected_stock
 from .protected_project_roots import enter_project
+from .protected_project_view import VIEW_FD, attach_project_view
 from . import protected_launcher as launcher
 from . import claude_exec_guard, protected_claude_policy
 
@@ -243,7 +244,9 @@ def serve(fd, state, principal, host, wolt, digest, suffix=None):
             argv += claude_endpoint.CLI_FLAGS
         else:
             observed = host.workspaces / principal / "w" / workdir.relative_to(root)
-            endpoint.file_policy = protected_claude_policy.FilePolicy(root, workdir, observed_project=observed)
+            endpoint.file_policy = protected_claude_policy.FilePolicy(
+                root, workdir, observed_project=observed, filtered=VIEW_FD in os.environ,
+            )
             argv = [str(binary), *protected_claude_policy.launch_flags(state.name, resume=True)]
         channel.settimeout(2)
         raw, _, flags, _ = channel.recvmsg(512)
@@ -264,10 +267,11 @@ def serve(fd, state, principal, host, wolt, digest, suffix=None):
                 worker_uid=host.worker.uid, worker_gid=host.worker.gid, cover=host.cover,
                 shared=native_workspace.CommunalRoot(host.communal, host.communal_identity, True),
             )
+            filtered = attach_project_view(workdir)
             if file_fixture is not None:
                 protected_claude_policy.mount_controls(
                     native_workspace.LinuxMount(), file_fixture[0], root, workdir,
-                    worker=(host.worker.uid, host.worker.gid),
+                    worker=(host.worker.uid, host.worker.gid), filtered=filtered,
                 )
             os.setgroups([])
             os.setgid(host.worker.gid)

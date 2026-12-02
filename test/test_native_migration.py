@@ -461,7 +461,7 @@ def test_box_history_preflight_and_protected_selection(lodge, monkeypatch, tmp_p
         history.lookup(lodge.authority, config, KNOWN, claude_id, "alpha", cwd, engine="claude")
 
 
-@pytest.mark.parametrize("shape", ("absolute", "relative", "chain", "hard", "runtime"))
+@pytest.mark.parametrize("shape", ("absolute", "relative", "chain", "hard", "runtime", "outside"))
 def test_box_migration_refuses_unsupported_link_before_intent(lodge, monkeypatch, shape):
 
     # Use a real stopped registry. A refusal here must precede history capture and fencing.
@@ -497,6 +497,10 @@ def test_box_migration_refuses_unsupported_link_before_intent(lodge, monkeypatch
         link.symlink_to("other")
     elif shape == "hard":
         os.link(target, link)
+    elif shape == "outside":
+        target = lodge.authority.parent / "outside-control"
+        target.write_bytes(b"outside witness")
+        link.symlink_to(target)
     else:
         link = active / "alpha/.codex/tmp/arg0/codex-arg0abc/apply_patch"
         link.parent.mkdir(parents=True)
@@ -506,6 +510,8 @@ def test_box_migration_refuses_unsupported_link_before_intent(lodge, monkeypatch
     assert str(failure.value) == f"unsupported Box link at {link.relative_to(active)}"
     assert _record(lodge) is None and not lodge.sealed
     assert not (migration.WORK / "history-preflight/complete.json").exists()
+    if shape == "outside":
+        assert target.read_bytes() == b"outside witness" and link.is_symlink()
 
 
 @pytest.mark.parametrize(("path", "content", "reason"), [

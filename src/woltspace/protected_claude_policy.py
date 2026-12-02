@@ -84,7 +84,7 @@ class PolicyDenied(Exception):
 class FilePolicy:
     """Per-launch supervisor policy for complete, buffered Messages turns."""
 
-    def __init__(self, wolt, project, *, observed_project=None):
+    def __init__(self, wolt, project, *, observed_project=None, filtered=False):
         observed = project if observed_project is None else observed_project
         if (not wolt.is_absolute() or not project.is_relative_to(wolt) or project == wolt
                 or observed.resolve(strict=True) != observed or not observed.is_dir()
@@ -92,6 +92,7 @@ class FilePolicy:
             raise ValueError("Claude project grant refused")
         self.project, self.observed_project = project, observed
         self.denied = set()
+        self.filtered = filtered
 
     def allows(self, name, arguments):
         if name not in TOOLS or not isinstance(arguments, dict):
@@ -100,6 +101,9 @@ class FilePolicy:
         if not isinstance(raw, str) or not raw or any(ord(char) < 32 for char in raw):
             return False
         path = self.project / raw
+        if self.filtered:
+            normalized = Path(os.path.normpath(path))
+            return normalized != self.project and normalized.is_relative_to(self.project)
         if ".." in path.parts or not path.is_relative_to(self.project):
             return False
         parts = path.relative_to(self.project).parts
@@ -266,7 +270,7 @@ def apply_workspace_fence(fence, port, binary, settings, wolt, project, scratch,
     fence(scratch, port, executable_reads(binary), folders=(settings,), writable=writable, file_only=True)
 
 
-def mount_controls(kernel, view, wolt, project, *, worker):
+def mount_controls(kernel, view, wolt, project, *, worker, filtered=False):
     """Mount reviewed entries over a disposable copy, including absent names.
 
     Run before identity drop, inside the private namespace with exclusive ownership
@@ -279,7 +283,8 @@ def mount_controls(kernel, view, wolt, project, *, worker):
     if (view.resolve(strict=True) != view or view.is_relative_to(wolt) or wolt.is_relative_to(view)):
         raise ValueError("Claude control view refused")
     native_workspace.protected(view)
-    for label, base in (("wolt", wolt), ("project", project)):
+    bases = (("wolt", wolt),) if filtered else (("wolt", wolt), ("project", project))
+    for label, base in bases:
         if base != base.resolve(strict=True):
             raise ValueError("Claude control root refused")
         for name, directory in CONTROL_NAMES.items():

@@ -40,6 +40,7 @@ def protected(fixture, image, name):
     root = fixture / "rootfs"
     # The native owner origin must stay privileged inside this private network.
     command = [DOCKER, "run", "--detach", *ISOLATION,
+               "--device", "/dev/fuse:/dev/fuse:rw",
                "--sysctl", "net.ipv4.ip_unprivileged_port_start=1024", "--name", name]
     for source, destination in (
         (root / "workspace/wolts", "/workspace/wolts"),

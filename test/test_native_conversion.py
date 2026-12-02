@@ -280,6 +280,9 @@ def test_box_conversion_retries_both_verified_binds(tmp_path, monkeypatch, pair_
     state = workspace / ".state"
     state.mkdir()
     (state / "sessions").symlink_to("../current")
+    # Ordinary project names can point at controls without importing their bytes.
+    (workspace / "docs/control-alias").symlink_to("../.claude/protected.txt")
+    (workspace / "CLAUDE.local.md").symlink_to(".claude/protected.txt")
 
     journal = active / protected.backup.LODGE_DB
     journal = journal.with_name(journal.name + "-journal")
@@ -447,6 +450,9 @@ def test_box_conversion_retries_both_verified_binds(tmp_path, monkeypatch, pair_
         assert bytes_of(f"{principal}/.claude/ordinary.txt") == b"different protected state"
         assert held[f"{principal}/.codex"].isfile()
         assert held[f"{principal}/.state/sessions"].issym()
+        control_link = held[f"{principal}/CLAUDE.local.md"]
+        assert control_link.issym() and control_link.linkname == ".claude/protected.txt"
+        assert control_link.size == 0
         for planted, data in plants.items():
             assert bytes_of(f"{principal}/{planted}") == data
         assert held[f"{principal}/pkg"].issym()
@@ -457,6 +463,9 @@ def test_box_conversion_retries_both_verified_binds(tmp_path, monkeypatch, pair_
     assert (wolts / "alpha/.bashrc").read_bytes() == b"reviewed bashrc\n"
     assert (wolts / "alpha/.git/config").read_bytes() == b"[core]\n\tbare = false\n"
     assert (wolts / "alpha/docs/.gitattributes").read_bytes() == b"* text\n"
+    alias = wolts / "alpha/docs/control-alias"
+    assert alias.is_symlink() and alias.readlink() == Path("../.claude/protected.txt")
+    assert not alias.exists()  # the protected control bytes stayed in quarantine
     assert (wolts / "alpha/pkg").is_dir() and not (wolts / "alpha/pkg").is_symlink()
     assert (wolts / "alpha/pkg/.envrc").read_bytes() == b"reviewed envrc\n"
     for absent in (".local", ".claude.json", "lib/.venv/x/site.pth", "renamed/.git", "notes/CLAUDE.md",

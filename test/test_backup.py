@@ -579,13 +579,15 @@ def test_restore_refuses_a_hard_link_climbing_out(tmp_path):
         restore_backup(archive, to=tmp_path / "target")
 
 
-def test_restore_refuses_a_write_through_a_symlink(tmp_path):
-    """Member 1 links out of the tree; member 2 writes through it."""
+@pytest.mark.parametrize("link_target", ("outside", "control"))
+def test_restore_refuses_a_write_through_a_symlink(tmp_path, link_target):
+    """A project link cannot serve as a parent for another archive member."""
     outside = _outside_witness(tmp_path)
     archive = tmp_path / "through.tar.gz"
 
     def build(tar):
-        _add_symlink(tar, "wolts/x", str(outside))
+        destination = str(outside) if link_target == "outside" else ".claude"
+        _add_symlink(tar, "wolts/x", destination)
         _add_bytes(tar, "wolts/x/evil.txt", b"pwned")
 
     _write_archive(archive, build)

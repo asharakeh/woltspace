@@ -53,8 +53,36 @@ RUN npm install -g @openai/codex
 FROM node:22-slim AS opencode
 RUN npm install -g --prefix /opt/opencode opencode-ai
 
+# --- Stage: project-view ---
+# Debian Bookworm libfuse 3.14.0-4. Only the daemon, library and license ship.
+FROM node:22-slim AS project-view
+RUN apt-get update && apt-get install -y --no-install-recommends curl gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY container/project-view.c /tmp/project-view.c
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) triplet=x86_64-linux-gnu; dev=8b4139fd506198f26bbbdad7ec304bc23ccb577decfff4e16a83a69b449c1c89; runtime=bf535cec5e965823fd03199b4029f9e9f3952111eb12824b5d2b96c8cca1a918 ;; \
+      arm64) triplet=aarch64-linux-gnu; dev=12468132c14175236b5a26b4916403635697fbea1393f0fcc31bf32009d5c568; runtime=6928a77e354bf66ddae04f070c5e5bd6f3d177b9189fc91d0b15e35500dd1dba ;; \
+      *) exit 1 ;; \
+    esac; \
+    for package in libfuse3-dev libfuse3-3; do \
+      case "$package" in libfuse3-dev) digest="$dev" ;; *) digest="$runtime" ;; esac; \
+      curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
+        "https://deb.debian.org/debian/pool/main/f/fuse3/${package}_3.14.0-4_${arch}.deb" -o "/tmp/$package.deb"; \
+      printf '%s  %s\n' "$digest" "/tmp/$package.deb" | sha256sum -c -; \
+      dpkg-deb -x "/tmp/$package.deb" /tmp/fuse; \
+    done; \
+    mkdir /out; \
+    install -m 0644 "/tmp/fuse/lib/$triplet/libfuse3.so.3.14.0" /out/libfuse3.so.3; \
+    install -m 0644 /tmp/fuse/usr/share/doc/libfuse3-3/copyright /out/libfuse3.copyright; \
+    cc -Wall -Wextra -Werror -O2 -I /tmp/fuse/usr/include/fuse3 /tmp/project-view.c \
+      /out/libfuse3.so.3 -Wl,-rpath,/usr/local/lib/woltspace-project-view -o /out/project-view
+
 # --- Stage: main ---
 FROM node:22-slim
+
+COPY --from=project-view /out/ /usr/local/lib/woltspace-project-view/
 
 # System deps
 RUN apt-get update && apt-get install -y \

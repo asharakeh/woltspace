@@ -23,6 +23,7 @@ import tty
 
 from . import dummy_broker, protected_chat, protected_pane, protected_pid_namespace
 from .protected_project_roots import PROJECT_ID, ProjectMountRefused, ProjectRoots
+from .protected_project_view import VIEW_FD, ProjectViews
 
 PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
@@ -240,7 +241,7 @@ class NoOwnedLaunch(ValueError):
     """The exact launch could not reach process creation."""
 
 
-def spawn(conn, node_uid, selector=None, stock=False, *, native=None, roots=None):
+def spawn(conn, node_uid, selector=None, stock=False, *, native=None, roots=None, views=None):
     selector = request(conn, node_uid) if selector is None else selector
     if selector["op"] != "launch-redeem":
         raise ValueError("protected launch refused")
@@ -289,15 +290,21 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None, roots=None
             if roots is not None:
                 backing = native.workspaces / principal / "w" / workdir.relative_to(logical / managed[0])
                 try:
-                    reservation = roots.reserve(backing, filtered=False)
+                    reservation = roots.reserve(backing, filtered=views is not None)
                 except ProjectMountRefused:
                     raise
                 except (OSError, ValueError):
                     raise NoOwnedLaunch("protected launch refused") from None
                 environment[PROJECT_ID] = "%d:%d" % reservation.identity
+                mount_fd = None
                 try:
-                    child = protected_pid_namespace.launch(command, environment, conn.fileno(), fd)
-                except (OSError, ValueError):
+                    if views is not None:
+                        mount_fd = views.acquire(reservation)
+                        environment[VIEW_FD] = str(mount_fd)
+                    child = protected_pid_namespace.launch(command, environment, conn.fileno(), fd, mount_fd=mount_fd)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    if mount_fd is not None:
+                        views.release(reservation)
                     roots.release(reservation)
                     raise NoOwnedLaunch("protected launch refused") from None
                 child.reservation = reservation
@@ -336,6 +343,17 @@ def serve(*, native=None):
         raise ValueError("protected launch refused")
     children, receipts = {}, OrderedDict()
     roots = ProjectRoots(native.workspaces) if native is not None and native.box else None
+    views = None
+    if roots is not None:
+        from .protected_claude_policy import CONTROL_DIRS, CONTROL_FILES
+
+        views = ProjectViews(native.worker, CONTROL_DIRS | CONTROL_FILES)
+
+    def release(child):
+        if roots is not None:
+            if views is not None:
+                views.release(child.reservation)
+            roots.release(child.reservation)
     epoch = secrets.token_hex(16)
 
     def remember(key, result):
@@ -360,8 +378,7 @@ def serve(*, native=None):
                         continue
                     if code is not None:
                         del children[key]
-                        if roots is not None:
-                            roots.release(child.reservation)
+                        release(child)
                         if tracked:
                             remember(key, "reaped" if code == 0 or (roots is not None and child.reap_pending)
                                      else "unavailable")
@@ -390,7 +407,8 @@ def serve(*, native=None):
                                 if native is None:
                                     children[key] = spawn(conn, node_uid, selector, stock)
                                 else:
-                                    children[key] = spawn(conn, node_uid, selector, stock, native=native, roots=roots)
+                                    children[key] = spawn(conn, node_uid, selector, stock, native=native,
+                                                          roots=roots, views=views)
                             except ProjectMountRefused:
                                 remember(key, "mount-model-refused")
                                 continue
@@ -414,8 +432,7 @@ def serve(*, native=None):
             for child in children.values():
                 try:
                     child.wait(timeout=max(0, deadline - time.monotonic()))
-                    if roots is not None:
-                        roots.release(child.reservation)
+                    release(child)
                 except (OSError, TimeoutError, subprocess.TimeoutExpired):
                     failed = True
             PATH.unlink(missing_ok=True)

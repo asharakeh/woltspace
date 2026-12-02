@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 from . import dummy_broker, native_workspace, protected_launcher as launcher
 from .protected_project_roots import enter_project
+from .protected_project_view import attach_project_view
 from .broker_startup import protected
 from .protected_network import interfaces as _interfaces, isolated_network as _isolated_network
 
@@ -293,6 +294,7 @@ enabled = false
                                 service_uid=host.service.uid, service_gid=host.service.gid,
                                 worker_uid=worker_uid, worker_gid=worker_gid, cover=host.cover, shared=communal,
                             )
+                            attach_project_view(workdir)
                         if diagnose:
                             progress[0] = 2
                         os.setgroups([])

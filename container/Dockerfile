@@ -20,11 +20,21 @@
 
 # --- Stage: claude ---
 # Isolated stage so the download is cached independently of app source.
-# Normal build: uses cache. Update Claude: docker build --no-cache-filter=claude ...
+# Version and architecture hashes come from the official release manifest.
 FROM node:22-slim AS claude
 RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
-USER node
-RUN curl -fsSL https://claude.ai/install.sh | bash
+RUN set -eu; \
+    version=2.1.333; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) platform=linux-x64; checksum=d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b ;; \
+      arm64) platform=linux-arm64; checksum=98fbb6645712107686cffc5813b1cf9048611ebf5b7dcc2fe843cebf95ff75b2 ;; \
+      *) echo 'Unsupported Claude Code architecture' >&2; exit 1 ;; \
+    esac; \
+    mkdir /opt/claude; \
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-time 300 \
+      "https://downloads.claude.ai/claude-code-releases/$version/$platform/claude" -o /opt/claude/claude; \
+    printf '%s  %s\n' "$checksum" /opt/claude/claude | sha256sum -c -; \
+    chmod 0755 /opt/claude/claude
 
 # --- Stage: codex ---
 # Same pattern. Update Codex: docker build --no-cache-filter=codex ...
@@ -100,9 +110,11 @@ RUN curl -fsSL https://bun.sh/install | bash && mv /root/.bun/bin/bun /usr/local
 RUN mkdir -p /workspace/wolts /home/node/.ssh \
     && chmod 700 /home/node/.ssh
 
-# Copy everything the Claude installer created (binary, launcher, shell integration)
-COPY --from=claude /home/node/ /home/node/
-ENV PATH="/home/node/.local/bin:${PATH}"
+# Keep the existing launch path while storing the verified binary under root ownership.
+COPY --from=claude /opt/claude/ /opt/claude/
+RUN mkdir -p /home/node/.local/bin && ln -s /opt/claude/claude /home/node/.local/bin/claude
+ENV PATH="/home/node/.local/bin:${PATH}" \
+    DISABLE_AUTOUPDATER=1
 
 # Copy the Codex CLI (npm global package + bin symlink)
 COPY --from=codex /usr/local/lib/node_modules/@openai/codex /usr/local/lib/node_modules/@openai/codex

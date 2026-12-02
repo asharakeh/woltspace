@@ -1,0 +1,13 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+# Only the disposable hosted OAuth probe uses this Debian amd64 package.
+RUN curl -fsSL --max-time 60 --proto '=https' \
+        https://deb.debian.org/debian/pool/main/b/bindfs/bindfs_1.14.7-1_amd64.deb \
+        -o /tmp/fixture-bindfs.deb \
+    && printf '%s  %s\n' 0f6ed12364c3530d23ecb07f3df61b3267c73db595cffa587e1c0badc5684f1c \
+        /tmp/fixture-bindfs.deb | sha256sum -c - \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/fixture-bindfs.deb \
+    && unlink /tmp/fixture-bindfs.deb \
+    && rm -rf /var/lib/apt/lists/*

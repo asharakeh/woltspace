@@ -21,7 +21,7 @@ RUN install -d -o root -g root -m 0755 /usr/local/lib/woltspace-stock-fixture /e
     && chmod 0644 /etc/claude-code/managed-settings.json
 
 # Enroll only this image. The old image keeps its original node account.
-RUN apt-get update && apt-get install -y --no-install-recommends age bindfs openssl \
+RUN apt-get update && apt-get install -y --no-install-recommends age openssl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1800 fixture-operator \
     && useradd -u 1800 -g 1800 -M -s /bin/bash fixture-operator \

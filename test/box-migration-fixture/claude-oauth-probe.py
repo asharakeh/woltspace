@@ -20,6 +20,7 @@ from woltspace import native_workspace, protected_claude as claude, protected_cl
 from woltspace import protected_stock, native_accounts
 
 BINARY = Path("/opt/claude/claude")
+SCRATCH_PARENT = Path("/var/lib")  # the managed cover must be outside protected runtime trees
 HOST = "api.anthropic.com"
 TOKEN = "synthetic-offline-access"
 ANSWER = "Guarded OAuth fixture complete."
@@ -450,7 +451,7 @@ if __name__ == "__main__":
 
     try:
         assert os.geteuid() == 0 and protected_stock._interfaces() == ["lo"]
-        with tempfile.TemporaryDirectory(prefix="claude-oauth-", dir="/run") as temp:
+        with tempfile.TemporaryDirectory(prefix="claude-oauth-", dir=SCRATCH_PARENT) as temp:
             root = Path(temp)
             root.chmod(0o755)
             probe(root)

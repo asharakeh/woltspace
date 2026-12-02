@@ -93,3 +93,18 @@ for enabled in (True, False):
 """
     lane = SCRIPT.parent.parent / "ordinary-stock-fixture/lane.py"
     subprocess.run([sys.executable, "-c", code, str(SCRIPT), str(lane)], check=True, timeout=20)
+
+
+def test_oauth_prototype_cover_passes_managed_path_validation(monkeypatch):
+    probe = runpy.run_path(str(SCRIPT))
+    workspace = probe["native_workspace"]
+    root = probe["SCRATCH_PARENT"] / "claude-oauth-synthetic"
+    cover = root / "view"
+    store = root / "store"
+    calls = []
+    monkeypatch.setattr(workspace, "_enter", lambda *args, **options: calls.append((args, options)))
+
+    workspace.enter_managed(store, probe["PRINCIPAL"], cover, "fixture", cover / "fixture",
+                            service_uid=1801, worker_uid=1802, cover=cover)
+    assert calls == [((store, probe["PRINCIPAL"], cover / "fixture", (1801, 1801), (1802, 1802)),
+                      {"cover": cover, "shared": None})]

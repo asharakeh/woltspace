@@ -151,8 +151,18 @@ def test_box_conversion_retries_both_verified_binds(tmp_path, monkeypatch, pair_
             f"box_links.DISTRIBUTION = Path({str(distribution)!r})\n"
             "box_links.broker_startup.protected = lambda path: None\n"
         )
-        subprocess.run([sys.executable, "-I", "-c", fixture + code, *map(str, args)],
-                       env=protected.NATIVE_CHILD_ENV, stdin=stdin, stdout=stdout, pass_fds=pass_fds, check=True)
+        parent = Path(args[0]).parent if "_restore(sys.stdin.buffer," in code else None
+        if parent is not None:
+            # The test child shares the supervisor's UID. Give it only the search
+            # access that the real node has on this root-owned staging parent.
+            assert parent.stat().st_mode & 0o777 == 0o710
+            parent.chmod(0o110)
+        try:
+            subprocess.run([sys.executable, "-I", "-c", fixture + code, *map(str, args)],
+                           env=protected.NATIVE_CHILD_ENV, stdin=stdin, stdout=stdout, pass_fds=pass_fds, check=True)
+        finally:
+            if parent is not None:
+                parent.chmod(0o710)
 
     monkeypatch.setattr(protected, "_native_normal_child", child)
 

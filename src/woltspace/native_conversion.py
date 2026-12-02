@@ -955,7 +955,8 @@ def _restore(stream, target, logical, controls, saved, originals=()):
     (wolts / backup.RESTORED_MARKER).unlink()
     protected._sync_tree(wolts)
     protected._sync_directory(target)
-    protected._sync_directory(target.parent)
+    if not originals:
+        protected._sync_directory(target.parent)
 
 
 def _restore_box_histories(saved, wolts, claude, custody):

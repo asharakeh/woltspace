@@ -21,7 +21,7 @@ RUN install -d -o root -g root -m 0755 /usr/local/lib/woltspace-stock-fixture /e
     && chmod 0644 /etc/claude-code/managed-settings.json
 
 # Enroll only this image. The old image keeps its original node account.
-RUN apt-get update && apt-get install -y --no-install-recommends age \
+RUN apt-get update && apt-get install -y --no-install-recommends age openssl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1800 fixture-operator \
     && useradd -u 1800 -g 1800 -M -s /bin/bash fixture-operator \
@@ -72,3 +72,5 @@ RUN set -eu; connector=/workspace/woltspace/container/connectors/telegram; \
     install -m 0644 /opt/fixture/telegram.py "$connector/telegram_connector.py"; \
     install -d -m 0700 -o 1000 -g 1000 /fixture; \
     touch /fixture/ambiguous
+
+COPY --chmod=0644 test/box-migration-fixture/claude-oauth-probe.py /opt/fixture/

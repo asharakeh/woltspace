@@ -26,7 +26,7 @@ if ! build=$(mktemp -d "$2/box-image.XXXXXXXX"); then
     report_failure "$LINENO"
     exit 1
 fi
-fixture= name= container= protected_name= export_name= base_tag= protected_tag=
+fixture= name= container= protected_name= oauth_name= export_name= base_tag= protected_tag=
 phase=box-build-old
 cleanup() {
     local result=$? target cleanup_line=0
@@ -36,7 +36,7 @@ cleanup() {
     fi
     phase=box-cleanup
     line=0
-    for target in "$container" "$protected_name" "$export_name"; do
+    for target in "$container" "$protected_name" "$oauth_name" "$export_name"; do
         if [[ -n $target ]] && run docker container inspect "$target" >/dev/null 2>&1; then
             run docker rm -f "$target" >/dev/null || cleanup_line=$LINENO
         fi
@@ -293,6 +293,13 @@ EOF
         /usr/local/bin/woltspace-python -IB -c "$bootstrap" readback
     phase=box-successor-stop
     stop
+    phase=box-claude-oauth
+    if run docker container inspect "$name-oauth" >/dev/null 2>&1; then exit 1; fi
+    oauth_name=$name-oauth
+    run docker run --rm --network none --name "$oauth_name" --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+        --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt no-new-privileges \
+        --entrypoint /usr/local/bin/woltspace-python "$protected_image" -IB /opt/fixture/claude-oauth-probe.py
+    oauth_name=
     printf '%s\n' 'PASS protected Codex and Claude resume, worker edit, interrupted stopped conversion, and old-image successor readback'
     printf '%s\n' 'PASS generated lodge seed 20261130 with 12 wolts, checked before boot and against the exact boot delta after: two own-tool edits; bytes, links and modes kept with no tolerance; protected engine edit held in the quarantine'
     exit 0

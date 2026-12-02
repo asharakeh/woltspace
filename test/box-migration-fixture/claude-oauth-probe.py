@@ -1,5 +1,6 @@
 """Disposable Box-only test of the pinned Claude with synthetic OAuth and opaque TLS."""
 import ctypes
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import array
 import errno
@@ -200,11 +201,79 @@ def receive_listener(channel):
     return socket.socket(fileno=integers[0])
 
 
+def namespace_inode(kind):
+    return os.stat(f"/proc/self/ns/{kind}").st_ino
+
+
+def require_inner_namespace(kind, outer_inode):
+    if namespace_inode(kind) == outer_inode:
+        raise ValueError("private namespace was not established")
+
+
+def version_exec(binary, environment):
+    fd = os.open("/dev/null", os.O_WRONLY)
+    try:
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+    finally:
+        os.close(fd)
+    os.execve(str(binary), [str(binary), "--version"], environment)
+
+
+@contextmanager
+def exec_witness(guard, binary, environment):
+    """A sibling of the engine bootstrap inherits its exact seccomp filter."""
+    release_read, release_write = os.pipe2(os.O_CLOEXEC)
+    result_read, result_write = os.pipe2(os.O_CLOEXEC)
+    descriptors = {release_read, release_write, result_read, result_write}
+
+    def prepare():
+        if guard is not None:
+            guard.prepare()
+        if os.fork():
+            return
+        try:
+            # Drop the terminal's pre-exec status writer, or this probe would
+            # prevent the supervisor from observing the bootstrap's exec.
+            start = 3
+            for keep in sorted((release_read, result_write)):
+                os.closerange(start, keep)
+                start = keep + 1
+            os.closerange(start, os.sysconf("SC_OPEN_MAX"))
+            if os.read(release_read, 1) == b"g":
+                try:
+                    version_exec(binary, environment)
+                except PermissionError as error:
+                    if error.errno == errno.EPERM:
+                        os.write(result_write, b"d")
+        finally:
+            os._exit(0)
+
+    def check():
+        os.close(result_write)
+        descriptors.remove(result_write)
+        previous = guard.refused if guard is not None else 0
+        os.write(release_write, b"g")
+        if (not select.select((result_read,), (), (), 5)[0]
+                or os.read(result_read, 1) != b"d" or guard is None or guard.refused <= previous):
+            raise ValueError("post-bootstrap exec notification missing")
+
+    try:
+        supervise = guard.supervise if guard is not None else lambda *_: nullcontext()
+        yield SimpleNamespace(prepare=prepare, supervise=supervise), check
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
 def run_worker(channel, root, layout, config, cert, fence, home, history, closed):
     global PHASE
     PHASE = "netns"
+    outer_net = namespace_inode("net")
+    outer_mount = namespace_inode("mnt")
     if not protected_stock._isolated_network() or ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
         raise ValueError
+    require_inner_namespace("net", outer_net)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(8)
@@ -224,6 +293,7 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
     with claude._file_controls(root) as (view, guard):
         def prepare():
             native_workspace.enter_managed(store, PRINCIPAL, cover, wolt.name, wolt, cover=cover, **roles)
+            require_inner_namespace("mnt", outer_mount)
             policy.mount_controls(native_workspace.LinuxMount(), view, wolt, project,
                                   worker=(config.worker.uid, config.worker.gid))
             os.setgroups([])
@@ -239,7 +309,16 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
             refused(lambda: (wolt / "other-history").write_text("before"))
             refused(lambda: (project / ".mcp.json").write_text("before"))
             assert (project / "AGENTS.md").read_bytes() == b""
-            refused(lambda: os.execve("/usr/bin/true", ["true"], {}))
+            # The same executable must pass Landlock before notification is
+            # installed, so it cannot explain the later EPERM.
+            allowed = os.fork()
+            if allowed == 0:
+                try:
+                    version_exec(BINARY, environment)
+                finally:
+                    os._exit(1)
+            if os.waitpid(allowed, 0)[1] != 0:
+                raise ValueError("exec positive control failed")
             refused(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             with socket.socket() as direct:
                 refused(lambda: direct.connect(("127.0.0.1", 1 if port != 1 else 2)))
@@ -249,8 +328,10 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
                     assert reply.readline(128).startswith(b"HTTP/1.1 403 ")
 
         PHASE = "guarded-turn"
-        with claude.terminal(command, environment, prepare, timeout=15, exec_guard=guard,
-                             reap_descendants=lambda: protected_stock.reap(protected_stock.load_stock("lane"))) as master:
+        with (exec_witness(guard, BINARY, environment) as (witness, check_exec),
+              claude.terminal(command, environment, prepare, timeout=15, exec_guard=witness,
+                              reap_descendants=lambda: protected_stock.reap(protected_stock.load_stock("lane"))) as master):
+            check_exec()
             claude.observe(master, ANSWER.encode(), 60, threading.Event())
 
 
@@ -358,6 +439,7 @@ def probe(root):
                 if pid is not None:
                     os.kill(pid, signal.SIGKILL)
                     os.waitpid(pid, 0)
+    assert not os.listdir(cover)  # the private workspace bind never entered the outer mount namespace
     assert (project / "allowed.txt").read_text() == "after"
     assert closed.read_text() == (workspace / "other-history").read_text() == "closed"
     assert (project / ".mcp.json").read_text() == "shadow-canary"

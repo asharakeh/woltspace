@@ -50,3 +50,46 @@ def test_oauth_prototype_connect_is_exact(authority, allowed):
             client.shutdown(socket.SHUT_RDWR)
             thread.join(timeout=3)
         assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("kind", ["net", "mnt"])
+def test_oauth_prototype_checks_namespace_identity(kind):
+    probe = runpy.run_path(str(SCRIPT))
+    current = probe["namespace_inode"](kind)
+    with pytest.raises(ValueError, match="private namespace"):
+        probe["require_inner_namespace"](kind, current)
+    probe["require_inner_namespace"](kind, current + 1)
+
+
+def test_oauth_prototype_exec_witness_fails_without_notification():
+    import subprocess
+    import sys
+
+    code = """
+from contextlib import nullcontext
+import ctypes
+import runpy
+import sys
+
+from woltspace import claude_exec_guard, protected_claude, protected_stock
+
+probe, lane = (runpy.run_path(path) for path in sys.argv[1:])
+from types import SimpleNamespace
+
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+for enabled in (True, False):
+    context = claude_exec_guard.guard() if enabled else nullcontext(None)
+    with (context as guard,
+          probe['exec_witness'](guard, sys.executable, {}) as (witness, check),
+          protected_claude.terminal([sys.executable, '-I', '-c', 'input()'], {}, lambda: None,
+                                     exec_guard=witness,
+                                     reap_descendants=lambda: protected_stock.reap(SimpleNamespace(**lane)))):
+        try:
+            check()
+        except ValueError as error:
+            assert not enabled and str(error) == 'post-bootstrap exec notification missing'
+        else:
+            assert enabled
+"""
+    lane = SCRIPT.parent.parent / "ordinary-stock-fixture/lane.py"
+    subprocess.run([sys.executable, "-c", code, str(SCRIPT), str(lane)], check=True, timeout=20)

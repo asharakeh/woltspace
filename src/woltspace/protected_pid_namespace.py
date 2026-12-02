@@ -17,6 +17,17 @@ def _checked(function, *args):
         raise OSError(code, os.strerror(code))
 
 
+def _mount_supervisor_proc(mount):
+    from . import native_workspace
+
+    # The trusted supervisor must see descendants after they change UID.
+    # Worker preparation separately overmounts proc with its restricted view.
+    flags = native_workspace.RDONLY | native_workspace.NOSUID | native_workspace.NODEV | native_workspace.NOEXEC
+    mount(b"proc", b"/proc", flags, b"proc", b"hidepid=0")
+    if os.readlink("/proc/self") != "1":
+        raise ValueError("protected supervisor proc is outside its PID namespace")
+
+
 def _init(channel, command, environment, terminal, broker):
     from . import native_workspace
 
@@ -28,7 +39,7 @@ def _init(channel, command, environment, terminal, broker):
         raise RuntimeError("protected namespace init unavailable")
     mount = native_workspace.LinuxMount()
     mount.private_namespace()
-    native_workspace._mount_private_proc(mount.mount)
+    _mount_supervisor_proc(mount.mount)
     channel.sendall(b"R")
     if channel.recv(1) != b"G":
         return

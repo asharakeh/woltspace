@@ -33,7 +33,7 @@ FAILURE_PHASES = frozenset({
     "vfy-dev", "vfy-noent", "vfy-fstype", "vfy-source", "vfy-root", "vfy-devid", "vfy-canary",
     "seccomp", "file-controls", "claude-start", "claude-edit", "proxy", "teardown",
     "backing-readback", "pid-init", "pid-reap", "pid-exec-guard",
-    "mnt-root", "mnt-alias", "mnt-foreign", "mnt-caps",
+    "mnt-root", "mnt-alias", "mnt-foreign", "mnt-caps", "pid-crossuid",
 })
 FAILURE_ERRNOS = {
     code: errno.errorcode[code] for code in (
@@ -553,10 +553,38 @@ def require_mount_refusal(action):
     raise ValueError("fixture mount admission unexpectedly succeeded")
 
 
+def cross_uid_visibility():
+    worker = native_accounts.load()["worker"]
+    reader, writer = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(reader)
+        try:
+            os.setgroups([])
+            os.setgid(worker.gid)
+            os.setuid(worker.uid)
+            os.write(writer, b"R")
+            while True:
+                signal.pause()
+        finally:
+            os._exit(1)
+    os.close(writer)
+    try:
+        ready = select.select((reader,), (), (), 5)[0] and os.read(reader, 1) == b"R"
+        return bool(ready and child in protected_stock.load_stock("lane").tree(os.getpid()))
+    finally:
+        os.close(reader)
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+
+
 def pid_namespace_child():
     if os.getpid() != 1:
         raise ValueError("namespace init differs")
     if not mount_model_proof():
+        return 1
+    if not cross_uid_visibility():
+        os.write(1, b"U")
         return 1
     try:
         with claude_exec_guard.guard() as guard:
@@ -588,6 +616,9 @@ def prove_pid_namespace():
             if ready in MOUNT_PROOF_PHASES:
                 PHASE = MOUNT_PROOF_PHASES[ready]
                 raise ValueError("workspace mount model proof failed")
+            if ready == b"U":
+                PHASE = "pid-crossuid"
+                raise ValueError("supervisor cannot see worker UID")
             if ready == b"E":
                 PHASE = "pid-exec-guard"
                 raise ValueError("exec guard attribution mismatch")

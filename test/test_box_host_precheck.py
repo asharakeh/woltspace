@@ -63,6 +63,7 @@ def test_box_host_precheck_reports_blockers_without_disclosing_host_paths(tmp_pa
 
     script = tmp_path / "host-precheck.sh"
     script.write_text(SCRIPT.read_text().replace('"/usr/bin/docker"', json.dumps(str(docker))))
+    script.with_name("image-census.py").write_bytes(SCRIPT.with_name("image-census.py").read_bytes())
 
     def probe(threshold, claude_source):
         output = [
@@ -124,8 +125,6 @@ def test_box_host_precheck_reports_blockers_without_disclosing_host_paths(tmp_pa
     assert result.returncode == 2 | 4 | 16
     assert "image_ok=no" in lines
     assert not any(line.startswith("image_trust_ok=") for line in lines)
-
-    assert "image_ok=no" in lines
 
 
 def test_image_census_checks_synthetic_trust_chain_and_fixture_markers(tmp_path, monkeypatch):

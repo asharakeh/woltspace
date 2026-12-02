@@ -2,6 +2,7 @@
 import ast
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 
@@ -15,7 +16,7 @@ MARKERS = (
     "/opt/fixture",
     "/fixture",
 )
-SWITCHES = {"BOX_STARTUP_DIAGNOSTICS", "SPAWN_PROBE"}
+SWITCHES = {"BOX_STARTUP_DIAGNOSTICS", "SPAWN_PROBE", "WOLTSPACE_NATIVE_FIXTURE_DIAGNOSTICS"}
 ACLS = {"system.posix_acl_access", "system.posix_acl_default"}
 
 
@@ -48,11 +49,17 @@ def trusted_layout(root, package):
     for name in ("/usr/bin/python3", "/usr/bin/tini", "/usr/local/bin/woltspace", PYTHON,
                  TOOLS / "bin/python", TOOLS / "pyvenv.cfg", "/workspace/woltspace",
                  "/etc/profile.d/woltspace-path.sh", "/etc/tmux.conf",
-                 "/etc/woltspace/isolation.json", "/etc/claude-code/managed-settings.json",
+                 "/etc/woltspace/isolation.json", "/etc/woltspace/isolation-mode",
+                 "/etc/woltspace/accounts.json", "/etc/claude-code/managed-settings.json",
                  "/usr/local/share/woltspace/protected-box", "/opt/claude/claude"):
         trusted(root / Path(name).relative_to("/"), checked)
-    trusted(package / "protected_launcher.py", checked)
-    for tree in (root / TOOLS.relative_to("/"), (root / TOOLS.relative_to("/") / "bin/python").resolve().parent.parent):
+    for module in ("native_service", "broker_startup", "protected_launcher", "protected_stock", "protected_claude"):
+        trusted(package / f"{module}.py", checked)
+    venv = root / TOOLS.relative_to("/")
+    libraries = {path.resolve(strict=True) for name in ("lib", "lib64", "usr/lib", "usr/local/lib")
+                 if os.path.lexists(path := root / name)}
+    for tree in {venv, (venv / "bin/python").resolve().parent.parent, *libraries}:
+        trusted(tree, checked)
         for directory, dirs, files in os.walk(tree, onerror=walk_error):
             for name in (*dirs, *files):
                 trusted(Path(directory) / name, checked)
@@ -63,6 +70,10 @@ def trusted_layout(root, package):
 def fixture_status(root, package):
     markers_clear = not any(os.path.lexists(root / name[1:]) for name in MARKERS)
     switches_clear = not SWITCHES.intersection(os.environ)
+    assignment = re.compile(r"(?m)^\s*(?:export\s+)?(?:" + "|".join(sorted(SWITCHES)) + r")\s*=")
+    for path in (root / "etc/profile", *(root / "etc/profile.d").glob("*.sh")):
+        if path.is_file() and assignment.search(path.read_text()):
+            switches_clear = False
     for path in package.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_bytes())):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in SWITCHES:

@@ -6,6 +6,8 @@ from threading import Thread
 
 import pytest
 
+from woltspace import protected_network
+
 
 SCRIPT = Path(__file__).parent / "box-migration-fixture/claude-oauth-probe.py"
 
@@ -15,16 +17,21 @@ SCRIPT = Path(__file__).parent / "box-migration-fixture/claude-oauth-probe.py"
     ("api.anthropic.com:8443", False),
     ("api.anthropic.com.invalid:443", False),
     ("127.0.0.1:443", False),
+    ("auth.openai.com:443", False),
 ])
 def test_oauth_prototype_connect_is_exact(authority, allowed):
-    probe = runpy.run_path(str(SCRIPT))
     client, proxy = socket.socketpair()
     with socket.socket() as fake, client, proxy:
         fake.bind(("127.0.0.1", 0))
         fake.listen(1)
         fake.settimeout(2)
         client.settimeout(2)
-        thread = Thread(target=probe["relay_connection"], args=(proxy, fake.getsockname()))
+        def dial(host):
+            assert host == "api.anthropic.com"
+            return socket.create_connection(fake.getsockname(), timeout=2)
+
+        thread = Thread(target=protected_network.tunnel,
+                        args=(proxy, protected_network.PROVIDER_HOSTS["claude"], dial))
         thread.start()
         try:
             client.sendall(f"CONNECT {authority} HTTP/1.1\r\n\r\n".encode())

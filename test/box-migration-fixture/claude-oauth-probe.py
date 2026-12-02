@@ -2,7 +2,6 @@
 import ctypes
 from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import array
 import errno
 import json
 import os
@@ -17,7 +16,7 @@ import time
 from types import SimpleNamespace
 
 from woltspace import native_workspace, protected_claude as claude, protected_claude_policy as policy
-from woltspace import protected_stock, native_accounts
+from woltspace import protected_stock, native_accounts, protected_fence, protected_network
 
 BINARY = Path("/opt/claude/claude")
 SCRATCH_PARENT = Path("/var/lib")  # the managed cover must be outside protected runtime trees
@@ -38,63 +37,6 @@ def refused(action, errors=(errno.EACCES, errno.EPERM, errno.EROFS)):
         raise
     raise ValueError("expected kernel refusal")
 
-
-def connect_header(client):
-    """Read exactly the bounded CONNECT header. TLS bytes stay in the socket."""
-    data = bytearray()
-    while len(data) < 8192 and not data.endswith(b"\r\n\r\n"):
-        byte = client.recv(1)
-        if not byte:
-            raise ValueError("incomplete tunnel request")
-        data.extend(byte)
-    if not data.endswith(b"\r\n\r\n"):
-        raise ValueError("oversized tunnel request")
-    lines = data[:-4].split(b"\r\n")
-    return lines[0] in (
-        f"CONNECT {HOST}:443 HTTP/1.1".encode(),
-        f"CONNECT {HOST}:443 HTTP/1.0".encode(),
-    )
-
-
-def tunnel(client, upstream):
-    """The only upstream is the fake TLS address. No DNS resolution is possible."""
-    with client:
-        client.settimeout(5)
-        if not connect_header(client):
-            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            return
-        with socket.create_connection(upstream, timeout=5) as peer:
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            while True:
-                ready, _, _ = select.select((client, peer), (), (), 30)
-                if not ready:
-                    raise TimeoutError
-                for source in ready:
-                    payload = source.recv(65536)
-                    if not payload:
-                        return
-                    (peer if source is client else client).sendall(payload)
-
-
-def relay(listener, address, stopped):
-    listener.settimeout(.2)
-    while not stopped.is_set():
-        try:
-            client, _ = listener.accept()
-        except TimeoutError:
-            continue
-        except OSError:
-            return
-        # The fixture sends one turn. Each connection is bounded by the
-        # relay timeout and the enclosing disposable process lifetime.
-        threading.Thread(target=relay_connection, args=(client, address), daemon=True).start()
-
-
-def relay_connection(client, address):
-    try:
-        tunnel(client, address)
-    except (OSError, ValueError):
-        return
 
 
 class Messages(BaseHTTPRequestHandler):
@@ -189,19 +131,6 @@ class Upstream(HTTPServer):
         )
 
 
-def receive_listener(channel):
-    integers = array.array("i")
-    data, ancillary, flags, _ = channel.recvmsg(8, socket.CMSG_SPACE(integers.itemsize), socket.MSG_CMSG_CLOEXEC)
-    for level, kind, raw in ancillary:
-        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-            integers.frombytes(raw)
-    if data != b"listen" or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(integers) != 1:
-        for fd in integers:
-            os.close(fd)
-        raise ValueError("listener handshake refused")
-    return socket.socket(fileno=integers[0])
-
-
 def namespace_inode(kind):
     return os.stat(f"/proc/self/ns/{kind}").st_ino
 
@@ -272,14 +201,10 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
     PHASE = "netns"
     outer_net = namespace_inode("net")
     outer_mount = namespace_inode("mnt")
-    if not protected_stock._isolated_network() or ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
         raise ValueError
+    port = protected_network.offer_listener(channel)
     require_inner_namespace("net", outer_net)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(8)
-        port = listener.getsockname()[1]
-        channel.sendmsg([b"listen"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [listener.fileno()]))])
     channel.close()
     store, cover, wolt, project = layout
     roles = {"service_uid": config.service.uid, "service_gid": config.service.gid,
@@ -359,7 +284,7 @@ def credentials(home, cert, worker, project):
 def probe(root):
     global PHASE
     config = SimpleNamespace(**native_accounts.load())
-    fence = protected_stock.load_stock("fence").fence
+    fence = protected_fence.fence
     store, cover, home = (root / name for name in ("store", "view", "home"))
     for path, mode in ((store, 0o700), (cover, 0o755), (home, 0o700)):
         path.mkdir(mode)
@@ -395,7 +320,6 @@ def probe(root):
         ("Read", closed, True), ("Edit", closed, True), ("Read", scoped / "escape", True),
         ("Read", wolt / "other-history", True), ("Edit", scoped / ".mcp.json", True),
     )
-    stopped = threading.Event()
     with Upstream(tls, calls) as upstream:
         parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
         with parent, child:
@@ -414,11 +338,14 @@ def probe(root):
             parent.settimeout(10)
             try:
                 PHASE = "proxy"
-                with receive_listener(parent) as listener:
+                def fake_upstream(host):
+                    if host != HOST:
+                        raise ValueError("unexpected fixture provider")
+                    return socket.create_connection(upstream.server_address, timeout=5)
+
+                with protected_network.launch_proxy(parent, "claude", dial=fake_upstream):
                     serving = threading.Thread(target=upstream.serve_forever, daemon=True)
-                    forwarding = threading.Thread(target=relay, args=(listener, upstream.server_address, stopped), daemon=True)
                     serving.start()
-                    forwarding.start()
                     try:
                         deadline = time.monotonic() + 85
                         while time.monotonic() < deadline:
@@ -432,10 +359,8 @@ def probe(root):
                         else:
                             raise TimeoutError
                     finally:
-                        stopped.set()
                         upstream.shutdown()
                         serving.join(timeout=2)
-                        forwarding.join(timeout=2)
             finally:
                 if pid is not None:
                     os.kill(pid, signal.SIGKILL)

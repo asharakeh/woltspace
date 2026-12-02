@@ -1,7 +1,6 @@
 """Root supervisor for the installed, credential-free stock fixture."""
 from contextlib import nullcontext
 import ctypes
-import fcntl
 from http.server import HTTPServer
 import json
 import mmap
@@ -12,7 +11,6 @@ import select
 import signal
 import socket
 import stat
-import struct
 import sys
 import threading
 import time
@@ -21,35 +19,9 @@ from types import SimpleNamespace
 
 from . import dummy_broker, native_workspace, protected_launcher as launcher
 from .broker_startup import protected
+from .protected_network import interfaces as _interfaces, isolated_network as _isolated_network
 
 NOTICE_WORDS = ("ok", "denied", "unavailable", "unknown")  # anything else the helper sees is "refused"
-NEWNET = 0x40000000
-GET_FLAGS, SET_FLAGS = 0x8913, 0x8914
-IFF_UP, IFF_LOOPBACK = 1, 8
-IFREQ = struct.Struct("16sh22x")  # Linux x86_64 interface name, flags and remaining union space
-
-
-def _interfaces():
-    devices = Path("/proc/net/dev").read_text().splitlines()[2:]
-    return [line.partition(":")[0].strip() for line in devices]
-
-
-def _isolated_network():
-    """Create an anonymous namespace before any fixture thread or TCP listener starts."""
-    inherited = os.readlink("/proc/self/ns/net")
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.unshare(ctypes.c_int(NEWNET)) or os.readlink("/proc/self/ns/net") == inherited:
-        return False
-    if _interfaces() != ["lo"]:
-        return False
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
-        device = IFREQ.pack(b"lo", 0)
-        _, flags = IFREQ.unpack(fcntl.ioctl(control, GET_FLAGS, device))
-        if not flags & IFF_LOOPBACK:
-            return False
-        fcntl.ioctl(control, SET_FLAGS, IFREQ.pack(b"lo", flags | IFF_UP))
-        _, current = IFREQ.unpack(fcntl.ioctl(control, GET_FLAGS, device))
-    return (current & (IFF_UP | IFF_LOOPBACK)) == (IFF_UP | IFF_LOOPBACK) and _interfaces() == ["lo"]
 
 
 class Channel:

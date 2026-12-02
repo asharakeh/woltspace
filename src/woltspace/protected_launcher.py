@@ -23,7 +23,7 @@ import tty
 
 from . import dummy_broker, protected_chat, protected_pane, protected_pid_namespace
 from .protected_project_roots import PROJECT_ID, ProjectMountRefused, ProjectRoots
-from .protected_project_view import VIEW_FD, ProjectViews
+from .protected_project_view import VIEW_FD, VIEW_PATH, ProjectViews
 
 PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
@@ -299,8 +299,10 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None, roots=None
                 mount_fd = None
                 try:
                     if views is not None:
-                        mount_fd = views.acquire(reservation)
+                        view = views.acquire(reservation)
+                        mount_fd = view.descriptor
                         environment[VIEW_FD] = str(mount_fd)
+                        environment[VIEW_PATH] = str(view.path)
                     child = protected_pid_namespace.launch(command, environment, conn.fileno(), fd, mount_fd=mount_fd)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     if mount_fd is not None:

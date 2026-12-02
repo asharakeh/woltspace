@@ -207,7 +207,10 @@ def test_claude_serve_enables_only_bash_under_stock_profile(tmp_path, monkeypatc
     fences = []
 
     def fence(home, port, reads, *, folders, writable):
-        fences.append((folders, writable))
+        project = writable[-1]
+        assert project == folders[-1] and project.parent == Path("/proc/self/fd")
+        fences.append(((folders[0], project.resolve(strict=True)),
+                       (writable[0], project.resolve(strict=True))))
 
     loaded = []
     modules = {"fence": SimpleNamespace(fence=fence), "lane": SimpleNamespace(), "claude_endpoint": endpoint_fixture}

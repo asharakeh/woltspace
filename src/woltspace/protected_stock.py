@@ -294,9 +294,11 @@ enabled = false
                                 service_uid=host.service.uid, service_gid=host.service.gid,
                                 worker_uid=worker_uid, worker_gid=worker_gid, cover=host.cover, shared=communal,
                             )
+                            if diagnose:
+                                progress[0] = 2
                             attach_project_view(workdir)
                         if diagnose:
-                            progress[0] = 2
+                            progress[0] = 3
                         os.setgroups([])
                         os.setgid(worker_gid)
                         os.setuid(worker_uid)
@@ -317,7 +319,7 @@ enabled = false
                             outgoing.write(incoming.read())
                         os.closerange(3, os.sysconf("SC_OPEN_MAX"))
                         if diagnose:
-                            progress[0] = 3
+                            progress[0] = 4
                         # Codex's own sandbox cannot start under this fence, so it is the only tool sandbox.
                         reads = (launcher.STOCK, action / "reply")
                         writes = (action / "request",)
@@ -330,7 +332,7 @@ enabled = false
                                             folders=(native_workspace.SHARED_VIEW,), writable=writable)
                         binary = str(launcher.STOCK / "codex")
                         if diagnose:
-                            progress[0] = 4
+                            progress[0] = 5
                         os.execve(binary, [binary, "app-server", "--listen", "stdio://"], env)
                     finally:
                         os._exit(127)

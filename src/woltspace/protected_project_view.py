@@ -1,5 +1,6 @@
 """Launcher-owned mount sharing for protected Box project roots."""
 
+from contextlib import ExitStack
 import ctypes
 import errno
 import os
@@ -8,10 +9,11 @@ import select
 import subprocess
 import tempfile
 
-from .protected_project_roots import DIRECTORY_FLAGS, PROJECT_ID, ProjectBusy, enter_project
+from .protected_project_roots import DIRECTORY_FLAGS, PROJECT_ID, ProjectBusy, _identity, _open_project, enter_project
 
 DAEMON = Path("/usr/local/lib/woltspace-project-view/project-view")
 VIEW_FD = "WOLTSPACE_PROJECT_VIEW_FD"
+VIEW_PATH = "WOLTSPACE_PROJECT_VIEW_PATH"
 
 
 class ProjectView:
@@ -70,7 +72,7 @@ class ProjectViews:
         elif view.child.poll() is not None:
             raise ProjectBusy("disconnected project view is still held; retry")
         view.references += 1
-        return view.descriptor
+        return view
 
     def release(self, reservation):
         view = self._views[reservation.identity]
@@ -85,16 +87,27 @@ def attach_project_view(path):
     from . import native_workspace
 
     value = os.environ.pop(VIEW_FD, None)
-    if value is None:
+    source = os.environ.pop(VIEW_PATH, None)
+    if value is None and source is None:
         return False
+    if value is None:
+        raise ValueError("filtered project view descriptor missing")
     descriptor = int(value)
     try:
-        with enter_project(path, trusted=True) as mountpoint:
+        if source is None:
+            raise ValueError("filtered project view path missing")
+        identity = _identity(descriptor)
+        # MS_BIND requires a source in the caller's mount namespace. The
+        # inherited fd still refers to the launcher's mount, so it only witnesses
+        # the inode of the clone we open by its supervisor-owned path.
+        with ExitStack() as handles, enter_project(path, trusted=True) as mountpoint:
+            local = _open_project(Path(source), handles)
+            if _identity(local) != identity:
+                raise ValueError("filtered project view identity differs")
             native_workspace.LinuxMount().mount(
-                os.fsencode(f"/proc/self/fd/{descriptor}"), os.fsencode(mountpoint), native_workspace.BIND,
+                os.fsencode(f"/proc/self/fd/{local}"), os.fsencode(mountpoint), native_workspace.BIND,
             )
-        info = os.fstat(descriptor)
-        os.environ[PROJECT_ID] = f"{info.st_dev}:{info.st_ino}"
+        os.environ[PROJECT_ID] = "%d:%d" % identity
         return True
     finally:
         os.close(descriptor)

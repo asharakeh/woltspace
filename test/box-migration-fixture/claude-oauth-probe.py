@@ -224,13 +224,14 @@ def exec_witness(guard, binary, environment):
             os.close(fd)
 
 
-def refuse_swapped_project(project, view_fd):
+def refuse_swapped_project(project, view_fd, view_path):
     held = project.with_name("held-project")
     project.rename(held)
     try:
         project.mkdir()
         try:
             os.environ[project_view.VIEW_FD] = str(os.dup(view_fd))
+            os.environ[project_view.VIEW_PATH] = str(view_path)
             try:
                 project_view.attach_project_view(project)
             except ValueError as error:
@@ -274,7 +275,7 @@ def verify_project_files(project):
     assert (project / "created-link").read_text() == "after"
 
 
-def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing_identity, view_fd):
+def run_worker(channel, root, layout, config, cert, fence, home, history, closed, backing_identity, view_fd, view_path):
     global PHASE
     PHASE = "ns-check"
     outer_net = namespace_inode("net")
@@ -304,9 +305,10 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
             require_inner_namespace("mnt", outer_mount)
             os.environ[projects.PROJECT_ID] = "%d:%d" % backing_identity
             PHASE = "view-swap"
-            refuse_swapped_project(project, view_fd)
+            refuse_swapped_project(project, view_fd, view_path)
             PHASE = "view-attach"
             os.environ[project_view.VIEW_FD] = str(view_fd)
+            os.environ[project_view.VIEW_PATH] = str(view_path)
             assert project_view.attach_project_view(project)
             assert project.stat().st_dev != backing_identity[0]
             PHASE = "control-mount"
@@ -440,7 +442,7 @@ def probe(root):
         mounted = project_view.ProjectView(reservation, config.worker, policy.CONTROL_DIRS | policy.CONTROL_FILES)
         try:
             run_oauth_turn(tls, calls, root, (store, cover, wolt, scoped), config, cert, fence,
-                           home, wolt / "history", closed, reservation.identity, mounted.descriptor)
+                           home, wolt / "history", closed, reservation.identity, mounted.descriptor, mounted.path)
             PHASE = "view-dead"
             mounted.child.kill()
             mounted.child.wait(5)
@@ -461,7 +463,7 @@ def probe(root):
     assert (project / ".mcp.json").read_text() == "shadow-canary"
 
 
-def run_oauth_turn(tls, calls, root, layout, config, cert, fence, home, history, closed, backing_identity, descriptor):
+def run_oauth_turn(tls, calls, root, layout, config, cert, fence, home, history, closed, backing_identity, descriptor, view_path):
     global PHASE
     with Upstream(tls, calls) as upstream:
         parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
@@ -472,7 +474,7 @@ def run_oauth_turn(tls, calls, root, layout, config, cert, fence, home, history,
                     parent.close()
                     upstream.server_close()
                     run_worker(child, root, layout, config, cert, fence, home, history,
-                               closed, backing_identity, descriptor)
+                               closed, backing_identity, descriptor, view_path)
                 except BaseException as error:
                     print(failure_annotation(PHASE, error), flush=True)
                     os._exit(1)

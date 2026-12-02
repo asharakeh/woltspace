@@ -22,7 +22,7 @@ COMMAND_DIAGNOSTICS = {}
 BOX_STARTUP_DIAGNOSTICS = False
 STARTUP_PHASES = {
     "supervisor": ("network", "history", "admission", "forked"),
-    "child": ("mount-proc", "identity-config", "fence", "exec"),
+    "child": ("mount-proc", "view-attach", "identity-config", "fence", "exec"),
     "rpc": ("initialize", "resume", "start", "ready"),
 }
 # Closed lists read from pinned sources; only these names are ever recorded, never tool text.

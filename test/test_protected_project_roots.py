@@ -90,3 +90,21 @@ def test_unresolved_raw_reservation_refuses_even_raw_retry(tmp_path):
     finally:
         roots.release(reservation)
     roots.release(roots.reserve(tmp_path, filtered=False))
+
+
+
+def test_parent_admission_uses_current_ancestry_of_moved_reservation(tmp_path):
+    old_parent, new_parent = (tmp_path / name for name in ("old", "new"))
+    child = old_parent / "project"
+    child.mkdir(parents=True)
+    new_parent.mkdir()
+    roots = ProjectRoots()
+    reservation = roots.reserve(child, filtered=False)
+    try:
+        child.rename(new_parent / child.name)
+        with pytest.raises(ProjectBusy, match="retry"):
+            roots.reserve(new_parent, filtered=True)
+        roots.release(roots.reserve(old_parent, filtered=True))
+    finally:
+        roots.release(reservation)
+    roots.release(roots.reserve(new_parent, filtered=True))

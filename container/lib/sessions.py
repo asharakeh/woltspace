@@ -2834,6 +2834,8 @@ def _stock_stop_evidence(name, attempt, epoch, *, not_opened=False, cancelled=Fa
             deadline = time.monotonic() + 8
             while (remaining := deadline - time.monotonic()) > 0:
                 status = protected_launcher.reap_status(name, attempt, min(1, remaining), epoch)
+                if status == "mount-model-refused":
+                    return "no-owned-launch"
                 if status in ("reaped", "no-owned-launch"):
                     return status
                 if status == "unrecorded" and (not_opened or cancelled):

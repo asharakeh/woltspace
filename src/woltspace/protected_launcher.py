@@ -22,7 +22,7 @@ import time
 import tty
 
 from . import dummy_broker, protected_chat, protected_pane, protected_pid_namespace
-from .protected_project_roots import PROJECT_ID, ProjectRoots
+from .protected_project_roots import PROJECT_ID, ProjectMountRefused, ProjectRoots
 
 PATH = Path("/run/woltspace-launch.sock")
 ENGINE_STATE = Path("/run/woltspace-engine")
@@ -217,7 +217,8 @@ def _receipt(session, attempt, timeout):
                 reply = json.loads(stream.readline(128), object_pairs_hook=dummy_broker._unique)
             if (isinstance(reply, dict) and reply.keys() == {"result", "epoch"}
                     and isinstance(reply["epoch"], str) and re.fullmatch(r"[0-9a-f]{32}", reply["epoch"])
-                    and reply["result"] in ("pending", "reap-pending", "reaped", "no-owned-launch", "unrecorded", "unavailable")):
+                    and reply["result"] in ("pending", "reap-pending", "reaped", "no-owned-launch", "mount-model-refused",
+                                          "unrecorded", "unavailable")):
                 return reply
     except (OSError, ValueError, RecursionError):
         pass
@@ -289,6 +290,8 @@ def spawn(conn, node_uid, selector=None, stock=False, *, native=None, roots=None
                 backing = native.workspaces / principal / "w" / workdir.relative_to(logical / managed[0])
                 try:
                     reservation = roots.reserve(backing, filtered=False)
+                except ProjectMountRefused:
+                    raise
                 except (OSError, ValueError):
                     raise NoOwnedLaunch("protected launch refused") from None
                 environment[PROJECT_ID] = "%d:%d" % reservation.identity
@@ -332,7 +335,7 @@ def serve(*, native=None):
     if managed_launch and not stock:
         raise ValueError("protected launch refused")
     children, receipts = {}, OrderedDict()
-    roots = ProjectRoots() if native is not None and native.box else None
+    roots = ProjectRoots(native.workspaces) if native is not None and native.box else None
     epoch = secrets.token_hex(16)
 
     def remember(key, result):
@@ -388,6 +391,9 @@ def serve(*, native=None):
                                     children[key] = spawn(conn, node_uid, selector, stock)
                                 else:
                                     children[key] = spawn(conn, node_uid, selector, stock, native=native, roots=roots)
+                            except ProjectMountRefused:
+                                remember(key, "mount-model-refused")
+                                continue
                             except NoOwnedLaunch:
                                 remember(key, "no-owned-launch")
                                 continue

@@ -1,6 +1,6 @@
 """Disposable Box-only test of the pinned Claude with synthetic OAuth and opaque TLS."""
 import ctypes
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import errno
 import json
@@ -18,7 +18,7 @@ import time
 from types import SimpleNamespace
 
 from woltspace import claude_exec_guard, native_workspace, protected_claude as claude, protected_claude_policy as policy
-from woltspace import protected_stock, native_accounts, protected_fence, protected_network, protected_pid_namespace
+from woltspace import protected_stock, native_accounts, protected_fence, protected_network, protected_pid_namespace, protected_project_roots as projects
 
 BINARY = Path("/opt/claude/claude")
 SCRATCH_PARENT = Path("/var/lib")  # the managed cover must be outside protected runtime trees
@@ -33,6 +33,7 @@ FAILURE_PHASES = frozenset({
     "vfy-dev", "vfy-noent", "vfy-fstype", "vfy-source", "vfy-root", "vfy-devid", "vfy-canary",
     "seccomp", "file-controls", "claude-start", "claude-edit", "proxy", "teardown",
     "backing-readback", "pid-init", "pid-reap", "pid-exec-guard",
+    "mnt-root", "mnt-alias", "mnt-foreign", "mnt-caps",
 })
 FAILURE_ERRNOS = {
     code: errno.errorcode[code] for code in (
@@ -482,9 +483,81 @@ def probe(root):
     assert (project / ".mcp.json").read_text() == "shadow-canary"
 
 
+MOUNT_PROOF_PHASES = {
+    b"T": "mnt-root", b"A": "mnt-alias", b"F": "mnt-foreign", b"C": "mnt-caps",
+}
+
+
+def mount_model_proof():
+    code = b"T"
+    try:
+        kernel = native_workspace.LinuxMount()
+
+        def unmount(path):
+            if kernel.libc.umount2(os.fsencode(path), 0):
+                raise ValueError("fixture mount teardown failed")
+
+        with tempfile.TemporaryDirectory(dir=SCRATCH_PARENT) as scratch, ExitStack() as cleanup:
+            workspace, alias = (Path(scratch) / name for name in ("workspace", "alias"))
+            workspace.mkdir()
+            alias.mkdir()
+            kernel.mount(b"tmpfs", os.fsencode(workspace), 0, b"tmpfs", b"size=1m")
+            cleanup.callback(unmount, workspace)
+            project, foreign = (workspace / name for name in ("project", "foreign"))
+            project.mkdir()
+            foreign.mkdir()
+            with ExitStack() as pins:
+                mount, root, _ = projects._mount_anchor(workspace, pins)
+                anchor = projects._open_project(project, pins)
+                if projects._live_ancestry(anchor, mount, root) != {root, projects._identity(anchor)}:
+                    raise ValueError("workspace mount root not reached")
+
+            roots = projects.ProjectRoots(workspace)
+            code = b"A"
+            kernel.mount(os.fsencode(project), os.fsencode(alias), native_workspace.BIND)
+            try:
+                require_mount_refusal(lambda: roots.release(roots.reserve(project, filtered=True)))
+            finally:
+                unmount(alias)
+
+            code = b"F"
+            kernel.mount(b"tmpfs", os.fsencode(foreign), 0, b"tmpfs", b"size=1m")
+            cleanup.callback(unmount, foreign)
+            require_mount_refusal(lambda: roots.release(roots.reserve(foreign, filtered=True)))
+
+        code = b"C"
+        worker = native_accounts.load()["worker"]
+        child = os.fork()
+        if child == 0:
+            try:
+                os.setgroups([])
+                os.setgid(worker.gid)
+                os.setuid(worker.uid)
+                projects.require_no_mount_capability()
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        if os.waitpid(child, 0)[1]:
+            raise ValueError("worker mount capability check failed")
+    except Exception:
+        os.write(1, code)
+        return False
+    return True
+
+
+def require_mount_refusal(action):
+    try:
+        action()
+    except projects.ProjectMountRefused:
+        return
+    raise ValueError("fixture mount admission unexpectedly succeeded")
+
+
 def pid_namespace_child():
     if os.getpid() != 1:
         raise ValueError("namespace init differs")
+    if not mount_model_proof():
+        return 1
     try:
         with claude_exec_guard.guard() as guard:
             with exec_witness(guard, BINARY, os.environ) as (witness, check_exec):
@@ -512,6 +585,9 @@ def prove_pid_namespace():
         terminal.close()
         try:
             ready = parent.recv(1)
+            if ready in MOUNT_PROOF_PHASES:
+                PHASE = MOUNT_PROOF_PHASES[ready]
+                raise ValueError("workspace mount model proof failed")
             if ready == b"E":
                 PHASE = "pid-exec-guard"
                 raise ValueError("exec guard attribution mismatch")

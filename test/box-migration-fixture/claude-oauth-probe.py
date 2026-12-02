@@ -249,7 +249,7 @@ def run_worker(channel, root, layout, config, cert, fence, home, history, closed
             with socket.socket() as direct:
                 refused(lambda: direct.connect(("127.0.0.1", 1 if port != 1 else 2)))
             with socket.create_connection(("127.0.0.1", port), timeout=5) as proxy:
-                proxy.sendall(b"CONNECT denied.invalid:443 HTTP/1.1\r\n\r\n")
+                proxy.sendall(b"CONNECT denied.invalid:443 HTTP/1.1\r\nHost: denied.invalid:443\r\n\r\n")
                 with proxy.makefile("rb") as reply:
                     assert reply.readline(128).startswith(b"HTTP/1.1 403 ")
 

@@ -34,7 +34,7 @@ def test_oauth_prototype_connect_is_exact(authority, allowed):
                         args=(proxy, protected_network.PROVIDER_HOSTS["claude"], dial))
         thread.start()
         try:
-            client.sendall(f"CONNECT {authority} HTTP/1.1\r\n\r\n".encode())
+            client.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
             with client.makefile("rb") as reply:
                 status = reply.readline().split()[1]
                 assert status == (b"200" if allowed else b"403")

@@ -7,6 +7,7 @@ import fcntl
 import ipaddress
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -16,16 +17,20 @@ import time
 from types import MappingProxyType
 
 
-# Only first-party subscription model and authentication endpoints. The
-# owner-facing browser sign-in runs outside this worker network.
+# Browser-only sign-in endpoints are outside this worker network.
 PROVIDER_HOSTS = MappingProxyType({
-    "claude": frozenset({"api.anthropic.com", "claude.ai"}),
+    # Claude Code "Network access requirements": API, account auth, exchange and refresh.
+    "claude": frozenset({"api.anthropic.com", "claude.ai", "platform.claude.com"}),
+    # Codex "Authentication" and the pinned login issuer and ChatGPT backend defaults.
     "codex": frozenset({"chatgpt.com", "auth.openai.com"}),
 })
 HEADER_LIMIT = 8192
 HEADER_SECONDS = 5
 STREAM_IDLE_SECONDS = 120
 MAX_TUNNELS = 8
+SET_PARENT_DEATH_SIGNAL = 1
+HEADER_NAME = re.compile(rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+")
+HEADER_VALUE = re.compile(rb"[\t\x20-\x7e]*")
 
 
 NEWNET = 0x40000000
@@ -115,11 +120,19 @@ def authority(client, allowed):
     if not data.endswith(b"\r\n\r\n"):
         return None
     request, *headers = data[:-4].split(b"\r\n")
-    if any(b":" not in header or header.split(b":", 1)[0].lower() in
-           (b"content-length", b"transfer-encoding") for header in headers):
-        return None
+    host_fields = []
+    for header in headers:
+        name, colon, value = header.partition(b":")
+        if not colon or not HEADER_NAME.fullmatch(name) or not HEADER_VALUE.fullmatch(value):
+            return None
+        name = name.lower()
+        if name in (b"content-length", b"transfer-encoding"):
+            return None
+        if name == b"host":
+            host_fields.append(value.strip(b" \t"))
     for host in allowed:
-        if request in (f"CONNECT {host}:443 HTTP/1.0".encode(), f"CONNECT {host}:443 HTTP/1.1".encode()):
+        authority = f"{host}:443".encode()
+        if request == b"CONNECT " + authority + b" HTTP/1.1" and host_fields == [authority]:
             return host
     return None
 
@@ -194,10 +207,15 @@ def launch_proxy(channel, harness, *, dial=dial_public):
     """Own the proxy process for one launch. Call before starting supervisor threads."""
     allowed = PROVIDER_HOSTS[harness]
     channel.settimeout(10)
+    owner = os.getpid()
     with receive_listener(channel) as listener:
         pid = os.fork()
         if pid == 0:
             try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                if (libc.prctl(SET_PARENT_DEATH_SIGNAL, signal.SIGKILL, 0, 0, 0)
+                        or os.getppid() != owner):
+                    os._exit(1)
                 fd = listener.fileno()
                 os.closerange(3, fd)
                 os.closerange(fd + 1, os.sysconf("SC_OPEN_MAX"))

@@ -7,7 +7,7 @@ import inbox
 import pytest
 import team_roster
 import wolt_archive
-from inbox_support import rows, wolt
+from inbox_support import rows, wolt  # ty: ignore[import-not-found]
 from starlette.testclient import TestClient
 
 from server import app as lodge

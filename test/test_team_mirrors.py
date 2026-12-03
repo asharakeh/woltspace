@@ -10,7 +10,7 @@ import pytest
 import team_mirrors
 import team_room
 import team_roster
-from inbox_support import reader, wolt
+from inbox_support import reader, wolt  # ty: ignore[import-not-found]
 
 from woltspace import backup
 

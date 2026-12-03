@@ -74,7 +74,7 @@ def test_send_only_to_active_members_and_replay_original_count(fixture):
     with lodge_db.write(root) as conn:
         conn.execute("UPDATE inbox_messages SET acked_at = 0 WHERE seq = 1")
     roster.delete(team)
-    assert post(ROUTE, json=payload).json() == {"queued": 2}
+    assert post(ROUTE, json=payload).json() == sent("finch", "lark")
     assert post(ROUTE, json={**payload, "text": "New text"}).status_code == 409
     assert wakes.call_count == 2
     assert rows(root, "SELECT count(*) FROM inbox_messages") == [(2,)]
@@ -89,7 +89,9 @@ def test_ordinary_terminal_keys_cannot_impersonate_team_receipts(fixture, monkey
     single = post("/wolts/lark/message", json={"key": key, "text": payload["text"], "from_wolt": "terminal"})
     assert single.status_code == 200
     assert post(ROUTE, json=payload).json() == sent("finch", "lark", "tern")
-    assert rows(root, "SELECT sender, sender_name FROM inbox_messages WHERE key=? ORDER BY seq", key) == [
+    # The team's own key goes on with the send's outcome; the terminal's stays as it was sent.
+    assert rows(root, "SELECT sender, sender_name FROM inbox_messages WHERE key=? OR key LIKE ?"
+                " ORDER BY seq", key, key + ":%") == [
         ("provider:terminal", "terminal"), (inbox.provider_key("terminal", "team"), "Lodge Teams page"),
     ]
     # The same server-written header from an ordinary terminal send keeps its own identity.
@@ -101,7 +103,7 @@ def test_ordinary_terminal_keys_cannot_impersonate_team_receipts(fixture, monkey
 
 
 def sent(*names):
-    """A first send's answer: every member by name (in mailbox order), each queued."""
+    """A send's answer, first or replayed: every member by name (in mailbox order), each queued."""
     return {"queued": len(names), "members": [{"wolt": name, "queued": True} for name in names]}
 
 
@@ -144,21 +146,26 @@ def test_legacy_team_mail_shows_label_and_retries_without_another_send(fixture):
 
 
 def test_a_member_that_cannot_take_it_is_named_and_the_others_still_get_it(fixture, monkeypatch):
-    root, _, _, post, payload, wakes = fixture
+    root, roster, _, post, payload, wakes = fixture
     # Room for two more messages in the whole lodge: the third member is refused, by name.
     monkeypatch.setattr(inbox, "LIMITS", inbox.Limits(**{**vars(inbox.LIMITS), "pending": 2}))
     response = post(ROUTE, json=payload)
     assert response.status_code == 200
-    assert response.json() == {"queued": 2, "members": [
+    answer = {"queued": 2, "members": [
         {"wolt": "finch", "queued": True}, {"wolt": "lark", "queued": True},
         {"wolt": "tern", "queued": False, "reason": "pending"}]}
+    assert response.json() == answer
     assert {call.args[1].to for call in wakes.call_args_list} == {"lark", "finch"}
     # Only the real batch is on record, its key carrying the number really queued:
-    # nothing of the trial pass survives, and a retry replays that number.
+    # nothing of the trial pass survives, and a lost answer comes back whole on a
+    # retry, even once the limits and the roster have changed since.
     keys = [key for (key,) in rows(root, "SELECT key FROM inbox_messages ORDER BY seq")]
     assert [key.split(":")[3] for key in keys] == ["2", "2"]
     assert rows(root, "SELECT count(*) FROM inbox_events") == [(2,)]
-    assert post(ROUTE, json=payload).json() == {"queued": 2}
+    monkeypatch.setattr(inbox, "LIMITS", inbox.Limits(**{**vars(inbox.LIMITS), "pending": 100}))
+    wolt(root, "wren")
+    roster.add_member(payload["team_id"], "wren")
+    assert post(ROUTE, json=payload).json() == answer
     assert wakes.call_count == 2
     assert rows(root, "SELECT count(*) FROM inbox_messages") == [(2,)]
 
@@ -233,7 +240,7 @@ def test_backup_restores_team_receipt_and_custody(fixture, tmp_path, monkeypatch
     archive = backup.create_backup(root, out_dir=tmp_path / "out").archive
     copy = backup.restore_backup(archive, to=tmp_path / "restored").wolts_dir
     monkeypatch.setattr(lodge, "WOLTS_DIR", copy)
-    assert post(ROUTE, json=payload).json() == {"queued": 3}
+    assert post(ROUTE, json=payload).json() == sent("finch", "lark", "tern")
     receipts = "SELECT seq, sender, key, digest FROM inbox_messages ORDER BY seq"
     assert rows(copy, receipts) == rows(root, receipts)
     assert rows(copy, "SELECT count(*) FROM inbox_mailboxes WHERE wake IS NOT NULL") == [(0,)]

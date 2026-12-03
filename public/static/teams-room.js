@@ -209,7 +209,9 @@ export function renderRoom(panel, team, {posts, members}, signal, readOnly, relo
       if (!retrying && [404, 409, 422].includes(error.status)) {
         sessionStorage.removeItem(storageKey);
         pending = null;
-        notice.textContent = 'Post refused. Check the team and your message before sending again.';
+        notice.textContent = error.detail?.reason === 'too_many_members'
+          ? 'Post refused: it would wake more than ' + error.detail.limit + ' wolts. Pick fewer members.'
+          : 'Post refused. Check the team and your message before sending again.';
       } else notice.textContent = 'Post status unknown. Retry the same post to confirm.';
     } finally {
       busy = false;

@@ -124,7 +124,9 @@ import wolt_archive
 from site_shell import inject_shell, load_site_config, memory_payload, shell_manifest, shell_tags, shell_wanted
 from . import inbox_routes
 from .inbox_routes import TOKEN_HEADER, router as inbox_router
-from . import team_message
+from . import team_message, team_settings, teams_owner
+import team_mirrors
+import team_room
 from notify_prompt import session_send_reply_instruction
 from starlette.concurrency import run_in_threadpool
 from .state import (
@@ -3261,6 +3263,100 @@ async def teams_message(request: Request):
     except (inbox.Unavailable, OSError, sqlite3.Error):
         return JSONResponse({"error": "send_unavailable"}, status_code=503, headers=headers)
     return JSONResponse({"queued": queued}, headers=headers)
+
+
+async def _teams_owner(request: Request) -> bool:
+    return await run_in_threadpool(teams_owner.allowed, request.headers, tunnel_mgr.get_tunnel_mode())
+
+
+@app.api_route("/api/teams/room", methods=["GET", "POST"])
+async def teams_room(request: Request):
+    headers = {"Cache-Control": "no-store"}
+    try:
+        if not _teams_available(request) or not inbox.enabled(WOLTS_DIR):
+            return JSONResponse({"error": "unsupported"}, status_code=404, headers=headers)
+        if not await _teams_owner(request):
+            return JSONResponse({"error": "forbidden"}, status_code=403, headers=headers)
+        if request.method == "GET":
+            team_id = int(request.query_params.get("team_id", ""))
+            result = await run_in_threadpool(team_room.read, WOLTS_DIR, team_id)
+        else:
+            if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return JSONResponse({"error": "json_required"}, status_code=422, headers=headers)
+            payload = await request.json()
+            post, created = await run_in_threadpool(team_room.send, WOLTS_DIR, payload)
+            if created:
+                await team_mirrors.deliver(WOLTS_DIR, payload["team_id"], post)
+            result = {"post": post}
+    except ValueError:
+        return JSONResponse({"error": "invalid"}, status_code=422, headers=headers)
+    except inbox.Refused as exc:
+        status = 404 if exc.code in ("team_missing", "parent_missing") else 409
+        return JSONResponse({"error": "room_refused"}, status_code=status, headers=headers)
+    except inbox.Conflict:
+        return JSONResponse({"error": "conflict"}, status_code=409, headers=headers)
+    except (inbox.Unavailable, OSError, sqlite3.Error):
+        return JSONResponse({"error": "room_unavailable"}, status_code=503, headers=headers)
+    return JSONResponse(result, headers=headers)
+
+
+@app.post("/api/teams/mirror/unlink")
+async def teams_mirror_unlink(request: Request):
+    headers = {"Cache-Control": "no-store"}
+    if not _teams_available(request):
+        return JSONResponse({"error": "unsupported"}, status_code=404, headers=headers)
+    if not await _teams_owner(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403, headers=headers)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return JSONResponse({"error": "json_required"}, status_code=422, headers=headers)
+    try:
+        data = await request.json()
+        if not isinstance(data, dict) or data.keys() != {"team_id", "provider"}:
+            raise ValueError
+        team_id, provider = data["team_id"], data["provider"]
+        if type(team_id) is not int or not 0 < team_id < 2**63 or provider not in team_mirrors.PROVIDERS:
+            raise ValueError
+        return JSONResponse({"mirrors": await run_in_threadpool(team_mirrors.unlink, WOLTS_DIR, team_id, provider)},
+                            headers=headers)
+    except ValueError:
+        return JSONResponse({"error": "invalid"}, status_code=422, headers=headers)
+    except (OSError, sqlite3.Error):
+        return JSONResponse({"error": "mirror_unavailable"}, status_code=503, headers=headers)
+
+
+async def _teams_settings(request: Request, work):
+    """Owner-only roster settings: the directory gate, then the verified owner, else no-store 403."""
+    import team_roster
+
+    headers = {"Cache-Control": "no-store"}
+    try:
+        if not _teams_available(request):
+            return JSONResponse({"error": "unsupported"}, status_code=404, headers=headers)
+        if not await _teams_owner(request):
+            return JSONResponse({"error": "forbidden"}, status_code=403, headers=headers)
+        return JSONResponse(await work(), headers=headers)
+    except team_roster.TeamMissing:
+        return JSONResponse({"error": "team_missing"}, status_code=404, headers=headers)
+    except team_roster.RosterRefused as exc:
+        return JSONResponse({"error": "refused", "reason": str(exc)}, status_code=409, headers=headers)
+    except ValueError:
+        return JSONResponse({"error": "invalid"}, status_code=422, headers=headers)
+    except (OSError, sqlite3.Error):
+        return JSONResponse({"error": "settings_unavailable"}, status_code=503, headers=headers)
+
+
+@app.get("/api/teams/settings")
+async def teams_settings_get(request: Request, team_id: str | None = None):
+    return await _teams_settings(request, lambda: run_in_threadpool(team_settings.read, WOLTS_DIR, team_id))
+
+
+@app.post("/api/teams/settings")
+async def teams_settings_post(request: Request):
+    async def work():
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise ValueError("json required")
+        return await run_in_threadpool(team_settings.save, WOLTS_DIR, await request.json())
+    return await _teams_settings(request, work)
 
 
 @app.get("/teams")

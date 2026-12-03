@@ -311,6 +311,7 @@ async def health():
         "adoption": adoption,
         "connectors": read_connector_report(layout).get("connectors", []),
         "db": _db_health(adoption),
+        "tunnel": tunnel_mgr.tunnel_watch(),
     }
 
 

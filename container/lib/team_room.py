@@ -50,7 +50,17 @@ def read(root, team_id):
             (team_id,),
         ).fetchall()
         members = _members(conn, team_id)
-    return {"posts": [dict(post) for post in posts], "members": [dict(member) for member in members]}
+        received = {}
+        for post_id, name in conn.execute(
+            "SELECT p.id, b.wolt FROM team_posts p JOIN inbox_messages m ON m.sender=?"
+            " AND m.key >= CAST(p.id AS TEXT) || ':' AND m.key < CAST(p.id AS TEXT) || ';'"
+            " JOIN inbox_mailboxes b ON m.mailbox=b.id"
+            " WHERE p.team_id=? AND m.state='acknowledged' ORDER BY p.id, b.wolt",
+            (inbox.provider_key(_AUTHOR, _KEY_SCOPE), team_id),
+        ):
+            received.setdefault(post_id, []).append(name)
+    return {"posts": [dict(post) | ({"received": received[post["id"]]} if post["id"] in received else {})
+                      for post in posts], "members": [dict(member) for member in members]}
 
 
 def _recipients(conn, team_id, mode, selected):

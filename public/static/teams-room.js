@@ -7,8 +7,11 @@ const drafts = new Map();
 function receipt(post) {
   if (post.mode === 'quiet') return 'Posted quietly';
   const n = post.queued;
-  const audience = post.mode === 'lead' ? 'To team lead · ' : '';
-  return audience + 'Queued for ' + n + (n === 1 ? ' member' : ' members');
+  const audience = post.mode === 'lead' ? 'Report to team lead · ' : '';
+  const received = Array.isArray(post.received) ? post.received.filter(name => typeof name === 'string') : [];
+  if (received.length === n && n) return audience + 'Received by ' + received.join(', ');
+  const queued = 'Queued for ' + n + (n === 1 ? ' member' : ' members');
+  return audience + queued + (received.length ? ' · Received by ' + received.join(', ') : '');
 }
 
 function timeline(posts, reply) {

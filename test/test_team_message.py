@@ -272,7 +272,7 @@ def test_room_nested_posts_and_all_delivery_modes(fixture, owner_browser):
     team_post = room_post(browser, payload, "team", submission_id="d" * 32, parent_id=lead["id"])
     assert team_post["queued"] == 2
     assert [call.args[1].to for call in wakes.call_args_list[-2:]] == ["lark", "finch"]
-    assert browser.get(ROOM, params=query).json()["posts"] == [quiet, lead, selected, team_post]
+    assert browser.get(ROOM, params=query).json()["posts"] == [quiet, lead | {"received": ["lark"]}, selected, team_post]
 
     # A valid retry keeps the original receipt after the recipient goes away.
     roster.remove_member(team, members["finch"])
@@ -381,7 +381,9 @@ def test_encrypted_room_restore_keeps_lineage_receipts_and_inbox_custody(
     assert archive.read_bytes().startswith(backup.AGE_HEADER)
     restored = backup.restore_backup(archive, to=tmp_path / "room-restored", identity=key.read_bytes()).wolts_dir
     monkeypatch.setattr(lodge, "WOLTS_DIR", restored)
-    assert browser.get(ROOM, params={"team_id": payload["team_id"]}).json()["posts"] == [quiet, reply]
+    assert browser.get(ROOM, params={"team_id": payload["team_id"]}).json()["posts"] == [
+        quiet, reply | {"received": ["lark"]},
+    ]
     assert room_post(browser, payload, "team", parent_id=quiet["id"], submission_id="b" * 32) == reply
     assert legacy_post(ROUTE, json=payload).json() == {"queued": 3}
     assert wakes.call_count == 6

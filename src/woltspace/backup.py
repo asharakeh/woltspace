@@ -1245,7 +1245,7 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
 # Pending mail may then run a second time: the old lodge must stay stopped.
 # Only an offline copy is supported. A layout this check cannot read, or usage
 # charged without mail, is refused before anything in the copy is touched.
-_KNOWN_SCHEMA = 9  # 7's archive and 9's roster are passive
+_KNOWN_SCHEMA = 11  # the team roster, room history and retained mirror routing data
 _MAX_RESTORE_FLOOR = 7  # migration 8 is outside this build's restore contract
 # The inbox tables exactly as lodge_db's migration 5 makes them; any other
 # layout (a table or column more or less) is one this check cannot read.
@@ -1270,6 +1270,41 @@ _TEAM_TABLES = {
         team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
         mailbox_id INTEGER NOT NULL REFERENCES inbox_mailboxes(id),
         PRIMARY KEY (team_id, mailbox_id)
+    )""",
+}
+_TEAM_ROOM_TABLES = {
+    "team_posts": """CREATE TABLE team_posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        team_id INTEGER NOT NULL,
+        submission_id TEXT NOT NULL,
+        parent_id INTEGER CHECK (parent_id < id),
+        author TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        source TEXT NOT NULL,
+        text TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('quiet', 'lead', 'team', 'selected')),
+        queued INTEGER NOT NULL CHECK (queued >= 0),
+        fingerprint BLOB NOT NULL,
+        UNIQUE (team_id, source, submission_id),
+        UNIQUE (team_id, id),
+        FOREIGN KEY (team_id, parent_id) REFERENCES team_posts(team_id, id)
+    )""",
+}
+_TEAM_MIRROR_TABLES = {
+    "team_mirror_links": """CREATE TABLE team_mirror_links (
+        id INTEGER PRIMARY KEY,
+        team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('telegram', 'slack')),
+        chat TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        active INTEGER NOT NULL CHECK (active IN (0, 1))
+    )""",
+    "team_mirror_active": "CREATE UNIQUE INDEX team_mirror_active ON team_mirror_links(team_id, provider) WHERE active=1",
+    "team_mirror_deliveries": """CREATE TABLE team_mirror_deliveries (
+        link_id INTEGER NOT NULL REFERENCES team_mirror_links(id) ON DELETE CASCADE,
+        post_id INTEGER NOT NULL REFERENCES team_posts(id) ON DELETE CASCADE,
+        message_id TEXT,
+        PRIMARY KEY (link_id, post_id)
     )""",
 }
 _REFUSED = {
@@ -1343,17 +1378,30 @@ def _refuse_team_state(conn: sqlite3.Connection, tables: set[str]) -> None:
     # are a different format. Any team-linked runtime binding needs a disarmer.
     layout = dict(conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"
-        " AND (name LIKE 'team%' OR tbl_name IN ('teams', 'team_members'))"
+        " AND (name LIKE 'team%' OR tbl_name IN ('teams', 'team_members', 'team_posts', 'team_mirror_links', 'team_mirror_deliveries'))"
     ))
     migrated = "meta" in tables and conn.execute(
         "SELECT 1 FROM meta WHERE key = 'migration:9'"
     ).fetchone()
     if "sessions" in tables and any(c.startswith("team") for c in _columns(conn, "sessions")):
         raise RestoreRefused("safe_state_unknown")
+    room_migrated = "meta" in tables and conn.execute(
+        "SELECT 1 FROM meta WHERE key='migration:10'"
+    ).fetchone()
+    mirrors_migrated = "meta" in tables and conn.execute(
+        "SELECT 1 FROM meta WHERE key='migration:11'"
+    ).fetchone()
+    if (room_migrated and not migrated) or (mirrors_migrated and not room_migrated):
+        raise RestoreRefused("safe_state_unknown")
     if layout or migrated:
-        if not migrated or not _INBOX_COLUMNS.keys() <= tables or layout != _TEAM_TABLES:
+        expected = dict(_TEAM_TABLES)
+        if room_migrated:
+            expected.update(_TEAM_ROOM_TABLES)
+        if mirrors_migrated:
+            expected.update(_TEAM_MIRROR_TABLES)
+        if not migrated or not _INBOX_COLUMNS.keys() <= tables or layout != expected:
             raise RestoreRefused("safe_state_unknown")
-        for table in _TEAM_TABLES:
+        for table in expected.keys() & tables:
             if conn.execute(f"PRAGMA foreign_key_check({table})").fetchone():
                 raise RestoreRefused("safe_state_unknown")
 
@@ -1425,6 +1473,8 @@ def _disarm_lodge_db(wolts_dir: Path, source: str, target: Path, report: dict) -
             counts = dict(conn.execute("SELECT state, count(*) FROM inbox_messages GROUP BY state").fetchall())
             report["inbox"] = {"queued": counts.get("queued", 0), "requeued": len(claimed),
                                "acknowledged": counts.get("acknowledged", 0)}
+        if "team_mirror_links" in tables:
+            conn.execute("UPDATE team_mirror_links SET active=0")
         if "apps_running" in tables and {"name", "record"} <= _columns(conn, "apps_running"):
             # On the machine a backup lands on, an old pid may be any live
             # process: the lodge would take the app as running, and stopping

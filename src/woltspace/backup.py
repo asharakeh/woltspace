@@ -1245,10 +1245,11 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
 # Pending mail may then run a second time: the old lodge must stay stopped.
 # Only an offline copy is supported. A layout this check cannot read, or usage
 # charged without mail, is refused before anything in the copy is touched.
-_KNOWN_SCHEMA = 11  # the team roster, room history and retained mirror routing data
-_MAX_RESTORE_FLOOR = 7  # migration 8 is outside this build's restore contract
-# The inbox tables exactly as lodge_db's migration 5 makes them; any other
-# layout (a table or column more or less) is one this check cannot read.
+_KNOWN_SCHEMA = 12  # 7's archive, 9's roster, 11's room history and 12's retained mirror routing are passive; 10's column is _INBOX_LATER
+_RESTORE_FLOORS = {*range(8), 10}  # 8 is outside this build's restore contract; 9, 11 and 12 are never a floor
+# The inbox tables exactly as lodge_db's migration 5 makes them, with or without
+# the column migration 10 adds (_INBOX_LATER); any other layout (a table or
+# column more or less) is one this check cannot read.
 _INBOX_COLUMNS = {
     "inbox_mailboxes": {"id", "wolt", "state", "created_at", "wake"},
     "inbox_readers": {"hash", "mailbox", "session", "created_at", "revoked", "acks"},
@@ -1257,6 +1258,9 @@ _INBOX_COLUMNS = {
     "inbox_events": {"cursor", "seq", "state", "reason", "repeats"},
     "inbox_usage": {"scope", "pending", "bytes", "keys"},
 }
+# 10: the session a message is for. It restores as it is: mail for a session stays that
+# session's, which comes back resting with the lodge or is reported gone by the wake.
+_INBOX_LATER = {"inbox_messages": {"session"}}
 # Exact migration 9 layout from lodge_db, which also runs under system Python.
 _TEAM_TABLES = {
     "teams": """CREATE TABLE teams (
@@ -1356,7 +1360,8 @@ def _refuse_unknown_state(conn: sqlite3.Connection) -> None:
     inbox = {t for t in tables if t.startswith("inbox")}
     binding = {c for c in _columns(conn, "sessions") if c.startswith("inbox")} if "sessions" in tables else set()
     migrated = "meta" in tables and conn.execute("SELECT 1 FROM meta WHERE key='migration:5'").fetchone()
-    if binding or (inbox or migrated) and {table: _columns(conn, table) for table in inbox} != _INBOX_COLUMNS:
+    if binding or (inbox or migrated) and {
+            table: _columns(conn, table) - _INBOX_LATER.get(table, set()) for table in inbox} != _INBOX_COLUMNS:
         raise RestoreRefused("safe_state_unknown")
     _refuse_team_state(conn, tables)
     if conn.execute("PRAGMA user_version").fetchone()[0] != 0:  # lodge_db never sets it
@@ -1369,7 +1374,7 @@ def _refuse_unknown_state(conn: sqlite3.Connection) -> None:
         raise RestoreRefused("safe_state_unknown")  # charges without mail: drift, not restored
     if "meta" in tables:
         floor = conn.execute("SELECT value FROM meta WHERE key='min_schema'").fetchone()
-        if floor is not None and not (str(floor[0]).isdigit() and int(floor[0]) <= _MAX_RESTORE_FLOOR):
+        if floor is not None and not (str(floor[0]).isdigit() and int(floor[0]) in _RESTORE_FLOORS):
             raise RestoreRefused("safe_state_unknown")
 
 
@@ -1386,10 +1391,10 @@ def _refuse_team_state(conn: sqlite3.Connection, tables: set[str]) -> None:
     if "sessions" in tables and any(c.startswith("team") for c in _columns(conn, "sessions")):
         raise RestoreRefused("safe_state_unknown")
     room_migrated = "meta" in tables and conn.execute(
-        "SELECT 1 FROM meta WHERE key='migration:10'"
+        "SELECT 1 FROM meta WHERE key='migration:11'"
     ).fetchone()
     mirrors_migrated = "meta" in tables and conn.execute(
-        "SELECT 1 FROM meta WHERE key='migration:11'"
+        "SELECT 1 FROM meta WHERE key='migration:12'"
     ).fetchone()
     if (room_migrated and not migrated) or (mirrors_migrated and not room_migrated):
         raise RestoreRefused("safe_state_unknown")

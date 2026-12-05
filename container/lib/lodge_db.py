@@ -270,9 +270,19 @@ _MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
         PRIMARY KEY (team_id, mailbox_id)
     )""",
     )),
+    (10, (
+        # (8 and 9 are taken by changes still open; each id is recorded on its own, so they
+        # may land before or after this one.)
+        # The session a message is for: a destination, not a hint. NULL is mail for the wolt,
+        # which any of its sessions may take. Breaking: a build that does not know the column
+        # would hand addressed mail to whichever session fetched first (inbox.Store.fetch).
+        "ALTER TABLE inbox_messages ADD COLUMN session TEXT",
+        "CREATE INDEX IF NOT EXISTS inbox_queued_session"
+        " ON inbox_messages(mailbox, session, priority, seq) WHERE state = 'queued'",
+    )),
     # Keep history and receipts across team deletion. Team IDs are never reused.
     # Match the exact passive layout recognized by offline restore.
-    (10, (
+    (11, (
         """CREATE TABLE team_posts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         team_id INTEGER NOT NULL,
@@ -290,7 +300,7 @@ _MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
         FOREIGN KEY (team_id, parent_id) REFERENCES team_posts(team_id, id)
     )""",
     )),
-    (11, (
+    (12, (
         """CREATE TABLE team_mirror_links (
         id INTEGER PRIMARY KEY,
         team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
@@ -308,7 +318,7 @@ _MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
     )""",
     )),
 ]
-_BREAKING: set[int] = {6}
+_BREAKING: set[int] = {6, 10}
 
 
 class SchemaTooNew(sqlite3.DatabaseError):

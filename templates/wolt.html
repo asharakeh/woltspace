@@ -8,6 +8,34 @@
     <div class="wolt-heading"><div class="wolt-page-avatar" data-avatar></div><div><h1 class="main-title" data-name></h1><div class="main-subtitle" data-meta></div><div class="wolt-role" data-role></div></div></div>
     <div class="header-actions"><a class="btn wolt-resume" data-resume hidden>▶ Resume</a><div class="wolt-new-split" data-new-split><button class="btn btn-ghost wolt-new-main" type="button" data-new>+ New session</button><button class="btn btn-ghost wolt-new-more" type="button" data-new-pick aria-haspopup="true" aria-expanded="false" aria-label="Pick engine for one session" title="Start one session with another engine">▾</button><div class="wolt-new-menu" data-new-menu hidden role="dialog" aria-label="One-session engine picker"></div></div></div>
   </header>
+  {% if page_media_enabled %}
+  <details class="wolt-card-panel wolt-media" id="wolt-media">
+    <summary>Send photo or voice</summary>
+    <form data-media-form>
+      <p data-media-recipient></p>
+      <div class="wolt-media-pickers">
+        <label>Take or choose photo
+          <input type="file" accept="image/*" capture="environment" data-media-kind="photo">
+          <small>Still JPEG, PNG, HEIC, HEIF or WebP · 15 MB · 40 MP</small>
+        </label>
+        <label>Record or choose audio
+          <input type="file" accept="audio/*" capture data-media-kind="voice">
+          <small>M4A/AAC, WebM/Opus, Ogg/Opus or MP3 · 20 MB · 10 minutes</small>
+        </label>
+      </div>
+      <div data-media-preview></div>
+      <p data-media-disclosure hidden></p>
+      <label>Note (optional)<textarea class="modal-input" maxlength="500" data-media-note></textarea></label>
+      <div class="wolt-media-actions">
+        <button class="btn btn-primary" type="submit" disabled data-media-submit>Submit</button>
+        <button class="btn btn-ghost" type="button" hidden data-media-remove>Remove</button>
+        <button class="btn btn-ghost" type="button" hidden data-media-status>Check status</button>
+        <button class="btn btn-ghost" type="button" hidden data-media-retry>Retry transcription</button>
+      </div>
+      <p role="status" aria-live="polite" data-media-feedback></p>
+    </form>
+  </details>
+  {% endif %}
   <nav class="filter-strip" aria-label="Wolt sections">
     <button class="filter-chip active" data-tab="overview">Overview</button><button class="filter-chip" data-tab="about">About</button><button class="filter-chip" data-tab="settings">Settings</button><button class="filter-chip" data-tab="site">Site</button>
   </nav>
@@ -15,4 +43,4 @@
 </div>
 <script type="application/json" id="wolt-config">{{ wolt | tojson }}</script>
 {% endblock %}
-{% block scripts %}<script src="/static/home-scene.js?v={{ cache_bust }}"></script><script src="/static/wolt-page.js?v={{ cache_bust }}"></script>{% endblock %}
+{% block scripts %}<script src="/static/home-scene.js?v={{ cache_bust }}"></script><script src="/static/wolt-page.js?v={{ cache_bust }}"></script>{% if page_media_enabled %}<script src="/static/wolt-page-media.js?v={{ cache_bust }}"></script>{% endif %}{% endblock %}

@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -123,7 +123,7 @@ import inbox
 import wolfcore
 import wolt_archive
 from site_shell import inject_shell, load_site_config, memory_payload, shell_manifest, shell_tags, shell_wanted
-from . import inbox_routes
+from . import inbox_routes, page_media, page_media_routes
 from .inbox_routes import TOKEN_HEADER, router as inbox_router
 from . import team_message, team_settings, teams_owner
 import team_mirrors
@@ -282,7 +282,10 @@ async def lifespan(app: FastAPI):
   browser terminal: embedded Python PTY bridge
   tunnel: {tunnel_mgr.get_tunnel_url() or 'disabled'}
     """)
+    media_maintenance = asyncio.create_task(_maintain_page_media())
     yield
+    media_maintenance.cancel()
+    await asyncio.gather(media_maintenance, return_exceptions=True)
     # Watchers first: they are what used to outlive the shutdown window.
     stop_file_watchers()
     try:
@@ -295,6 +298,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
 app.include_router(inbox_router)  # off unless woltspace.json enables the inbox
+
+
+async def _maintain_page_media():
+    while True:
+        try:
+            await asyncio.to_thread(page_media.sweep, WOLTS_DIR.resolve())
+        except OSError:
+            print("[page media] maintenance deferred")
+        await asyncio.sleep(60)
 
 
 @app.get("/health")
@@ -1350,6 +1362,51 @@ async def wolt_message(name: str, request: Request):
     if isinstance(result, dict):
         result["wolt"] = safe_wolt
     return result
+
+
+_PAGE_MEDIA_SLOTS = asyncio.Semaphore(4)
+
+
+def _page_media_submission(name: str, submission_id: str, request: Request):
+    authority = request.headers.get("host", "")
+    hostname, _ = _split_host(authority)
+    local = hostname in {"localhost", "127.0.0.1", "::1"}
+    # Cloudflare terminates HTTPS before the Lodge's loopback connection.
+    scheme = request.url.scheme if local else "https"
+    page_media_routes.require_origin(request, f"{scheme}://{authority}")
+    page_media_routes.require_id(submission_id)
+    if not _WOLT_NAME_RE.fullmatch(name) or not (WOLTS_DIR / name / "wolt" / "wolt.json").is_file():
+        raise HTTPException(404, "recipient unavailable")
+    if not inbox.enabled(WOLTS_DIR):
+        raise HTTPException(503, "page media unavailable")
+    return page_media.Submission(WOLTS_DIR.resolve(), name, submission_id)
+
+
+@app.post("/wolts/{name}/media/{submission_id}/{action}")
+async def wolt_page_media(name: str, submission_id: str, action: str, request: Request):
+    submission = _page_media_submission(name, submission_id, request)
+    try:
+        if action == "status":
+            state = await run_in_threadpool(submission.status)
+        elif action == "retry":
+            async with _PAGE_MEDIA_SLOTS:
+                state = await run_in_threadpool(submission.retry)
+        else:
+            note = page_media_routes.read_note(request)
+            async with _PAGE_MEDIA_SLOTS:
+                body = await page_media_routes.read_media(request, action)
+                state = await run_in_threadpool(submission.upload, action, body, note)
+    except page_media.InvalidMedia:
+        return JSONResponse({"state": "rejected"}, status_code=422)
+    except page_media.MediaConflict:
+        if action in {"status", "retry"}:
+            return {"state": "missing"}
+        return JSONResponse({"state": "conflict"}, status_code=409)
+    except inbox.Conflict:
+        return JSONResponse({"state": "conflict"}, status_code=409)
+    except (OSError, inbox.InboxError):
+        return JSONResponse({"state": "unavailable"}, status_code=503)
+    return {"state": state}
 
 
 # --- Session spawning ---
@@ -3301,6 +3358,7 @@ async def lodge_wolt_page(request: Request, wolt_name: str):
         "cache_bust": int(time.time()),
         "wolt_name": wolt_name,
         "wolt": config,
+        "page_media_enabled": (wolt_dir / "wolt" / "wolt.json").is_file() and inbox.enabled(WOLTS_DIR),
     })
 
 

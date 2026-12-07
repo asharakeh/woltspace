@@ -89,6 +89,7 @@ EXCLUDED_PATH_SUFFIXES = (
     ".codex/shell_snapshots",
     ".space/lodge.db-wal",
     ".space/lodge.db-shm",
+    ".space/page-media-runtime",
 )
 
 #: The lodge's own database goes in as an in-memory snapshot: one member,
@@ -338,6 +339,8 @@ def _dir_excluded(name: str, rel: str, path: Path) -> bool:
 def _file_excluded(name: str, rel: str) -> bool:
     if name in EXCLUDED_FILE_NAMES or name.endswith(EXCLUDED_FILE_SUFFIXES):
         return True
+    if "/.state/uploads/page-media/" in rel and name.startswith(".pending-"):
+        return True
     return _path_excluded(rel)
 
 
@@ -415,6 +418,8 @@ def _opted_in(rel: str, keeps: dict[str, list[str]]) -> bool:
 def slim_keeps(rel: str, size: int) -> bool:
     """Whether a slim backup keeps a file: all context, plus text up to a cap."""
     parts = rel.split("/")
+    if len(parts) == 6 and parts[1:4] == [".state", "uploads", "page-media"]:
+        return parts[-1].endswith((".jpg", ".png"))
     if ".git" in parts[:-1]:
         return True  # history is data
     if rel.startswith(SLIM_ROOT_CONTEXT):

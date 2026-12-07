@@ -1,5 +1,6 @@
 """Lodge page attachments with dummy recipients and no provider traffic."""
 
+import asyncio
 import io
 import json
 import os
@@ -513,13 +514,31 @@ def test_expired_retry_refused_before_sweep(lodge):
     assert len(wake) == 1
 
 
-def test_malformed_receipt_does_not_stop_expired_audio_sweep(lodge):
+@pytest.mark.parametrize("malformation", ["missing fields", "null extension", "unexpected error"])
+def test_malformed_receipt_does_not_stop_expired_audio_sweep(lodge, monkeypatch, caplog, malformation):
     client, root, _ = lodge
     box_profile(root)
     for key in (ID, "02" * 16):
         assert send(client, "voice", key=key, headers=HEADERS, content=VOICE).json() == {"state": "failed_retryable"}
     broken = page_media.Submission(root, "pal", ID)
-    (broken.runtime / "receipt.json").write_text('{"state":"failed"}')
+    path = broken.runtime / "receipt.json"
+    if malformation == "null extension":
+        record = json.loads(path.read_text())
+        record["extension"] = None
+        record["created"] -= page_media.AUDIO_TTL + 1
+        path.write_text(json.dumps(record))
+        assert send(client, "status", key=ID, headers=HEADERS).status_code == 503
+    elif malformation == "missing fields":
+        path.write_text('{"state":"failed"}')
+    else:
+        original = page_media._read
+
+        def faulty_read(receipt_path):
+            if receipt_path == path:
+                raise RuntimeError("private test detail")
+            return original(receipt_path)
+
+        monkeypatch.setattr(page_media, "_read", faulty_read)
     old = time.time() - page_media.AUDIO_TTL - 1
     paths = list((root / page_media.RUNTIME).glob("*/audio.ogg"))
     assert len(paths) == 2
@@ -528,6 +547,31 @@ def test_malformed_receipt_does_not_stop_expired_audio_sweep(lodge):
     page_media.sweep(root)
     assert all(not audio.exists() for audio in paths)
     assert send(client, "status", key="02" * 16, headers=HEADERS).json() == {"state": "expired"}
+    assert "maintenance deferred for 1 folders" in caplog.text
+    assert "private test detail" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_maintenance_repeats_after_unexpected_error(lodge, monkeypatch, capsys):
+    _, root, _ = lodge
+    calls = []
+
+    def sweep(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise RuntimeError("private test detail")
+
+    async def wait(seconds):
+        assert seconds == 60
+        if len(calls) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(page_media, "sweep", sweep)
+    monkeypatch.setattr(server_app.asyncio, "sleep", wait)
+    with pytest.raises(asyncio.CancelledError):
+        await server_app._maintain_page_media()
+    assert calls == [root, root]
+    assert capsys.readouterr().out == "[page media] maintenance deferred\n"
 
 
 @pytest.mark.parametrize("permanent", [True, False])

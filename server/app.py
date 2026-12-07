@@ -304,7 +304,7 @@ async def _maintain_page_media():
     while True:
         try:
             await asyncio.to_thread(page_media.sweep, WOLTS_DIR.resolve())
-        except OSError:
+        except Exception:  # noqa: BLE001 - run the next sweep after an unexpected error
             print("[page media] maintenance deferred")
         await asyncio.sleep(60)
 

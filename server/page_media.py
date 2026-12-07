@@ -90,7 +90,7 @@ def _read(path: Path) -> dict | None:
                 or not re.fullmatch(r"[0-9a-f]{64}", record["digest"])
                 or type(created) not in (int, float) or not math.isfinite(created)
                 or not isinstance(record["state"], str)
-                or record.get("extension") not in (None, *_VOICE_CODECS, "aac")
+                or ("extension" in record and record["extension"] not in (*_VOICE_CODECS, "aac"))
                 or (record["state"] == "ready" and not isinstance(record.get("message"), str))):
             raise ValueError("invalid receipt")
         return record
@@ -439,10 +439,11 @@ class Submission:
 def sweep(root: Path) -> None:
     """Expire owned files and finish ready inbox results without a provider call."""
     now = time.time()
+    deferred = 0
     for directory in (root / RUNTIME).glob("*"):
-        if not _ID.fullmatch(directory.name) or directory.is_symlink():
-            continue
         try:
+            if not _ID.fullmatch(directory.name) or directory.is_symlink():
+                continue
             submission = Submission(root, "", directory.name)
             with submission.lock() as idle:
                 if not idle:
@@ -473,17 +474,22 @@ def sweep(root: Path) -> None:
                 elif expired:
                     terminal = "expired" if record["kind"] == "voice" else "interrupted"
                     submission._finish(record, "rejected" if state == "rejected" else terminal)
-        except (OSError, inbox.InboxError, MediaConflict, ValueError):
-            log.warning("page media maintenance deferred for %s", directory.name)
+        except Exception:  # noqa: BLE001 - isolate a failed receipt from other folders
+            deferred += 1
     for folder in root.glob("*/.state/uploads/page-media/????-??-??"):
-        if folder.resolve() != folder:
-            continue
-        for photo in folder.iterdir():
-            if not _PHOTO_FILE.fullmatch(photo.name):
+        try:
+            if folder.resolve() != folder:
                 continue
-            try:
-                ttl = AUDIO_TTL if photo.name.startswith(".pending-") else PHOTO_TTL
-                if now >= photo.lstat().st_mtime + ttl:
-                    photo.unlink(missing_ok=True)
-            except FileNotFoundError:
-                continue
+            for photo in folder.iterdir():
+                if not _PHOTO_FILE.fullmatch(photo.name):
+                    continue
+                try:
+                    ttl = AUDIO_TTL if photo.name.startswith(".pending-") else PHOTO_TTL
+                    if now >= photo.lstat().st_mtime + ttl:
+                        photo.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    continue
+        except Exception:  # noqa: BLE001 - keep sweeping after a failed photo folder
+            deferred += 1
+    if deferred:
+        log.warning("page media maintenance deferred for %d folders", deferred)

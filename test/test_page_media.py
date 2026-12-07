@@ -8,6 +8,7 @@ import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import httpx
 import lodge_db
@@ -26,7 +27,7 @@ VOICE = b"OggS" + b"synthetic recording for the Box profile"
 
 @pytest.fixture
 def lodge(tmp_path, monkeypatch):
-    (tmp_path / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+    box_profile(tmp_path)
     for name in ("pal", "nunu"):
         (tmp_path / name / "wolt").mkdir(parents=True)
         (tmp_path / name / "wolt" / "wolt.json").write_text("{}")
@@ -204,7 +205,8 @@ def test_voice_failure_retry_and_concurrent_submit(lodge, monkeypatch):
 
 
 def test_voice_default_fails_closed_and_box_is_explicit(lodge, monkeypatch):
-    client, _, wake = lodge
+    client, root, wake = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
     monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: None)
     assert send(client, "voice", headers=HEADERS, content=VOICE).status_code == 503
     assert not wake
@@ -342,8 +344,9 @@ def test_packet_time_limits_voice_even_if_header_claims_short_recording(monkeypa
 
 
 def test_sandbox_failure_never_changes_profile(lodge, monkeypatch):
-    client, _, wake = lodge
-    monkeypatch.setattr(page_media, "_voice_command", lambda _: ["/bin/false"])
+    client, root, wake = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+    monkeypatch.setattr(page_media, "_sandbox_command", lambda *_: ["/bin/false"])
     assert send(client, "voice", headers=HEADERS, content=VOICE).status_code == 503
     assert not wake
 
@@ -433,8 +436,9 @@ def test_recovers_ready_voice_without_retaining_audio_or_calling_provider_again(
     b'{"format":"ogg","format":"ogg","codec":"opus","duration_s":1}\n',
 ])
 def test_home_refuses_invalid_worker_verdict(lodge, monkeypatch, verdict):
-    client, _, wake = lodge
-    monkeypatch.setattr(page_media, "_voice_command", lambda _: [])
+    client, root, wake = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+    monkeypatch.setattr(page_media, "_sandbox_command", lambda *_: [])
     monkeypatch.setattr(page_media, "_worker_verdict", lambda *args: (0, verdict))
     assert send(client, "voice", headers=HEADERS, content=VOICE).status_code == 503
     assert not wake
@@ -624,3 +628,60 @@ def test_ready_admission_refusal_reaches_terminal_state(lodge, monkeypatch, perm
         page_media.sweep(root)
     assert send(client, "status", headers=HEADERS).json() == {"state": "undeliverable"}
     assert not wake
+
+
+def test_home_photo_binds_only_pending_output_writable(lodge, monkeypatch):
+    client, root, wake = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+    monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: "/usr/bin/bwrap")
+    source = picture()
+    outputs = []
+
+    def worker(command, body, timeout):
+        assert body == source and timeout == 25
+        assert command[0] == "/usr/bin/bwrap"
+        assert {"--unshare-all", "--clearenv", "--die-with-parent"}.issubset(command)
+        assert "--share-net" not in command
+        assert command[-3:] == ["/page-media-decode.py", "photo", "/out"]
+        writable = [command[i + 1:i + 3] for i, arg in enumerate(command) if arg == "--bind"]
+        [(host_output, destination)] = writable
+        assert destination == "/out"
+        pending = Path(host_output)
+        assert pending.is_file() and pending.name == f".pending-{ID}"
+        assert pending.parent.parent == root / "pal/.state/uploads/page-media"
+        read_only = [command[i + 1:i + 3] for i, arg in enumerate(command) if arg == "--ro-bind"]
+        assert [str(Path(page_media.__file__).with_name("page_media_decode.py")), "/page-media-decode.py"] in read_only
+        for host_path, _ in read_only:
+            assert not root.is_relative_to(Path(host_path).resolve())
+            assert not Path(host_path).resolve().is_relative_to(root)
+        pending.write_bytes(source)
+        outputs.append(pending)
+        return 0, b'{"extension":"png"}\n'
+
+    monkeypatch.setattr(page_media, "_worker_verdict", worker)
+    assert send(client, "photo", headers=HEADERS, content=source).json() == {"state": "delivered"}
+    [pending] = outputs
+    assert not pending.exists()
+    assert pending.with_name(f"{ID}.png").is_file()
+    assert len(wake) == 1
+
+
+@pytest.mark.parametrize("launcher", [None, "/bin/false"])
+def test_home_photo_refuses_missing_or_failing_sandbox(lodge, monkeypatch, launcher):
+    client, root, wake = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+    monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: launcher)
+    response = send(client, "photo", headers=HEADERS, content=picture())
+    assert response.status_code == 503
+    assert response.json() == {"state": "unavailable"}
+    assert not list(root.glob("pal/.state/uploads/page-media/*/*"))
+    assert not lodge_db.path(root).exists()
+    assert not wake
+
+
+def test_sandbox_refuses_dependency_mount_that_exposes_lodge(lodge, monkeypatch):
+    _, root, _ = lodge
+    monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: "/usr/bin/bwrap")
+    monkeypatch.setattr(page_media.sys, "prefix", str(root.parent))
+    with pytest.raises(OSError, match="would expose Lodge files"):
+        page_media._sandbox_command(Path(page_media.__file__), root)

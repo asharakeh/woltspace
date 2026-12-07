@@ -98,18 +98,25 @@ def _read(path: Path) -> dict | None:
         raise OSError("invalid page media receipt") from None
 
 
-def _voice_command(worker: Path) -> list[str]:
+def _sandbox_command(worker: Path, root: Path, destination: Path | None = None) -> list[str]:
     bwrap = shutil.which("bwrap", path="/usr/bin:/bin")
     if not bwrap:
-        raise OSError("sandboxed voice validation unavailable")
+        raise OSError("sandboxed attachment validation unavailable")
     binds = [Path("/usr"), Path("/lib"), Path("/lib64"), Path(sys.base_prefix), Path(sys.prefix)]
     command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
                "--setenv", "LANG", "C", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     for path in dict.fromkeys(binds):
         if path.is_dir() and path != Path("/"):
+            resolved = path.resolve()
+            if root.is_relative_to(resolved) or resolved.is_relative_to(root):
+                raise OSError("attachment sandbox would expose Lodge files")
             command.extend(("--ro-bind", str(path), str(path)))
+    arguments = ["voice"]
+    if destination is not None:
+        command.extend(("--bind", str(destination), "/out"))
+        arguments = ["photo", "/out"]
     command.extend(("--ro-bind", str(worker), "/page-media-decode.py", "--chdir", "/",
-                    sys.executable, "-I", "/page-media-decode.py", "voice"))
+                    sys.executable, "-I", "/page-media-decode.py", *arguments))
     return command
 
 
@@ -145,7 +152,7 @@ def _box_profile(root: Path) -> bool:
     return isinstance(media, dict) and media.get("voice_profile") == "box"
 
 
-def _decode(kind: str, body: bytes, destination: Path | None = None, *, box: bool = False) -> str:
+def _decode(kind: str, body: bytes, destination: Path | None = None, *, root: Path, box: bool = False) -> str:
     worker = Path(__file__).with_name("page_media_decode.py")
     if kind == "voice" and box:
         from .page_media_decode import _voice_format
@@ -156,8 +163,8 @@ def _decode(kind: str, body: bytes, destination: Path | None = None, *, box: boo
             return _voice_format(body)[2]
         except ValueError:
             raise InvalidMedia("unsupported voice container") from None
-    command = (_voice_command(worker) if kind == "voice"
-               else [sys.executable, "-I", str(worker), "photo", str(destination)])
+    command = ([sys.executable, "-I", str(worker), "photo", str(destination)] if box
+               else _sandbox_command(worker, root, destination))
     try:
         code, output = _worker_verdict(command, body, 15 if kind == "voice" else 25)
     except subprocess.TimeoutExpired:
@@ -366,7 +373,7 @@ class Submission:
                 if kind == "photo":
                     return self._photo(record, body)
                 record["box"] = _box_profile(self.root)
-                record["extension"] = _decode(kind, body, box=record["box"])
+                record["extension"] = _decode(kind, body, root=self.root, box=record["box"])
                 self._save(record)
                 _write(self._audio(record), body)
                 record["state"] = "stored"
@@ -398,7 +405,9 @@ class Submission:
         temporary = folder / f".pending-{self.key}"
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            extension = _decode("photo", body, temporary)
+            extension = _decode("photo", body, temporary, root=self.root, box=_box_profile(self.root))
+            if not os.fstat(fd).st_size:
+                raise OSError("attachment decoder produced no photo")
             os.fsync(fd)
             final = folder / f"{self.key}.{extension}"
             os.replace(temporary, final)
@@ -426,7 +435,7 @@ class Submission:
                     # the Home profile. Its original Box checks grant no bypass.
                     with self._audio(record).open("rb") as audio:
                         body = audio.read(20_000_001)
-                    if len(body) > 20_000_000 or _decode("voice", body) != record["extension"]:
+                    if len(body) > 20_000_000 or _decode("voice", body, root=self.root) != record["extension"]:
                         raise InvalidMedia("invalid retained recording")
                     record["box"] = False
                 if record["state"] in {"failed", "transcribing"}:

@@ -104,6 +104,7 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "photo":
             resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
+            resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
             verdict = {"extension": normalize_photo(sys.stdin.buffer, sys.argv[2])}
         else:
             resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))

@@ -1365,6 +1365,7 @@ async def wolt_message(name: str, request: Request):
 
 
 _PAGE_MEDIA_SLOTS = asyncio.Semaphore(4)
+_PAGE_MEDIA_BODY_TIMEOUT = 110  # Leave time to answer within the browser's 120-second budget.
 
 
 def _page_media_submission(name: str, submission_id: str, request: Request):
@@ -1394,7 +1395,12 @@ async def wolt_page_media(name: str, submission_id: str, action: str, request: R
         else:
             note = page_media_routes.read_note(request)
             async with _PAGE_MEDIA_SLOTS:
-                body = await page_media_routes.read_media(request, action)
+                try:
+                    body = await asyncio.wait_for(
+                        page_media_routes.read_media(request, action), timeout=_PAGE_MEDIA_BODY_TIMEOUT,
+                    )
+                except TimeoutError:
+                    return JSONResponse({"state": "upload_timeout"}, status_code=408)
                 state = await run_in_threadpool(submission.upload, action, body, note)
     except page_media.InvalidMedia:
         return JSONResponse({"state": "rejected"}, status_code=422)

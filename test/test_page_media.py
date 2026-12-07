@@ -9,6 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import lodge_db
 import pytest
 from starlette.testclient import TestClient
@@ -95,6 +96,34 @@ def test_exact_target_validation_and_stream_cap(lodge, monkeypatch):
     assert send(client, "photo", headers=HEADERS, content=iter((b"123", b"45"))).status_code == 413
     assert not (root / ".space").exists()
     assert wake == []
+
+
+@pytest.mark.asyncio
+async def test_partial_upload_times_out_without_receipt_and_releases_slot(lodge, monkeypatch):
+    _, root, wake = lodge
+    monkeypatch.setattr(server_app, "_PAGE_MEDIA_SLOTS", asyncio.Semaphore(1))
+    monkeypatch.setattr(server_app, "_PAGE_MEDIA_BODY_TIMEOUT", 0.1)
+    stalled = asyncio.Event()
+
+    async def body():
+        yield b"partial upload"
+        stalled.set()
+        await asyncio.Event().wait()
+
+    path = f"/wolts/pal/media/{ID}/photo"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server_app.app),
+                                 base_url=ORIGIN) as client:
+        response = await asyncio.wait_for(client.post(path, headers=HEADERS, content=body()), 5)
+        assert stalled.is_set()
+        assert response.status_code == 408
+        assert response.json() == {"state": "upload_timeout"}
+        assert not (root / ".space").exists()
+        assert not wake
+
+        monkeypatch.setattr(server_app, "_PAGE_MEDIA_BODY_TIMEOUT", 110)
+        response = await asyncio.wait_for(client.post(path, headers=HEADERS, content=picture()), 5)
+        assert response.json() == {"state": "delivered"}
+        assert len(wake) == 1
 
 
 @pytest.mark.parametrize("fmt", ["JPEG", "PNG", "WEBP", "HEIF"])

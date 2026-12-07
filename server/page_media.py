@@ -28,6 +28,7 @@ SENDER = "page-media"
 LABEL = "Lodge wolt page"
 AUDIO_TTL = 24 * 60 * 60
 PHOTO_TTL = 30 * AUDIO_TTL
+SANDBOX_TMP_BYTES = 16 * 1024**2  # Private worker scratch space, 16 MiB.
 RUNTIME = ".space/page-media-runtime"
 RECEIPTS = ".space/page-media-receipts"
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -104,7 +105,8 @@ def _sandbox_command(worker: Path, root: Path, destination: Path | None = None) 
         raise OSError("sandboxed attachment validation unavailable")
     binds = [Path("/usr"), Path("/lib"), Path("/lib64"), Path(sys.base_prefix), Path(sys.prefix)]
     command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
-               "--setenv", "LANG", "C", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+               "--setenv", "LANG", "C", "--dev", "/dev", "--proc", "/proc",
+               "--size", str(SANDBOX_TMP_BYTES), "--tmpfs", "/tmp"]
     for path in dict.fromkeys(binds):
         if path.is_dir() and path != Path("/"):
             resolved = path.resolve()
@@ -115,7 +117,8 @@ def _sandbox_command(worker: Path, root: Path, destination: Path | None = None) 
     if destination is not None:
         command.extend(("--bind", str(destination), "/out"))
         arguments = ["photo", "/out"]
-    command.extend(("--ro-bind", str(worker), "/page-media-decode.py", "--chdir", "/",
+    command.extend(("--ro-bind", str(worker), "/page-media-decode.py",
+                    "--remount-ro", "/", "--chdir", "/",
                     sys.executable, "-I", "/page-media-decode.py", *arguments))
     return command
 
@@ -215,6 +218,8 @@ class Submission:
 
     @contextmanager
     def lock(self, *, create: bool = False):
+        # Unlinking this inode could split the lock between a caller holding
+        # an open descriptor and a fresh opener.
         path = self.runtime / "lock"
         if create:
             _private_dir(self.runtime)
@@ -317,6 +322,9 @@ class Submission:
     def _finish(self, record: dict, state: str) -> None:
         terminal = {key: record[key] for key in ("wolt", "kind", "digest", "created")}
         _write(self.receipt, json.dumps(terminal | {"state": state}).encode())
+        self._clear_runtime_receipt()
+
+    def _clear_runtime_receipt(self) -> None:
         (self.runtime / "receipt.json").unlink(missing_ok=True)
         _sync_dir(self.runtime)
 
@@ -373,7 +381,11 @@ class Submission:
                 if kind == "photo":
                     return self._photo(record, body)
                 record["box"] = _box_profile(self.root)
-                record["extension"] = _decode(kind, body, root=self.root, box=record["box"])
+                try:
+                    record["extension"] = _decode(kind, body, root=self.root, box=record["box"])
+                except OSError:
+                    self._finish(record, "undeliverable")
+                    raise
                 self._save(record)
                 _write(self._audio(record), body)
                 record["state"] = "stored"
@@ -405,8 +417,14 @@ class Submission:
         temporary = folder / f".pending-{self.key}"
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            extension = _decode("photo", body, temporary, root=self.root, box=_box_profile(self.root))
+            box = _box_profile(self.root)
+            try:
+                extension = _decode("photo", body, temporary, root=self.root, box=box)
+            except OSError:
+                self._finish(record, "undeliverable")
+                raise
             if not os.fstat(fd).st_size:
+                self._finish(record, "undeliverable")
                 raise OSError("attachment decoder produced no photo")
             os.fsync(fd)
             final = folder / f"{self.key}.{extension}"
@@ -467,7 +485,13 @@ def sweep(root: Path) -> None:
                             audio.unlink(missing_ok=True)
                     except FileNotFoundError:
                         continue
-                record = _read(directory / "receipt.json")
+                # A crash after publishing the terminal receipt can leave the
+                # private runtime receipt behind. Never replay that stale state.
+                runtime_receipt = directory / "receipt.json"
+                if runtime_receipt.exists() and _read(submission.receipt):
+                    submission._clear_runtime_receipt()
+                    continue
+                record = _read(runtime_receipt)
                 if not record:
                     continue
                 submission = Submission(root, record["wolt"], directory.name)

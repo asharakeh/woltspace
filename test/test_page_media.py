@@ -361,6 +361,27 @@ def test_worker_output_and_time_are_bounded():
         page_media._worker_verdict([sys.executable, "-c", "import time; time.sleep(10)"], b"", 1)
 
 
+def test_photo_worker_sets_output_limit(tmp_path):
+    import sys
+
+    worker = Path(page_media.__file__).with_name("page_media_decode.py")
+    destination = tmp_path / "photo.png"
+    probe = """
+import resource
+import runpy
+import sys
+
+sys.argv = [sys.argv[1], "photo", sys.argv[2]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+assert resource.getrlimit(resource.RLIMIT_FSIZE) == (256 * 1024**2,) * 2
+"""
+    result = page_media._worker_verdict(
+        [sys.executable, "-I", "-c", probe, str(worker), str(destination)], picture(), 25,
+    )
+    assert result == (0, b'{"extension":"png"}\n')
+    assert destination.stat().st_size > 0
+
+
 def test_backup_round_trip_preserves_admitted_photo_and_disarms_voice(lodge, tmp_path, monkeypatch):
     client, root, wake = lodge
     box_profile(root)
@@ -642,6 +663,11 @@ def test_home_photo_binds_only_pending_output_writable(lodge, monkeypatch):
         assert command[0] == "/usr/bin/bwrap"
         assert {"--unshare-all", "--clearenv", "--die-with-parent"}.issubset(command)
         assert "--share-net" not in command
+        scratch = command.index("--size")
+        assert command[scratch:scratch + 4] == ["--size", str(16 * 1024**2), "--tmpfs", "/tmp"]
+        remount = command.index("--remount-ro")
+        assert command[remount:remount + 2] == ["--remount-ro", "/"]
+        assert all(i < remount for i, arg in enumerate(command) if arg in {"--bind", "--ro-bind"})
         assert command[-3:] == ["/page-media-decode.py", "photo", "/out"]
         writable = [command[i + 1:i + 3] for i, arg in enumerate(command) if arg == "--bind"]
         [(host_output, destination)] = writable
@@ -685,3 +711,71 @@ def test_sandbox_refuses_dependency_mount_that_exposes_lodge(lodge, monkeypatch)
     monkeypatch.setattr(page_media.sys, "prefix", str(root.parent))
     with pytest.raises(OSError, match="would expose Lodge files"):
         page_media._sandbox_command(Path(page_media.__file__), root)
+
+
+@pytest.mark.parametrize("kind", ["photo", "voice"])
+@pytest.mark.parametrize("launcher", [None, "/nonexistent/page-media-bwrap", "/bin/false"])
+def test_decoder_unavailable_publishes_terminal_receipt(lodge, monkeypatch, kind, launcher):
+    client, root, wake = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+    monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: launcher)
+    body = picture() if kind == "photo" else VOICE
+    headers = HEADERS | {"X-Wolt-Note": '"private test note"'}
+    first = send(client, kind, headers=headers, content=body)
+    assert (first.status_code, first.json()) == (503, {"state": "unavailable"})
+    submission = page_media.Submission(root, "pal", ID)
+    receipt = json.loads(submission.receipt.read_text())
+    assert receipt.keys() == {"wolt", "kind", "digest", "created", "state"}
+    assert receipt["state"] == "undeliverable"
+    assert {path.name for path in submission.runtime.iterdir()} == {"lock"}
+    assert not list(root.glob("pal/.state/uploads/page-media/*/*"))
+
+    monkeypatch.setattr(page_media, "_decode", lambda *args, **kwargs: pytest.fail("decoder reran"))
+    for action in ("status", "retry"):
+        assert send(client, action, headers=HEADERS).json() == {"state": "undeliverable"}
+    assert send(client, kind, headers=headers, content=body).json() == {"state": "undeliverable"}
+    assert send(client, kind, headers=HEADERS, content=body).status_code == 409
+    assert send(client, kind, name="nunu", headers=headers, content=body).status_code == 409
+    assert send(client, "status", name="nunu", headers=HEADERS).json() == {"state": "missing"}
+    assert not lodge_db.path(root).exists()
+    assert not wake
+
+
+def test_sweep_recovers_terminal_cleanup_under_stable_lock(lodge, monkeypatch):
+    client, root, wake = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+    monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: None)
+    submission = page_media.Submission(root, "pal", ID)
+    runtime_receipt = submission.runtime / "receipt.json"
+    lock_path = submission.runtime / "lock"
+    cleanup = page_media.Submission._clear_runtime_receipt
+    entered = threading.Event()
+    resume = threading.Event()
+
+    def interrupted_cleanup(self):
+        entered.set()
+        assert resume.wait(5)
+        raise OSError("simulated stop after terminal publication")
+
+    monkeypatch.setattr(page_media.Submission, "_clear_runtime_receipt", interrupted_cleanup)
+    headers = HEADERS | {"X-Wolt-Note": '"private test note"'}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(send, client, "voice", headers=headers, content=VOICE)
+        try:
+            assert entered.wait(5)
+            inode = lock_path.stat().st_ino
+            page_media.sweep(root)
+            assert "private test note" in runtime_receipt.read_text()
+            with submission.lock(create=True) as claimed:
+                assert not claimed
+            assert send(client, "status", headers=HEADERS).json() == {"state": "undeliverable"}
+        finally:
+            resume.set()
+        assert future.result().status_code == 503
+
+    monkeypatch.setattr(page_media.Submission, "_clear_runtime_receipt", cleanup)
+    page_media.sweep(root)
+    assert not runtime_receipt.exists()
+    assert lock_path.stat().st_ino == inode
+    assert send(client, "voice", headers=headers, content=VOICE).json() == {"state": "undeliverable"}
+    assert not wake

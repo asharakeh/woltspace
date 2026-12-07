@@ -128,12 +128,14 @@
       case 'received':
       case 'stored':
       case 'ready': feedback.textContent = 'Processing attachment…'; break;
+      case 'busy': feedback.textContent = 'Submission is busy. Check status before sending again.'; break;
       case 'transcribing': feedback.textContent = 'Transcribing…'; break;
       case 'failed_retryable': feedback.textContent = 'Transcription failed. You can retry this recording.'; break;
       case 'uncertain_retryable': feedback.textContent = 'The transcription outcome is uncertain. You can retry this recording.'; break;
       case 'expired': finish('Recording expired. Choose a recording to send again.', true); break;
       case 'rejected': finish('The attachment did not pass the format, size, or duration checks. Choose another file.'); break;
       case 'interrupted': finish('Processing was interrupted. Submit the attachment again.'); break;
+      case 'undeliverable': finish('The attachment could not be queued.'); break;
       case 'missing':
         if (pending.file) feedback.textContent = 'No receipt found. Submit the same attachment again to retry.';
         else finish('No receipt found. Choose an attachment to send.');

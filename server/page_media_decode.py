@@ -16,7 +16,13 @@ def normalize_photo(source, destination):
     warnings.simplefilter("error", Image.DecompressionBombWarning)
     pillow_heif.register_heif_opener(thumbnails=False, depth_images=False, aux_images=False)
     with Image.open(source, formats=("JPEG", "PNG", "HEIF", "WEBP")) as image:
-        if image.width * image.height > Image.MAX_IMAGE_PIXELS or getattr(image, "n_frames", 1) != 1:
+        # Pillow exposes JPEGs with MPF auxiliary images, including phone HDR
+        # gain maps, as MPO. Keep only the primary JPEG's pixels.
+        if image.format == "MPO":
+            image.seek(0)
+        elif getattr(image, "n_frames", 1) != 1:
+            raise ValueError("invalid frame count")
+        if image.width * image.height > Image.MAX_IMAGE_PIXELS:
             raise ValueError("invalid dimensions or frame count")
         if image.format == "HEIF" and image.get_format_mimetype() not in {"image/heif", "image/heic"}:
             raise ValueError("invalid HEIF format")
@@ -36,9 +42,12 @@ def _voice_format(data):
         return "ogg", "opus", "ogg"
     if data.startswith(b"\x1a\x45\xdf\xa3") and b"\x42\x82\x84webm" in data[:4096]:
         return "matroska", "opus", "webm"
-    if len(data) >= 2 and data[0] == 255 and data[1] & 0xf6 == 0xf0:
-        return "aac", "aac", "aac"
-    if data.startswith(b"ID3") or len(data) >= 2 and data[0] == 255 and data[1] & 0xe0 == 0xe0:
+    if len(data) >= 10 and data.startswith(b"ID3"):
+        tag_size = sum((byte & 0x7f) << shift for byte, shift in zip(data[6:10], (21, 14, 7, 0), strict=True))
+        footer_size = 10 if data[3] == 4 and data[5] & 0x10 else 0
+        offset = 10 + tag_size + footer_size
+        data = data[offset:offset + 2]
+    if len(data) >= 2 and data[0] == 255 and data[1] & 0xe0 == 0xe0 and data[1] & 0x06 == 0x02:
         return "mp3", "mp3", "mp3"
     raise ValueError("unsupported voice container")
 

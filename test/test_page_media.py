@@ -248,7 +248,7 @@ def _voice_file(container, codec, frames=2, spacing=960):
 
 
 @pytest.mark.parametrize(("container", "codec", "extension"), [
-    ("mp4", "aac", "m4a"), ("adts", "aac", "aac"), ("webm", "libopus", "webm"),
+    ("mp4", "aac", "m4a"), ("webm", "libopus", "webm"),
     ("ogg", "libopus", "ogg"), ("mp3", "libmp3lame", "mp3"),
 ])
 def test_voice_worker_demuxes_approved_formats(container, codec, extension):
@@ -418,3 +418,136 @@ def test_box_receipt_cannot_bypass_home_validation_after_profile_switch(lodge, m
     monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: None)
     assert send(client, "retry", headers=HEADERS).status_code == 503
     assert len(wake) == 1
+
+
+def test_mpo_primary_jpeg_only(lodge):
+    from PIL import Image
+
+    client, root, _ = lodge
+    primary = Image.new("RGB", (13, 7), "red")
+    exif = primary.getexif()
+    exif[274] = 6
+    exif[315] = "private marker"
+    buffer = io.BytesIO()
+    primary.save(buffer, "MPO", save_all=True, append_images=[Image.new("RGB", (4, 3), "blue")],
+                 exif=exif)
+    with Image.open(buffer) as source:
+        assert source.format == "MPO" and getattr(source, "n_frames", 1) == 2
+    assert send(client, "photo", headers=HEADERS, content=buffer.getvalue()).json() == {
+        "state": "delivered",
+    }
+    [photo] = list(root.glob("pal/.state/uploads/page-media/*/*.jpg"))
+    with Image.open(photo) as normalized:
+        assert normalized.format == "JPEG" and normalized.size == (7, 13)
+        assert not normalized.getexif()
+        pixel = normalized.getpixel((0, 0))
+        assert isinstance(pixel, tuple)
+        red, green, blue = pixel
+        assert red > 240 and max(green, blue) < 15
+
+
+def test_animated_png_is_still_refused(lodge):
+    from PIL import Image
+
+    client, _, _ = lodge
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(
+        buffer, "PNG", save_all=True, append_images=[Image.new("RGB", (4, 4), "blue")],
+    )
+    assert send(client, "photo", headers=HEADERS, content=buffer.getvalue()).status_code == 422
+
+
+@pytest.mark.parametrize("with_id3", [False, True])
+def test_adts_refused_in_both_profiles(lodge, with_id3):
+    from server.page_media_decode import validate_voice
+
+    client, root, wake = lodge
+    box_profile(root)
+    voice = _voice_file("adts", "aac")
+    if with_id3:
+        voice = b"ID3\x04\0\0\0\0\0\0" + voice
+    with pytest.raises(ValueError, match="unsupported voice container"):
+        validate_voice(io.BytesIO(voice))
+    assert send(client, "voice", headers=HEADERS, content=voice).status_code == 422
+    assert not wake
+
+
+def test_committed_row_rejects_other_recipient_without_sidecar(lodge):
+    client, root, wake = lodge
+    assert send(client, "photo", headers=HEADERS, content=picture()).json() == {"state": "delivered"}
+    submission = page_media.Submission(root, "pal", ID)
+    submission.receipt.unlink()
+    assert send(client, "status", name="nunu", headers=HEADERS).json() == {"state": "missing"}
+    assert send(client, "retry", name="nunu", headers=HEADERS).json() == {"state": "missing"}
+    assert send(client, "photo", name="nunu", headers=HEADERS, content=picture()).status_code == 409
+    assert len(rows(root)) == len(wake) == 1
+
+
+def test_upload_busy_before_reservation_preserves_frozen_submission(lodge):
+    client, root, wake = lodge
+    submission = page_media.Submission(root, "pal", ID)
+    photo = picture()
+    with submission.lock(create=True) as locked:
+        assert locked
+        assert send(client, "photo", headers=HEADERS, content=photo).json() == {"state": "busy"}
+        assert send(client, "status", headers=HEADERS).json() == {"state": "busy"}
+        assert not wake
+    assert send(client, "status", headers=HEADERS).json() == {"state": "missing"}
+    assert send(client, "photo", headers=HEADERS, content=photo).json() == {"state": "delivered"}
+    assert len(rows(root)) == len(wake) == 1
+
+
+def test_expired_retry_refused_before_sweep(lodge):
+    client, root, wake = lodge
+    box_profile(root)
+    assert send(client, "voice", headers=HEADERS, content=VOICE).json() == {"state": "failed_retryable"}
+    submission = page_media.Submission(root, "pal", ID)
+    record = submission._record()
+    assert record is not None
+    recording = submission._audio(record)
+    record["created"] -= page_media.AUDIO_TTL + 1
+    submission._save(record)
+    assert recording.is_file()
+    assert send(client, "retry", headers=HEADERS).json() == {"state": "expired"}
+    assert recording.is_file()
+    assert len(wake) == 1
+
+
+def test_malformed_receipt_does_not_stop_expired_audio_sweep(lodge):
+    client, root, _ = lodge
+    box_profile(root)
+    for key in (ID, "02" * 16):
+        assert send(client, "voice", key=key, headers=HEADERS, content=VOICE).json() == {"state": "failed_retryable"}
+    broken = page_media.Submission(root, "pal", ID)
+    (broken.runtime / "receipt.json").write_text('{"state":"failed"}')
+    old = time.time() - page_media.AUDIO_TTL - 1
+    paths = list((root / page_media.RUNTIME).glob("*/audio.ogg"))
+    assert len(paths) == 2
+    for audio in paths:
+        os.utime(audio, (old, old))
+    page_media.sweep(root)
+    assert all(not audio.exists() for audio in paths)
+    assert send(client, "status", key="02" * 16, headers=HEADERS).json() == {"state": "expired"}
+
+
+@pytest.mark.parametrize("permanent", [True, False])
+def test_ready_admission_refusal_reaches_terminal_state(lodge, monkeypatch, permanent):
+    client, root, wake = lodge
+    submission = page_media.Submission(root, "pal", ID)
+
+    def refuse(*args, **kwargs):
+        raise page_media.inbox.Refused("mailbox_archived" if permanent else "pending")
+
+    monkeypatch.setattr(page_media.inbox.Store, "admit", refuse)
+    result = send(client, "photo", headers=HEADERS, content=picture())
+    if permanent:
+        assert result.json() == {"state": "undeliverable"}
+    else:
+        assert result.status_code == 503
+        record = submission._record()
+        assert record is not None and record["state"] == "ready"
+        record["created"] -= page_media.AUDIO_TTL + 1
+        submission._save(record)
+        page_media.sweep(root)
+    assert send(client, "status", headers=HEADERS).json() == {"state": "undeliverable"}
+    assert not wake

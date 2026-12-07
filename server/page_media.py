@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import selectors
@@ -31,6 +32,7 @@ RUNTIME = ".space/page-media-runtime"
 RECEIPTS = ".space/page-media-receipts"
 _ID = re.compile(r"[0-9a-f]{32}")
 _PHOTO_FILE = re.compile(r"(?:[0-9a-f]{32}\.(?:jpg|png)|\.pending-[0-9a-f]{32})")
+_VOICE_CODECS = {"m4a": "aac", "webm": "opus", "ogg": "opus", "mp3": "mp3"}
 log = logging.getLogger(__name__)
 
 
@@ -79,8 +81,21 @@ def _read(path: Path) -> dict | None:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
-    with os.fdopen(fd, "rb") as handle:
-        return json.loads(handle.read(32 * 1024))
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            record = json.loads(handle.read(32 * 1024))
+        created = record["created"]
+        if (not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", record["wolt"])
+                or record["kind"] not in ("photo", "voice")
+                or not re.fullmatch(r"[0-9a-f]{64}", record["digest"])
+                or type(created) not in (int, float) or not math.isfinite(created)
+                or not isinstance(record["state"], str)
+                or record.get("extension") not in (None, *_VOICE_CODECS, "aac")
+                or (record["state"] == "ready" and not isinstance(record.get("message"), str))):
+            raise ValueError("invalid receipt")
+        return record
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        raise OSError("invalid page media receipt") from None
 
 
 def _voice_command(worker: Path) -> list[str]:
@@ -162,11 +177,10 @@ def _decode(kind: str, body: bytes, destination: Path | None = None, *, box: boo
         if len(verdict) == 1 and extension in ("jpg", "png"):
             return extension
     else:
-        codecs = {"m4a": "aac", "aac": "aac", "webm": "opus", "ogg": "opus", "mp3": "mp3"}
         extension = verdict.get("format")
         duration = verdict.get("duration_s")
-        if (len(verdict) == 3 and type(extension) is str and extension in codecs
-                and verdict.get("codec") == codecs[extension]
+        if (len(verdict) == 3 and type(extension) is str and extension in _VOICE_CODECS
+                and verdict.get("codec") == _VOICE_CODECS[extension]
                 and type(duration) is int and 0 < duration <= 600):
             return extension
     raise OSError("invalid attachment verdict")
@@ -233,7 +247,7 @@ class Submission:
         return self.runtime / ("audio." + record["extension"])
 
     def _can_retry(self, record: dict) -> bool:
-        return ("extension" in record and time.time() < record["created"] + AUDIO_TTL
+        return (record.get("extension") in _VOICE_CODECS and time.time() < record["created"] + AUDIO_TTL
                 and self._audio(record).is_file())
 
     def status(self, *, claimed: bool = False) -> str:
@@ -241,7 +255,12 @@ class Submission:
         if self._committed():
             return "delivered"
         if not record:
-            return "missing"
+            if claimed:
+                return "missing"
+            with self.lock() as idle:
+                if not idle:
+                    return "busy"
+                return self.status(claimed=True)
         state = record["state"]
         if state in {"received", "transcribing", "stored"} and not claimed:
             with self.lock() as idle:
@@ -269,7 +288,21 @@ class Submission:
         # The exact result is written first. If admission was interrupted, a
         # later reconciliation can finish without another provider attempt.
         if not self._committed():
-            status = self.store.admit(SENDER, self.key, self.wolt, record["message"], name=LABEL)
+            try:
+                if not (self.root / self.wolt / "wolt" / "wolt.json").is_file():
+                    raise inbox.Refused("no_mailbox")
+                if time.time() >= record["created"] + AUDIO_TTL:
+                    self._finish(record, "undeliverable")
+                    return "undeliverable"
+                status = self.store.admit(SENDER, self.key, self.wolt, record["message"], name=LABEL)
+            except inbox.Refused as exc:
+                if exc.code not in {"no_mailbox", "mailbox_archived"}:
+                    raise
+                self._finish(record, "undeliverable")
+                return "undeliverable"
+            except (inbox.Invalid, inbox.Conflict):
+                self._finish(record, "undeliverable")
+                return "undeliverable"
             inbox_wake.notify_admitted(self.root, status)
         self._finish(record, "delivered")
         return "delivered"
@@ -321,8 +354,11 @@ class Submission:
             record = self._record()
             if record and digest != record["digest"]:
                 raise MediaConflict("submission input changed")
-            if not claimed or record or self._committed():
-                return self.status(claimed=claimed) if not claimed else self._existing(record)
+            if not claimed:
+                state = self.status()
+                return "busy" if state == "missing" else state
+            if record or self._committed():
+                return self._existing(record)
             record = {"wolt": self.wolt, "kind": kind, "digest": digest, "created": time.time(),
                       "state": "received", "note": note}
             self._save(record)
@@ -395,7 +431,8 @@ class Submission:
                     record["box"] = False
                 if record["state"] in {"failed", "transcribing"}:
                     self._failure_notice(record)
-                return self._voice(record)
+                if self._can_retry(record):
+                    return self._voice(record)
             return self._existing(record)
 
 
@@ -413,6 +450,13 @@ def sweep(root: Path) -> None:
                 for pending in directory.glob(".pending-write-*"):
                     if now >= pending.lstat().st_mtime + AUDIO_TTL:
                         pending.unlink(missing_ok=True)
+                for extension in (*_VOICE_CODECS, "aac"):
+                    audio = directory / f"audio.{extension}"
+                    try:
+                        if now >= audio.lstat().st_mtime + AUDIO_TTL:
+                            audio.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        continue
                 record = _read(directory / "receipt.json")
                 if not record:
                     continue

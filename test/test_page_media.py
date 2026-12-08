@@ -5,9 +5,11 @@ import io
 import json
 import os
 import stat
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import httpx
@@ -261,7 +263,7 @@ def test_expired_audio_and_photo_retention(lodge, monkeypatch):
     page_media.sweep(root)
     assert not photo.exists() and not video.exists() and moved.exists()
     assert not audio.exists()
-    assert send(client, "retry", headers=HEADERS).json() == {"state": "expired"}
+    assert send(client, "retry", headers=HEADERS).json() == {"state": "missing"}
 
 
 def test_lost_response_committed_row_wins(lodge):
@@ -672,7 +674,8 @@ def test_ready_admission_refusal_reaches_terminal_state(lodge, monkeypatch, perm
         record["created"] -= page_media.AUDIO_TTL + 1
         submission._save(record)
         page_media.sweep(root)
-    assert send(client, "status", headers=HEADERS).json() == {"state": "undeliverable"}
+    expected = "undeliverable" if permanent else "missing"
+    assert send(client, "status", headers=HEADERS).json() == {"state": expected}
     assert not wake
 
 
@@ -749,10 +752,10 @@ def test_decoder_unavailable_publishes_terminal_receipt(lodge, monkeypatch, kind
     first = send(client, kind, headers=headers, content=body)
     assert (first.status_code, first.json()) == (503, {"state": "unavailable"})
     submission = page_media.Submission(root, "pal", ID)
-    receipt = json.loads(submission.receipt.read_text())
+    receipt = json.loads(submission.failed_receipt.read_text())
     assert receipt.keys() == {"wolt", "kind", "digest", "created", "state"}
     assert receipt["state"] == "undeliverable"
-    assert {path.name for path in submission.runtime.iterdir()} == {"lock"}
+    assert not submission.runtime.exists()
     assert not list(root.glob("pal/.state/uploads/page-media/*/*"))
 
     monkeypatch.setattr(page_media, "_decode", lambda *args, **kwargs: pytest.fail("decoder reran"))
@@ -772,7 +775,7 @@ def test_sweep_recovers_terminal_cleanup_under_stable_lock(lodge, monkeypatch):
     monkeypatch.setattr(page_media.shutil, "which", lambda *args, **kwargs: None)
     submission = page_media.Submission(root, "pal", ID)
     runtime_receipt = submission.runtime / "receipt.json"
-    lock_path = submission.runtime / "lock"
+    lock_path = submission.lock_path
     cleanup = page_media.Submission._clear_runtime_receipt
     entered = threading.Event()
     resume = threading.Event()
@@ -975,12 +978,12 @@ def test_rate_limit_and_quota_count_only_new_submissions(lodge, monkeypatch):
     monkeypatch.setattr(page_media, "RATE_LIMIT", 10)
     monkeypatch.setitem(page_media.OUTPUT_CEILING, "photo", 160)
     # The upload fits, its worst-case output does not: refused before any byte is written.
-    monkeypatch.setattr(page_media, "STORAGE_BYTES", page_media._usage(root) + 163)
+    monkeypatch.setattr(page_media, "STORAGE_BYTES", page_media._usage(root) + page_media.RECEIPT_RESERVE + 163)
     full = send(client, "photo", key="ff" * 16, name="nunu", headers=HEADERS, content=b"four")
     assert (full.status_code, full.json()) == (507, {"state": "storage_full"})
     assert send(client, "status", key="ff" * 16, name="nunu", headers=HEADERS).json() == {"state": "missing"}
     assert all(path.exists() for path in stored) and len(rows(root)) == 4
-    monkeypatch.setattr(page_media, "STORAGE_BYTES", page_media._usage(root) + 164)
+    monkeypatch.setattr(page_media, "STORAGE_BYTES", page_media._usage(root) + page_media.RECEIPT_RESERVE + 164)
     assert send(client, "photo", key="ff" * 16, name="nunu", headers=HEADERS, content=b"four").status_code == 200
     assert page_media._usage(root) <= page_media.STORAGE_BYTES and page_media._reserved == 0
 
@@ -1276,7 +1279,8 @@ def test_first_admission_by_retry_or_sweep_takes_a_slot(lodge, monkeypatch):
     monkeypatch.setattr(page_media.stt, "transcribe", provider)
     voice = "0a" * 16
     assert send(client, "voice", key=voice, headers=HEADERS, content=VOICE).json() == {"state": "failed_retryable"}
-    assert not page_media._recent(root, "pal")  # no admission yet
+    assert len(page_media._recent(root, "pal")) == 1  # the failure notice was admitted
+    page_media._accepted.clear()  # the window passes
     # A ready photo whose first admission was interrupted.
     photo = "0b" * 16
     with monkeypatch.context() as patch:
@@ -1460,3 +1464,208 @@ def test_wolt_message_malformed_json_is_400(lodge):
     for body in (b"{not json", b"[1, 2]", b'"text"'):
         response = client.post("/wolts/pal/message", content=body, headers={"Content-Type": "application/json"})
         assert response.status_code == 400, body
+
+
+@lru_cache(maxsize=1)
+def synthetic_voice():
+    import av
+
+    output = io.BytesIO()
+    with av.open(output, "w", format="ogg") as recording:
+        audio = recording.add_stream("libopus", rate=48000)
+        audio.layout = "mono"
+        for _ in range(2):
+            frame = av.AudioFrame(format="s16", layout="mono", samples=960)
+            frame.sample_rate = 48000
+            frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+            recording.mux(audio.encode(frame))
+        recording.mux(audio.encode(None))
+    return output.getvalue()
+
+
+def worker_command(worker, _root, destination, kind):
+    command = [sys.executable, "-I", str(worker), kind]
+    if destination is not None:
+        command.append(str(destination))
+    return command
+
+
+@pytest.fixture(params=["sandbox", "box"])
+def budget_lodge(lodge, request, monkeypatch):
+    if request.param == "sandbox":
+        _, root, _ = lodge
+        (root / "woltspace.json").write_text('{"inbox":{"enabled":true}}')
+        monkeypatch.setattr(page_media, "_sandbox_command", worker_command)
+    return lodge
+
+
+def test_failure_notice_charges_feedback_budget(budget_lodge, monkeypatch):
+    client, root, _ = budget_lodge
+    monkeypatch.setattr(page_media, "RATE_LIMIT", 1)
+    assert send(client, "voice", headers=HEADERS, content=synthetic_voice()).json() == {"state": "failed_retryable"}
+    assert len(rows(root)) == len(page_media._recent(root, "pal")) == 1
+    blocked = send(client, "photo", key="13" * 16, headers=HEADERS, content=picture())
+    assert blocked.status_code == 429
+
+
+def test_voice_provider_budget_covers_initial_upload_and_retry(budget_lodge, monkeypatch):
+    client, root, _ = budget_lodge
+    monkeypatch.setattr(page_media, "VOICE_RATE_LIMIT", 1, raising=False)
+    calls = []
+
+    def provider(_root, _audio):
+        calls.append(1)
+        raise page_media.stt.TranscriptionFailed("synthetic failure")
+
+    monkeypatch.setattr(page_media, "_transcribe", provider)
+    assert send(client, "voice", headers=HEADERS, content=synthetic_voice()).json() == {"state": "failed_retryable"}
+    assert send(client, "retry", headers=HEADERS).status_code == 429
+    response = send(client, "voice", name="nunu", key="14" * 16, headers=HEADERS, content=synthetic_voice())
+    assert response.status_code == 429
+    assert not page_media.Submission(root, "nunu", "14" * 16).runtime.exists()
+    assert calls == [1] and len(rows(root)) == 1
+    later = time.time() + page_media.RATE_WINDOW + 1
+    monkeypatch.setattr(page_media.time, "time", lambda: later)
+    assert send(client, "retry", headers=HEADERS).json() == {"state": "failed_retryable"}
+    assert calls == [1, 1] and len(rows(root)) == 1
+
+
+def test_voice_receipt_has_finite_attempts(budget_lodge, monkeypatch):
+    client, root, _ = budget_lodge
+    monkeypatch.setattr(page_media, "VOICE_ATTEMPTS", 2, raising=False)
+    calls = []
+
+    def provider(_root, _audio):
+        calls.append(1)
+        raise page_media.stt.TranscriptionFailed("synthetic failure")
+
+    monkeypatch.setattr(page_media, "_transcribe", provider)
+    assert send(client, "voice", headers=HEADERS, content=synthetic_voice()).json() == {"state": "failed_retryable"}
+    for action in ("retry", "status", "retry"):
+        assert send(client, action, headers=HEADERS).json() == {"state": "undeliverable"}
+    assert len(calls) == 2
+    assert not list(page_media.Submission(root, "pal", ID).runtime.glob("audio.*"))
+
+
+def test_rate_refusal_allocates_no_receipt_bookkeeping(budget_lodge, monkeypatch):
+    client, root, _ = budget_lodge
+    monkeypatch.setattr(page_media, "RATE_LIMIT", 1)
+    assert send(client, "photo", headers=HEADERS, content=picture()).json() == {"state": "delivered"}
+    runtime = root / page_media.RUNTIME
+    before = set(runtime.rglob("*"))
+    for number in range(10, 18):
+        key = f"{number:02x}" * 16
+        blocked = send(client, "photo", key=key, headers=HEADERS, content=picture())
+        assert blocked.status_code == 429
+        assert send(client, "retry", key=key, headers=HEADERS).json() == {"state": "missing"}
+    assert set(runtime.rglob("*")) == before
+
+
+
+def test_sweep_reclaims_legacy_receipt_directory(lodge):
+    _, root, _ = lodge
+    path = root / page_media.RUNTIME / ID
+    path.mkdir(parents=True)
+    (path / "lock").touch()
+    page_media.sweep(root)
+    assert not path.exists()
+    assert page_media.Submission(root, "pal", ID).lock_path.is_file()
+
+
+def test_deferred_failure_notice_uses_budget_when_swept(budget_lodge, monkeypatch):
+    client, root, wake = budget_lodge
+    monkeypatch.setattr(page_media, "RATE_LIMIT", 1)
+    original_admit = page_media.inbox.Store.admit
+
+    def interrupted(store, sender, *args, **kwargs):
+        if sender == "page-media-failure":
+            raise page_media.inbox.Unavailable("test interruption")
+        return original_admit(store, sender, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(page_media.inbox.Store, "admit", interrupted)
+        result = send(client, "voice", headers=HEADERS, content=synthetic_voice())
+        assert result.status_code == 503
+    assert send(client, "photo", key="15" * 16, headers=HEADERS, content=picture()).json() == {"state": "delivered"}
+    page_media.sweep(root)
+    assert len(rows(root)) == len(wake) == 1
+    page_media._accepted.clear()
+    page_media.sweep(root)
+    page_media.sweep(root)
+    assert len(rows(root)) == len(wake) == 2
+    assert len(page_media._recent(root, "pal")) == 1
+
+
+@pytest.mark.parametrize(("kind", "status", "state"), [
+    (OSError, 503, "undeliverable"),
+    (page_media.InvalidMedia, 422, "rejected"),
+])
+def test_failed_receipts_are_bounded_and_expire(budget_lodge, monkeypatch, kind, status, state):
+    client, root, _ = budget_lodge
+    monkeypatch.setattr(page_media, "RECEIPT_LIMIT", 2, raising=False)
+    assert send(client, "photo", headers=HEADERS, content=picture()).json() == {"state": "delivered"}
+    delivered = page_media.Submission(root, "pal", ID)
+    receipt = delivered.receipt.read_bytes()
+    stored_bytes = page_media._usage(root)
+
+    def fail(*_args, **_kwargs):
+        raise kind("synthetic decoder failure")
+
+    monkeypatch.setattr(page_media, "_decode", fail)
+    first, second, next_key = "21" * 16, "22" * 16, "23" * 16
+    for key in (first, second):
+        response = send(client, "photo", key=key, headers=HEADERS, content=b"fixture")
+        assert response.status_code == status
+        assert send(client, "status", key=key, headers=HEADERS).json() == {"state": state}
+    failures = [page_media.Submission(root, "pal", key).failed_receipt for key in (first, second)]
+    assert page_media._usage(root) == stored_bytes + sum(path.stat().st_size for path in failures)
+    assert page_media._receipt_count(root) == 2
+    assert send(client, "photo", key=first, headers=HEADERS, content=b"other").status_code == 409
+    assert send(client, "photo", key=next_key, headers=HEADERS, content=b"fixture").status_code == 507
+
+    later = time.time() + page_media.AUDIO_TTL + 1
+    monkeypatch.setattr(page_media.time, "time", lambda: later)
+    page_media.sweep(root)
+    for key in (first, second):
+        assert send(client, "status", key=key, headers=HEADERS).json() == {"state": "missing"}
+    assert delivered.receipt.read_bytes() == receipt
+    assert send(client, "photo", headers=HEADERS, content=picture()).json() == {"state": "delivered"}
+    assert send(client, "photo", key=next_key, headers=HEADERS, content=b"fixture").status_code == status
+
+
+
+@pytest.mark.parametrize("ledger_data", [b"unreadable JSON", b"[32503680000]"])
+def test_transcription_budget_recovers_after_invalid_or_future_ledger(tmp_path, ledger_data, monkeypatch):
+    ledger = tmp_path / page_media.VOICE_BUDGET
+    ledger.parent.mkdir(parents=True)
+    ledger.write_bytes(ledger_data)
+    monkeypatch.setattr(page_media, "VOICE_RATE_LIMIT", 1)
+    page_media._reserve_voice_attempt(tmp_path)
+    stamps = json.loads(ledger.read_text())
+    assert len(stamps) == 1 and 0 <= time.time() - stamps[0] < page_media.RATE_WINDOW
+    with pytest.raises(page_media.RateLimited):
+        page_media._reserve_voice_attempt(tmp_path)
+
+
+
+def test_legacy_failed_receipt_migrates_and_expires_without_touching_delivered(lodge, monkeypatch):
+    client, root, _ = lodge
+    assert send(client, "photo", headers=HEADERS, content=picture()).json() == {"state": "delivered"}
+    delivered = page_media.Submission(root, "pal", ID)
+    before = delivered.receipt.read_bytes()
+    old_key = "18" * 16
+    old = page_media.Submission(root, "pal", old_key)
+    old.receipt.write_text(json.dumps({
+        "wolt": "pal", "kind": "photo", "digest": "a" * 64,
+        "created": time.time(), "state": "undeliverable",
+    }))
+    assert send(client, "status", key=old_key, headers=HEADERS).json() == {"state": "undeliverable"}
+    page_media.sweep(root)
+    assert not old.receipt.exists() and old.failed_receipt.exists()
+    assert page_media._receipt_count(root) == 1
+    assert send(client, "status", key=old_key, headers=HEADERS).json() == {"state": "undeliverable"}
+    later = time.time() + page_media.AUDIO_TTL + 1
+    monkeypatch.setattr(page_media.time, "time", lambda: later)
+    page_media.sweep(root)
+    assert not old.failed_receipt.exists()
+    assert delivered.receipt.read_bytes() == before

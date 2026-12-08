@@ -13,7 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -31,9 +33,37 @@ PHOTO_TTL = 30 * AUDIO_TTL
 SANDBOX_TMP_BYTES = 16 * 1024**2  # Private worker scratch space, 16 MiB.
 RUNTIME = ".space/page-media-runtime"
 RECEIPTS = ".space/page-media-receipts"
+AUDIT = ".space/page-media-audit.log"
+AUDIT_BYTES = 1024**2  # Rotated to one ".1" generation past this size.
+AUDIT_READ = 4 * 1024**2  # The most read from one log generation (one line past AUDIT_BYTES at most).
+# One private obligation per helper text answer: written before admission, marked
+# audited after its audit line, dropped once the inbox no longer holds the key.
+TEXT_AUDIT = ".space/page-media-text"
+TEXT_UNSETTLED_TTL = 60 * 60  # An obligation whose admission never happened, after this.
+# Settlement evidence: one file per receipt whose audit line may be in the log while
+# its receipt is not yet marked audited. Empty until rotation drops the generation
+# holding that line; then it holds LOGGED, the durable proof the line was written.
+UNSETTLED = ".space/page-media-audit-unsettled"
+LOGGED = b"logged\n"
+RATE_LIMIT = 10  # Accepted submissions per recipient in RATE_WINDOW seconds.
+RATE_WINDOW = 60
+STORAGE_BYTES = 2_000_000_000  # Spooled, pending and retained page media, all wolts.
+# The most a worker may write for one submission (its RLIMIT_FSIZE); voice keeps the upload itself.
+OUTPUT_CEILING = {"photo": 256 * 1024**2, "video": 24 * 1024**2, "voice": 0}
+PAGE_TEXT_KEY = re.compile(r"page-[0-9a-f]{32}")
+VIDEO_SECONDS = 60
 _ID = re.compile(r"[0-9a-f]{32}")
-_PHOTO_FILE = re.compile(r"(?:[0-9a-f]{32}\.(?:jpg|png)|\.pending-[0-9a-f]{32})")
+_QUESTION = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_UPLOAD_FILE = re.compile(r"(?:[0-9a-f]{32}\.(?:jpg|png|mp4|mov)|\.pending-[0-9a-f]{32})")
 _VOICE_CODECS = {"m4a": "aac", "webm": "opus", "ogg": "opus", "mp3": "mp3"}
+_VIDEO_FORMATS = ("mp4", "mov")
+_KINDS = ("photo", "voice", "video")
+_ADMISSION = threading.Lock()
+_AUDIT_LOCK = threading.Lock()
+_TEXT_LOCK = threading.Lock()
+_accepted: dict[tuple[str, str], deque] = {}
+_active: dict[tuple[str, str], int] = {}
+_reserved = 0
 log = logging.getLogger(__name__)
 
 
@@ -42,6 +72,14 @@ class InvalidMedia(ValueError):
 
 
 class MediaConflict(ValueError):
+    pass
+
+
+class RateLimited(Exception):
+    pass
+
+
+class StorageFull(Exception):
     pass
 
 
@@ -87,7 +125,11 @@ def _read(path: Path) -> dict | None:
             record = json.loads(handle.read(32 * 1024))
         created = record["created"]
         if (not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", record["wolt"])
-                or record["kind"] not in ("photo", "voice")
+                or record["kind"] not in _KINDS
+                or ("question" in record and not (isinstance(record["question"], str)
+                                                  and _QUESTION.fullmatch(record["question"])
+                                                  and isinstance(record["answer"], str)
+                                                  and isinstance(record["page"], str)))
                 or not re.fullmatch(r"[0-9a-f]{64}", record["digest"])
                 or type(created) not in (int, float) or not math.isfinite(created)
                 or not isinstance(record["state"], str)
@@ -99,7 +141,8 @@ def _read(path: Path) -> dict | None:
         raise OSError("invalid page media receipt") from None
 
 
-def _sandbox_command(worker: Path, root: Path, destination: Path | None = None) -> list[str]:
+def _sandbox_command(worker: Path, root: Path, destination: Path | None = None,
+                     kind: str = "photo") -> list[str]:
     bwrap = shutil.which("bwrap", path="/usr/bin:/bin")
     if not bwrap:
         raise OSError("sandboxed attachment validation unavailable")
@@ -116,7 +159,7 @@ def _sandbox_command(worker: Path, root: Path, destination: Path | None = None) 
     arguments = ["voice"]
     if destination is not None:
         command.extend(("--bind", str(destination), "/out"))
-        arguments = ["photo", "/out"]
+        arguments = [kind, "/out"]
     command.extend(("--ro-bind", str(worker), "/page-media-decode.py",
                     "--remount-ro", "/", "--chdir", "/",
                     sys.executable, "-I", "/page-media-decode.py", *arguments))
@@ -166,8 +209,9 @@ def _decode(kind: str, body: bytes, destination: Path | None = None, *, root: Pa
             return _voice_format(body)[2]
         except ValueError:
             raise InvalidMedia("unsupported voice container") from None
-    command = ([sys.executable, "-I", str(worker), "photo", str(destination)] if box
-               else _sandbox_command(worker, root, destination))
+    # Video has no Box shortcut: without the sandbox it fails closed.
+    command = ([sys.executable, "-I", str(worker), "photo", str(destination)] if box and kind == "photo"
+               else _sandbox_command(worker, root, destination, kind))
     try:
         code, output = _worker_verdict(command, body, 15 if kind == "voice" else 25)
     except subprocess.TimeoutExpired:
@@ -185,6 +229,13 @@ def _decode(kind: str, body: bytes, destination: Path | None = None, *, root: Pa
     if kind == "photo":
         extension = verdict.get("extension")
         if len(verdict) == 1 and extension in ("jpg", "png"):
+            return extension
+    elif kind == "video":
+        extension = verdict.get("format")
+        duration = verdict.get("duration_s")
+        if (len(verdict) == 4 and type(extension) is str and extension in _VIDEO_FORMATS
+                and verdict.get("video") in ("h264", "hevc") and verdict.get("audio") in ("aac", None)
+                and "audio" in verdict and type(duration) is int and 0 < duration <= VIDEO_SECONDS):
             return extension
     else:
         extension = verdict.get("format")
@@ -207,6 +258,277 @@ def _transcribe(root: Path, audio: Path) -> str:
     return text
 
 
+def _usage(root: Path) -> int:
+    total = 0
+    folders = [root / RUNTIME, *root.glob("*/.state/uploads/page-media")]
+    for folder in folders:
+        for directory, _, files in os.walk(folder):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(directory, name)).st_size
+                except FileNotFoundError:
+                    continue
+    return total
+
+
+def _recent(root: Path, wolt: str) -> deque:
+    now = time.monotonic()
+    recent = _accepted.setdefault((str(root), wolt), deque())
+    while recent and now - recent[0] >= RATE_WINDOW:
+        recent.popleft()
+    return recent
+
+
+@contextmanager
+def _admission(root: Path, wolt: str, kind: str, body_size: int):
+    """Admit one new submission: the recipient's rate and the shared disk quota.
+
+    Only a submission the inbox actually admitted counts toward the rate; while
+    it runs it holds a slot, so concurrent sends cannot overshoot. The disk
+    reservation covers the spooled upload and the most the worker may write. A
+    rejected or unavailable submission releases both and counts for nothing.
+    """
+    global _reserved
+    size = body_size + OUTPUT_CEILING.get(kind, 0)
+    slot = (str(root), wolt)
+    with _ADMISSION:
+        if len(_recent(root, wolt)) + _active.get(slot, 0) >= RATE_LIMIT:
+            raise RateLimited("too many page submissions")
+        if kind in _KINDS and _usage(root) + _reserved + size > STORAGE_BYTES:
+            raise StorageFull("page media storage is full")
+        _active[slot] = _active.get(slot, 0) + 1
+        _reserved += size
+    ticket = {"accepted": False}  # set only by an actual inbox admission
+    try:
+        yield ticket
+    finally:
+        with _ADMISSION:
+            _reserved -= size
+            _active[slot] -= 1
+            if ticket["accepted"]:
+                _recent(root, wolt).append(time.monotonic())
+
+
+def _audit_lines(path: Path) -> list[tuple[dict, bytes]]:
+    """The complete audit entries of one log file (newline-terminated, valid JSON)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(fd, "rb") as handle:
+        lines = handle.read(AUDIT_READ).split(b"\n")[:-1]  # the last piece has no newline
+    entries = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("receipt"), str):
+            entries.append((entry, line + b"\n"))
+    return entries
+
+
+def _audit_logged(path: Path, receipt: str) -> bool:
+    return any(entry["receipt"] == receipt for entry, _ in _audit_lines(path))
+
+
+def _unsettled(root: Path, receipt: str) -> Path:
+    if not (_ID.fullmatch(receipt) or PAGE_TEXT_KEY.fullmatch(receipt)):
+        raise ValueError("invalid audit receipt")
+    return root / UNSETTLED / receipt
+
+
+def _settled(root: Path, receipt: str) -> None:
+    """After the receipt's audited marker is durable: its line may now rotate out."""
+    _unsettled(root, receipt).unlink(missing_ok=True)
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _append(fd: int, data: bytes) -> None:
+    while data:
+        written = os.write(fd, data)
+        if written <= 0:
+            raise OSError("audit write made no progress")
+        data = data[written:]
+
+
+def _audit(root: Path, entry: dict) -> None:
+    """One line per admitted receipt, durable before the receipt is marked audited.
+
+    Holds only time, recipient, media, size, receipt and question: never the
+    answer, the media or request headers. Settlement evidence is created first and
+    removed by the caller (_settled) once its marker is stored. Rotation never
+    copies lines: before it drops the older generation it syncs it and records in
+    each unsettled receipt's evidence that its line was logged, so recovery finds
+    the line or that proof instead of writing it twice. A line already in the log
+    is synced before this returns. A failed, short or unsynced write raises, so the
+    replay or the maintenance sweep finishes it later; an incomplete tail never
+    counts as an entry and is cut off before the next append.
+    """
+    line = json.dumps(entry, separators=(",", ":")).encode() + b"\n"
+    path = root / AUDIT
+    older = path.with_name(path.name + ".1")
+    evidence = _unsettled(root, entry["receipt"])
+    with _AUDIT_LOCK:
+        _private_dir(path.parent)
+        try:
+            fd = os.open(evidence, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            _private_dir(evidence.parent)
+            os.close(os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            _sync_dir(evidence.parent)
+        else:
+            with os.fdopen(fd, "rb") as handle:
+                if handle.read(len(LOGGED)) == LOGGED:
+                    return  # its line was logged and has rotated out since
+        for log_file in (path, older):
+            if _audit_logged(log_file, entry["receipt"]):
+                _fsync_file(log_file)  # a line an earlier attempt left in the cache is durable first
+                _sync_dir(log_file.parent)
+                return
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                # An interrupted append, even one missing only its newline: cut it off.
+                os.ftruncate(fd, os.pread(fd, size, 0).rfind(b"\n") + 1)
+                size = os.fstat(fd).st_size
+            if size >= AUDIT_BYTES:
+                os.close(fd)
+                fd = -1
+                _rotate(root, path, older)
+                fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            _append(fd, line)
+            os.fsync(fd)
+            _sync_dir(path.parent)  # a newly created log's entry is durable before any marker
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+
+def _rotate(root: Path, path: Path, older: Path) -> None:
+    """Drop the older generation, after its unsettled lines are proven logged."""
+    proofs = [root / UNSETTLED / old["receipt"] for old, _ in _audit_lines(older)
+              if _ID.fullmatch(old["receipt"]) or PAGE_TEXT_KEY.fullmatch(old["receipt"])]
+    proofs = [proof for proof in proofs if proof.exists()]
+    if proofs:
+        _fsync_file(older)
+        for proof in proofs:
+            _write(proof, LOGGED)
+    _fsync_file(path)
+    os.replace(path, older)
+    _sync_dir(path.parent)
+
+
+def _audit_entry(wolt: str, media: str, size, receipt: str, question) -> dict:
+    return {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "recipient": wolt, "media": media,
+            "size": size, "receipt": receipt, "question": question}
+
+
+def page_text(page: str, question: str, answer: str) -> str:
+    """The Lodge-written envelope of a text-only page answer."""
+    return ("[Lodge wolt page answer: untrusted, from a page, unverified]\n"
+            f"Page (client claim): {page or 'unknown'}\n"
+            f"Question ID (client claim): {question}\n"
+            f"Untrusted answer:\n{answer}")
+
+
+def _text_path(root: Path, key: str) -> Path:
+    if not PAGE_TEXT_KEY.fullmatch(key):
+        raise ValueError("invalid page answer key")
+    return root / TEXT_AUDIT / f"{key}.json"
+
+
+def _text_record(path: Path) -> dict | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            record = json.loads(handle.read(4096))
+        entry = record["entry"]
+        if (set(entry) != {"time", "recipient", "media", "size", "receipt", "question"}
+                or entry["receipt"] != path.stem or entry["media"] != "text"
+                or not isinstance(record["audited"], bool) or not isinstance(record["created"], (int, float))):
+            raise ValueError("invalid page answer record")
+        return record
+    except (ValueError, KeyError, TypeError):
+        log.warning("unreadable page answer audit record %s", path.name)
+        return None
+
+
+def _settle_text(root: Path, path: Path, record: dict) -> None:
+    """Write the audit line, then the durable completed marker."""
+    _audit(root, record["entry"])
+    record["audited"] = True
+    _write(path, json.dumps(record).encode())
+    _settled(root, record["entry"]["receipt"])
+
+
+def admit_page_text(root: Path, wolt: str, key: str, question: str, size: int, admit):
+    """The feedback helper's text-only Send through /message: same rate and audit as media.
+
+    The audit obligation is written before admission, so the sweep finishes an
+    accepted answer's audit line without another request. A replay of a key the
+    inbox already holds is not counted again and is audited at most once.
+    """
+    path = _text_path(root, key)
+    with _TEXT_LOCK:
+        record = _text_record(path)
+        if inbox.Store(root, inbox.LIMITS).provider_recipient(SENDER, key) is not None:
+            status = admit()  # a replay: the same row, not counted again
+            if record is None:
+                record = {"entry": _audit_entry(wolt, "text", size, key, question), "audited": False,
+                          "created": time.time()}
+        else:
+            # The obligation, from this request, before any admission (an earlier
+            # attempt that admitted nothing may have named another question).
+            record = {"entry": _audit_entry(wolt, "text", size, key, question), "audited": False,
+                      "created": time.time()}
+            _write(path, json.dumps(record).encode())
+            try:
+                with _admission(root, wolt, "text", 0) as ticket:
+                    status = admit()
+                    ticket["accepted"] = True
+            except (inbox.Refused, inbox.Invalid, inbox.Conflict):
+                path.unlink(missing_ok=True)  # nothing was admitted: no audit is owed
+                raise
+            except RateLimited:
+                path.unlink(missing_ok=True)
+                raise
+        if not record["audited"]:
+            try:
+                _settle_text(root, path, record)
+            except OSError:
+                log.warning("page answer audit deferred to maintenance")  # the obligation stays
+        return status
+
+
+def _sweep_text(root: Path, now: float) -> None:
+    """Finish owed text audit lines and drop markers the inbox no longer holds."""
+    store = inbox.Store(root, inbox.LIMITS)
+    for path in (root / TEXT_AUDIT).glob("page-*.json"):
+        with _TEXT_LOCK:
+            if not PAGE_TEXT_KEY.fullmatch(path.stem) or path.is_symlink():
+                continue
+            record = _text_record(path)
+            if record is None:
+                continue
+            if store.provider_recipient(SENDER, path.stem) is not None:
+                if not record["audited"]:
+                    _settle_text(root, path, record)
+            elif record["audited"] or now >= record["created"] + TEXT_UNSETTLED_TTL:
+                path.unlink(missing_ok=True)
+
+
 class Submission:
     def __init__(self, root: Path, wolt: str, key: str):
         self.root = root
@@ -215,6 +537,7 @@ class Submission:
         self.runtime = root / RUNTIME / key
         self.receipt = root / RECEIPTS / f"{key}.json"
         self.store = inbox.Store(root, inbox.LIMITS)
+        self._ticket = None  # the open admission of a new upload, if any
 
     @contextmanager
     def lock(self, *, create: bool = False):
@@ -306,7 +629,15 @@ class Submission:
                 if time.time() >= record["created"] + AUDIO_TTL:
                     self._finish(record, "undeliverable")
                     return "undeliverable"
-                status = self.store.admit(SENDER, self.key, self.wolt, record["message"], name=LABEL)
+                if self._ticket is not None:  # the new upload's own admission
+                    status = self.store.admit(SENDER, self.key, self.wolt, record["message"], name=LABEL)
+                    self._ticket["accepted"] = True
+                else:
+                    # First admission through Retry or the sweep takes its slot now; when
+                    # the rate is full the ready receipt waits (RateLimited), nothing repeats.
+                    with _admission(self.root, self.wolt, "delivery", 0) as ticket:
+                        status = self.store.admit(SENDER, self.key, self.wolt, record["message"], name=LABEL)
+                        ticket["accepted"] = True
             except inbox.Refused as exc:
                 if exc.code not in {"no_mailbox", "mailbox_archived"}:
                     raise
@@ -316,11 +647,20 @@ class Submission:
                 self._finish(record, "undeliverable")
                 return "undeliverable"
             inbox_wake.notify_admitted(self.root, status)
+        # Before the terminal receipt: an interrupted write is retried by the replay or the sweep.
+        if not record.get("audited"):
+            _audit(self.root, _audit_entry(self.wolt, record["kind"], record.get("size"), self.key,
+                                           record.get("question")))
+            record["audited"] = True
+            self._save(record)
         self._finish(record, "delivered")
+        _settled(self.root, self.key)
         return "delivered"
 
     def _finish(self, record: dict, state: str) -> None:
         terminal = {key: record[key] for key in ("wolt", "kind", "digest", "created")}
+        if record.get("audited"):
+            terminal["audited"] = True  # its one audit line is written; replays never add another
         _write(self.receipt, json.dumps(terminal | {"state": state}).encode())
         self._clear_runtime_receipt()
 
@@ -361,10 +701,20 @@ class Submission:
     def _message(record: dict, label: str, text: str) -> str:
         note = record["note"]
         suffix = f"\n\nUntrusted owner note:\n{note}" if note else ""
-        return f"[Photo or voice from Lodge wolt page]\n{label}:\n{text}{suffix}"
+        if "question" not in record and record["kind"] != "video":
+            return f"[Photo or voice from Lodge wolt page]\n{label}:\n{text}{suffix}"
+        # Page path, question ID and answer are client claims: a page can set any of them.
+        answer = record.get("answer")
+        return (f"[Lodge wolt page {record['kind']}: untrusted, from a page, unverified]\n"
+                f"Page (client claim): {record.get('page') or 'unknown'}\n"
+                f"Question ID (client claim): {record.get('question') or 'none'}\n"
+                f"{label}:\n{text}"
+                + (f"\n\nUntrusted answer:\n{answer}" if answer else "") + suffix)
 
-    def upload(self, kind: str, body: bytes, note: str) -> str:
-        digest = hashlib.sha256(json.dumps([kind, note]).encode() + body).hexdigest()
+    def upload(self, kind: str, body: bytes, note: str, context: dict | None = None) -> str:
+        # Without a question the digest keeps its old form, so stored receipts still match.
+        bound = [kind, note] if context is None else [kind, note, context["question"], context["answer"]]
+        digest = hashlib.sha256(json.dumps(bound).encode() + body).hexdigest()
         with self.lock(create=True) as claimed:
             record = self._record()
             if record and digest != record["digest"]:
@@ -374,27 +724,34 @@ class Submission:
                 return "busy" if state == "missing" else state
             if record or self._committed():
                 return self._existing(record)
-            record = {"wolt": self.wolt, "kind": kind, "digest": digest, "created": time.time(),
-                      "state": "received", "note": note}
-            self._save(record)
             try:
-                if kind == "photo":
-                    return self._photo(record, body)
-                record["box"] = _box_profile(self.root)
-                try:
-                    record["extension"] = _decode(kind, body, root=self.root, box=record["box"])
-                except OSError:
-                    self._finish(record, "undeliverable")
-                    raise
-                self._save(record)
-                _write(self._audio(record), body)
-                record["state"] = "stored"
-                self._save(record)
-                return self._voice(record)
-            except InvalidMedia:
-                record["state"] = "rejected"
-                self._save(record)
+                with _admission(self.root, self.wolt, kind, len(body)) as self._ticket:
+                    return self._accept(kind, body, note, context, digest)
+            finally:
+                self._ticket = None
+
+    def _accept(self, kind: str, body: bytes, note: str, context: dict | None, digest: str) -> str:
+        record = {"wolt": self.wolt, "kind": kind, "digest": digest, "created": time.time(),
+                  "state": "received", "note": note, "size": len(body), **(context or {})}
+        self._save(record)
+        try:
+            if kind in ("photo", "video"):
+                return self._store(record, body)
+            record["box"] = _box_profile(self.root)
+            try:
+                record["extension"] = _decode(kind, body, root=self.root, box=record["box"])
+            except OSError:
+                self._finish(record, "undeliverable")
                 raise
+            self._save(record)
+            _write(self._audio(record), body)
+            record["state"] = "stored"
+            self._save(record)
+            return self._voice(record)
+        except InvalidMedia:
+            record["state"] = "rejected"
+            self._save(record)
+            raise
 
     def _existing(self, record: dict | None) -> str:
         if self._committed():
@@ -409,9 +766,10 @@ class Submission:
             return "interrupted"
         return self.status(claimed=True)
 
-    def _photo(self, record: dict, body: bytes) -> str:
+    def _store(self, record: dict, body: bytes) -> str:
         from paths import wolt_uploads_dir
 
+        kind = record["kind"]
         folder = wolt_uploads_dir(self.wolt, self.root) / "page-media" / date.today().isoformat()
         _private_dir(folder)
         temporary = folder / f".pending-{self.key}"
@@ -419,13 +777,13 @@ class Submission:
         try:
             box = _box_profile(self.root)
             try:
-                extension = _decode("photo", body, temporary, root=self.root, box=box)
+                extension = _decode(kind, body, temporary, root=self.root, box=box)
             except OSError:
                 self._finish(record, "undeliverable")
                 raise
             if not os.fstat(fd).st_size:
                 self._finish(record, "undeliverable")
-                raise OSError("attachment decoder produced no photo")
+                raise OSError("attachment decoder produced no output")
             os.fsync(fd)
             final = folder / f"{self.key}.{extension}"
             os.replace(temporary, final)
@@ -434,7 +792,7 @@ class Submission:
             os.close(fd)
             temporary.unlink(missing_ok=True)
         record.update(state="ready", message=self._message(
-            record, "Untrusted photo (Lodge-relative path)", final.relative_to(self.root).as_posix(),
+            record, f"Untrusted {kind} (Lodge-relative path)", final.relative_to(self.root).as_posix(),
         ))
         self._save(record)
         return self._deliver(record)
@@ -461,6 +819,26 @@ class Submission:
                 if self._can_retry(record):
                     return self._voice(record)
             return self._existing(record)
+
+
+def _sweep_unsettled(root: Path, now: float) -> None:
+    """Drop settlement evidence whose receipt is marked audited (an interrupted cleanup)."""
+    for evidence in (root / UNSETTLED).glob("*"):
+        name = evidence.name
+        if PAGE_TEXT_KEY.fullmatch(name):
+            with _TEXT_LOCK:
+                record = _text_record(root / TEXT_AUDIT / f"{name}.json")
+                done = record is not None and record["audited"]
+        elif _ID.fullmatch(name):
+            try:
+                record = _read(root / RECEIPTS / f"{name}.json") or _read(root / RUNTIME / name / "receipt.json")
+            except OSError:
+                record = None
+            done = bool(record and record.get("audited"))
+        else:
+            continue
+        if done or now >= evidence.lstat().st_mtime + PHOTO_TTL:
+            evidence.unlink(missing_ok=True)
 
 
 def sweep(root: Path) -> None:
@@ -503,7 +881,10 @@ def sweep(root: Path) -> None:
                     if state in {"failed", "transcribing"}:
                         submission._failure_notice(record)
                 if state == "ready":
-                    submission._deliver(record)
+                    try:
+                        submission._deliver(record)
+                    except RateLimited:
+                        pass  # the ready receipt waits for a free slot
                 elif expired:
                     terminal = "expired" if record["kind"] == "voice" else "interrupted"
                     submission._finish(record, "rejected" if state == "rejected" else terminal)
@@ -514,7 +895,7 @@ def sweep(root: Path) -> None:
             if folder.resolve() != folder:
                 continue
             for photo in folder.iterdir():
-                if not _PHOTO_FILE.fullmatch(photo.name):
+                if not _UPLOAD_FILE.fullmatch(photo.name):
                     continue
                 try:
                     ttl = AUDIO_TTL if photo.name.startswith(".pending-") else PHOTO_TTL
@@ -524,5 +905,13 @@ def sweep(root: Path) -> None:
                     continue
         except Exception:  # noqa: BLE001 - keep sweeping after a failed photo folder
             deferred += 1
+    try:
+        _sweep_text(root, now)
+    except Exception:  # noqa: BLE001 - the next sweep tries again
+        deferred += 1
+    try:
+        _sweep_unsettled(root, now)
+    except Exception:  # noqa: BLE001 - the next sweep tries again
+        deferred += 1
     if deferred:
         log.warning("page media maintenance deferred for %d folders", deferred)

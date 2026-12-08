@@ -78,15 +78,18 @@
     feedback.textContent = '';
     const summary = document.createElement('p');
     summary.textContent = `${file.name} · ${Math.ceil(file.size / 1000)} KB`;
-    const media = document.createElement(kind === 'photo' ? 'img' : 'audio');
+    const media = document.createElement({ photo: 'img', voice: 'audio', video: 'video' }[kind]);
     if (kind === 'photo') media.alt = 'Selected photo preview';
     else media.controls = true;
+    if (kind === 'video') media.playsInline = true;
     media.addEventListener('error', () => media.remove(), { once: true });
     objectURL = URL.createObjectURL(file);
     media.src = objectURL;
     preview.append(summary, media);
-    disclosure.textContent = kind === 'photo'
-      ? `${display} receives a photo with its metadata removed and your note. The upload expires after 30 days unless moved into work.`
+    disclosure.textContent = kind === 'video'
+      ? `${display} receives a private copy of the video with its container and stream metadata removed, and your note. The upload expires after 30 days unless moved into work.`
+      : kind === 'photo'
+      ? `${display} receives a private photo with its metadata removed and your note. The upload expires after 30 days unless moved into work.`
       : `The configured transcription service receives the recording. ${display} receives the transcript and your note. Audio is deleted after transcription succeeds, or within 24 hours if it fails.`;
     disclosure.hidden = false;
     refresh();
@@ -161,8 +164,15 @@
         options.headers = { 'Content-Type': 'application/octet-stream', 'X-Wolt-Note': encodedNote };
       }
       const response = await fetch(`/wolts/${encodeURIComponent(name)}/media/${pending.id}/${action}`, options);
-      if (response.status === 403) finish('Photo and voice are unavailable here.');
+      if (response.status === 403) finish('Attachments are unavailable here.');
       else if (response.status === 404) finish('Recipient unavailable.');
+      else if ([429, 507].includes(response.status)) {
+        // Nothing was received: the same attachment and ID can be submitted again.
+        state = 'missing';
+        feedback.textContent = response.status === 429
+          ? 'Too many attachments this minute. Wait a minute, then submit again.'
+          : 'Lodge attachment storage is full. Nothing was queued.';
+      }
       else if ([400, 413].includes(response.status)) acceptState('rejected');
       else acceptState((await response.json()).state);
     } catch {

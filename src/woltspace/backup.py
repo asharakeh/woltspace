@@ -92,6 +92,11 @@ EXCLUDED_PATH_SUFFIXES = (
     ".space/page-media-runtime",
 )
 
+#: Page-media videos stay out of every backup, full ones included. The receipt
+#: and the inbox entry are kept, so a restore names each clip it lost.
+PAGE_MEDIA_VIDEO_SUFFIXES = (".mp4", ".mov")
+PAGE_MEDIA_RECEIPTS = ".space/page-media-receipts"
+
 #: The lodge's own database goes in as an in-memory snapshot: one member,
 #: consistent even while the lodge writes. Its live `-wal` and `-shm` stay out
 #: (above). Only the lodge's: another SQLite file's `-wal` holds committed rows,
@@ -298,6 +303,8 @@ class RestoreResult:
     entries: int
     #: What the restore changed so the copy cannot act on the source: see `disarm`.
     disarmed: dict = field(default_factory=dict)
+    #: Receipt ids of page videos whose clip backups never carry.
+    lost_videos: list = field(default_factory=list)
 
 
 def _rel(root: Path, path: Path) -> str:
@@ -339,8 +346,9 @@ def _dir_excluded(name: str, rel: str, path: Path) -> bool:
 def _file_excluded(name: str, rel: str) -> bool:
     if name in EXCLUDED_FILE_NAMES or name.endswith(EXCLUDED_FILE_SUFFIXES):
         return True
-    if "/.state/uploads/page-media/" in rel and name.startswith(".pending-"):
-        return True
+    if "/.state/uploads/page-media/" in rel and (name.startswith(".pending-")
+                                                 or name.endswith(PAGE_MEDIA_VIDEO_SUFFIXES)):
+        return True  # page videos never leave the machine; their receipts do
     return _path_excluded(rel)
 
 
@@ -1694,7 +1702,27 @@ def restore_backup(
         manifest=manifest,
         entries=len([m for m in members if m.name not in _META_NAMES]),
         disarmed=disarmed,
+        lost_videos=lost_page_videos(wolts_dir),
     )
+
+
+def lost_page_videos(wolts_dir: Path) -> list[str]:
+    """Delivered page videos whose clip is not in this tree: every one after a restore."""
+    lost = []
+    folder = wolts_dir / PAGE_MEDIA_RECEIPTS
+    for receipt in sorted(folder.glob("*.json")) if folder.is_dir() and not folder.is_symlink() else ():
+        try:
+            record = json.loads(receipt.read_bytes()[:32 * 1024])
+            wolt = record["wolt"]
+            if (record.get("kind") != "video" or record.get("state") != "delivered"
+                    or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", wolt)):
+                continue
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        uploads = wolts_dir / wolt / ".state" / "uploads" / "page-media"
+        if not any(uploads.glob(f"*/{receipt.stem}.*")):
+            lost.append(receipt.stem)
+    return lost
 
 
 @contextmanager
@@ -1870,6 +1898,11 @@ def restore_lines(result: RestoreResult) -> list[str]:
         lines.append(
             f"left out: {left['files']} files ({human_bytes(left['bytes'])}) were not in this "
             f"slim backup — named in {left['listed_in']}"
+        )
+    if result.lost_videos:
+        lines.append(
+            f"page videos lost: {len(result.lost_videos)} clip(s) are never backed up; their "
+            f"receipts and inbox entries came back: {', '.join(result.lost_videos)}"
         )
     lines.extend(disarm_lines(result))
     lines.extend(reprovision_lines(manifest))

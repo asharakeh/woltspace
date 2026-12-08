@@ -10,7 +10,7 @@
   </header>
   {% if page_media_enabled %}
   <details class="wolt-card-panel wolt-media" id="wolt-media">
-    <summary>Send photo or voice</summary>
+    <summary>Send photo, voice or video</summary>
     <form data-media-form>
       <p data-media-recipient></p>
       <div class="wolt-media-pickers">
@@ -18,9 +18,13 @@
           <input type="file" accept="image/*" capture="environment" data-media-kind="photo">
           <small>Still JPEG, PNG, HEIC, HEIF or WebP · 15 MB · 40 MP</small>
         </label>
-        <label>Record or choose audio
-          <input type="file" accept="audio/*" capture data-media-kind="voice">
+        <label>Choose audio
+          <input type="file" accept="audio/*" data-media-kind="voice">
           <small>M4A/AAC, WebM/Opus, Ogg/Opus or MP3 · 20 MB · 10 minutes</small>
+        </label>
+        <label>Choose existing video
+          <input type="file" accept="video/*" data-media-kind="video">
+          <small>MOV or MP4, H.264 or HEVC with AAC · 20 MB · 60 seconds</small>
         </label>
       </div>
       <div data-media-preview></div>

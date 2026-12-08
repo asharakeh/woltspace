@@ -100,6 +100,70 @@ def validate_voice(source):
     return {"format": extension, "codec": codec, "duration_s": math.ceil(max(end - start, duration))}
 
 
+def remux_video(source, destination):
+    """Copy one H.264/HEVC track and at most one AAC track into a fresh file.
+
+    No decoding. Only the chosen streams' packets are copied: no container,
+    stream or QuickTime mdta metadata, so location and device keys stay behind.
+    The duration comes from packet timestamps, never from the header.
+    """
+    import av
+
+    data = source.read(20_000_001)
+    if len(data) > 20_000_000:
+        raise ValueError("clip too large")
+    if data[4:8] != b"ftyp":
+        raise ValueError("unsupported video container")
+    output_format = "mov" if data[8:12] == b"qt  " else "mp4"
+    options = {"protocol_whitelist": "pipe", "format_whitelist": "mov,mp4,m4a,3gp,3g2,mj2",
+               "codec_whitelist": "h264,hevc,aac", "enable_drefs": "0", "probesize": "5000000",
+               "analyzeduration": "5000000", "threads": "1"}
+    try:
+        with av.open(BytesIO(data), mode="r", format="mov", options=options) as clip:
+            video = [s for s in clip.streams.video]
+            audio = [s for s in clip.streams.audio]
+            # Timed metadata and other data tracks (phone location among them) are dropped.
+            if (len(video) != 1 or len(audio) > 1
+                    or video[0].codec_context is None or video[0].codec_context.name not in ("h264", "hevc")
+                    or any(a.codec_context is None or a.codec_context.name != "aac" for a in audio)):
+                raise ValueError("invalid video streams")
+            chosen = [*video, *audio]
+            with av.open(destination, mode="w", format=output_format) as output:
+                streams = {}
+                for stream in chosen:
+                    copy = output.add_stream_from_template(stream)
+                    copy.metadata.clear()
+                    streams[stream.index] = copy
+                output.metadata.clear()
+                spans = {}
+                for packet in clip.demux(*chosen):
+                    if packet.size == 0:
+                        continue
+                    ticks = packet.duration
+                    if packet.pts is None or not packet.time_base or ticks is None or ticks <= 0:
+                        raise ValueError("unknown packet duration")
+                    start = packet.pts * packet.time_base
+                    end = start + ticks * packet.time_base
+                    first, last, total = spans.get(packet.stream.index, (start, end, 0))
+                    span = (min(first, start), max(last, end), total + ticks * packet.time_base)
+                    spans[packet.stream.index] = span
+                    # Each stream and the whole presentation (an offset track widens it).
+                    whole = (min(first for first, _, _ in spans.values()),
+                             max(last for _, last, _ in spans.values()))
+                    if max(span[1] - span[0], span[2], whole[1] - whole[0]) > 60:
+                        raise ValueError("clip exceeds sixty seconds")
+                    packet.stream = streams[packet.stream.index]
+                    output.mux(packet)
+            if video[0].index not in spans:
+                raise ValueError("empty video stream")
+    except av.FFmpegError:
+        raise ValueError("invalid video") from None
+    whole = (max(last for _, last, _ in spans.values()) - min(first for first, _, _ in spans.values()))
+    duration = max(whole, *(max(last - first, total) for first, last, total in spans.values()))
+    return {"format": output_format, "video": video[0].codec_context.name,
+            "audio": "aac" if audio else None, "duration_s": math.ceil(duration)}
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "photo":
@@ -108,6 +172,12 @@ if __name__ == "__main__":
             output_limit = 256 * 1024**2
             resource.setrlimit(resource.RLIMIT_FSIZE, (output_limit, output_limit))
             verdict = {"extension": normalize_photo(sys.stdin.buffer, sys.argv[2])}
+        elif sys.argv[1] == "video":
+            resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
+            resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (24 * 1024**2, 24 * 1024**2))
+            resource.setrlimit(resource.RLIMIT_NPROC, (8, 8))
+            verdict = remux_video(sys.stdin.buffer, sys.argv[2])
         else:
             resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
             resource.setrlimit(resource.RLIMIT_CPU, (10, 10))

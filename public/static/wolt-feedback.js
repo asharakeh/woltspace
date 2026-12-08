@@ -26,8 +26,9 @@
   const ACCEPT = { photo: 'image/*', video: 'video/*', voice: 'audio/*' };
   const DEVICE = { photo: 'Camera', video: 'Camera and microphone', voice: 'Microphone' };
   const RECORD_TYPES = {
-    video: ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a', 'video/mp4'],
-    voice: ['audio/mp4', 'audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/webm'],
+    // A container alone can select a codec the server does not accept.
+    video: ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a'],
+    voice: ['audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus', 'audio/ogg;codecs=opus'],
   };
   const STYLE = `
 .wf{font:inherit;color:inherit;display:grid;gap:.75em}
@@ -462,7 +463,7 @@
         case 'busy': say('Still being handled. Check status before sending again.'); break;
         case 'failed_retryable': case 'uncertain_retryable':
           state = 'retryable';  // same receipt: Retry transcribes the stored recording again
-          say('Voice transcription did not finish. The wolt was told. Use Retry transcription when ready.'); break;
+          say('Voice transcription did not finish. Use Retry transcription when ready.'); break;
         case 'rejected': finish('The attachment did not pass the format, size or duration checks. Choose another.', false); break;
         case 'interrupted': case 'expired': case 'undeliverable': finish('The attachment could not be queued.', false); break;
         case 'missing': say('No receipt was found. Use Send again to resend the same answer.'); break;

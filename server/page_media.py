@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date
 from pathlib import Path
 
@@ -32,6 +32,12 @@ AUDIO_TTL = 24 * 60 * 60
 PHOTO_TTL = 30 * AUDIO_TTL
 SANDBOX_TMP_BYTES = 16 * 1024**2  # Private worker scratch space, 16 MiB.
 RUNTIME = ".space/page-media-runtime"
+LOCKS = f"{RUNTIME}/locks"
+VOICE_BUDGET = f"{RUNTIME}/voice-budget.json"
+FAILED_RECEIPTS = f"{RUNTIME}/failed-receipts"
+RECEIPT_LIMIT = 4096  # In-flight and temporary receipt entries per lodge.
+RECEIPT_BYTES = 32 * 1024
+RECEIPT_RESERVE = 2 * RECEIPT_BYTES  # Existing and temporary copies during atomic writes.
 RECEIPTS = ".space/page-media-receipts"
 AUDIT = ".space/page-media-audit.log"
 AUDIT_BYTES = 1024**2  # Rotated to one ".1" generation past this size.
@@ -47,6 +53,8 @@ UNSETTLED = ".space/page-media-audit-unsettled"
 LOGGED = b"logged\n"
 RATE_LIMIT = 10  # Accepted submissions per recipient in RATE_WINDOW seconds.
 RATE_WINDOW = 60
+VOICE_RATE_LIMIT = 10  # Transcription attempts per lodge in RATE_WINDOW seconds.
+VOICE_ATTEMPTS = 3  # Initial attempt and owner retries for one receipt.
 STORAGE_BYTES = 2_000_000_000  # Spooled, pending and retained page media, all wolts.
 # The most a worker may write for one submission (its RLIMIT_FSIZE); voice keeps the upload itself.
 OUTPUT_CEILING = {"photo": 256 * 1024**2, "video": 24 * 1024**2, "voice": 0}
@@ -63,6 +71,7 @@ _AUDIT_LOCK = threading.Lock()
 _TEXT_LOCK = threading.Lock()
 _accepted: dict[tuple[str, str], deque] = {}
 _active: dict[tuple[str, str], int] = {}
+_pending_receipts: dict[Path, int] = {}
 _reserved = 0
 log = logging.getLogger(__name__)
 
@@ -122,7 +131,7 @@ def _read(path: Path) -> dict | None:
         return None
     try:
         with os.fdopen(fd, "rb") as handle:
-            record = json.loads(handle.read(32 * 1024))
+            record = json.loads(handle.read(RECEIPT_BYTES))
         created = record["created"]
         if (not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", record["wolt"])
                 or record["kind"] not in _KINDS
@@ -133,6 +142,7 @@ def _read(path: Path) -> dict | None:
                 or not re.fullmatch(r"[0-9a-f]{64}", record["digest"])
                 or type(created) not in (int, float) or not math.isfinite(created)
                 or not isinstance(record["state"], str)
+                or type(record.get("attempts", 0)) is not int or record.get("attempts", 0) < 0
                 or ("extension" in record and record["extension"] not in (*_VOICE_CODECS, "aac"))
                 or (record["state"] == "ready" and not isinstance(record.get("message"), str))):
             raise ValueError("invalid receipt")
@@ -287,6 +297,12 @@ def _recent(root: Path, wolt: str) -> deque:
     return recent
 
 
+def _receipt_count(root: Path) -> int:
+    runtime = sum(bool(_ID.fullmatch(path.name)) for path in (root / RUNTIME).glob("*"))
+    failed = sum(bool(_ID.fullmatch(path.stem)) for path in (root / FAILED_RECEIPTS).glob("*.json"))
+    return runtime + failed
+
+
 @contextmanager
 def _admission(root: Path, wolt: str, kind: str, body_size: int):
     """Admit one new submission: the recipient's rate and the shared disk quota.
@@ -297,13 +313,17 @@ def _admission(root: Path, wolt: str, kind: str, body_size: int):
     rejected or unavailable submission releases both and counts for nothing.
     """
     global _reserved
-    size = body_size + OUTPUT_CEILING.get(kind, 0)
+    media = kind in _KINDS
+    size = body_size + OUTPUT_CEILING.get(kind, 0) + (RECEIPT_RESERVE if media else 0)
     slot = (str(root), wolt)
     with _ADMISSION:
         if len(_recent(root, wolt)) + _active.get(slot, 0) >= RATE_LIMIT:
             raise RateLimited("too many page submissions")
-        if kind in _KINDS and _usage(root) + _reserved + size > STORAGE_BYTES:
-            raise StorageFull("page media storage is full")
+        if media:
+            pending = _pending_receipts.get(root, 0)
+            if _receipt_count(root) + pending >= RECEIPT_LIMIT or _usage(root) + _reserved + size > STORAGE_BYTES:
+                raise StorageFull("page media storage is full")
+            _pending_receipts[root] = pending + 1
         _active[slot] = _active.get(slot, 0) + 1
         _reserved += size
     ticket = {"accepted": False}  # set only by an actual inbox admission
@@ -313,8 +333,73 @@ def _admission(root: Path, wolt: str, kind: str, body_size: int):
         with _ADMISSION:
             _reserved -= size
             _active[slot] -= 1
+            if media:
+                pending = _pending_receipts[root] - 1
+                if pending:
+                    _pending_receipts[root] = pending
+                else:
+                    _pending_receipts.pop(root)
             if ticket["accepted"]:
                 _recent(root, wolt).append(time.monotonic())
+
+
+@contextmanager
+def _file_lock(path: Path, *, create: bool = False, wait: bool = False):
+    # Stable bounded lock files live independently of any receipt directory.
+    if create:
+        _private_dir(path.parent)
+    try:
+        fd = os.open(path, os.O_NOFOLLOW | (os.O_CREAT | os.O_RDWR if create else os.O_RDONLY), 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield True  # read-only status on a stripe no writer has used yet
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                raise
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _reserve_voice_attempt(root: Path) -> None:
+    """Consume a lodge-wide slot before invoking a transcription adapter."""
+    path = root / VOICE_BUDGET
+    with _file_lock(root / LOCKS / "voice-budget", create=True, wait=True) as claimed:
+        if not claimed:
+            raise OSError("transcription budget lock unavailable")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as handle:
+                attempts = json.loads(handle.read(4096))
+            if not isinstance(attempts, list) or any(
+                    type(stamp) not in {int, float} or not math.isfinite(stamp) for stamp in attempts):
+                raise ValueError("invalid transcription budget")
+        except (OSError, ValueError, OverflowError, RecursionError):
+            attempts = []
+        now = time.time()
+        recent = [stamp for stamp in attempts if 0 <= now - stamp < RATE_WINDOW]
+        if len(recent) >= VOICE_RATE_LIMIT:
+            raise RateLimited("too many transcription attempts")
+        _write(path, json.dumps([*recent, now]).encode())
+
+
+def _prune_runtime(directory: Path) -> None:
+    try:
+        directory.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno != errno.ENOTEMPTY:
+            raise
+    else:
+        _sync_dir(directory.parent)
 
 
 def _audit_lines(path: Path) -> list[tuple[dict, bytes]]:
@@ -543,36 +628,18 @@ class Submission:
         self.wolt = wolt
         self.key = key
         self.runtime = root / RUNTIME / key
+        self.lock_path = root / LOCKS / hashlib.blake2s(key.encode(), digest_size=1).hexdigest()
         self.receipt = root / RECEIPTS / f"{key}.json"
+        self.failed_receipt = root / FAILED_RECEIPTS / f"{key}.json"
         self.store = inbox.Store(root, inbox.LIMITS)
         self._ticket = None  # the open admission of a new upload, if any
 
-    @contextmanager
     def lock(self, *, create: bool = False):
-        # Unlinking this inode could split the lock between a caller holding
-        # an open descriptor and a fresh opener.
-        path = self.runtime / "lock"
-        if create:
-            _private_dir(self.runtime)
-        try:
-            fd = os.open(path, os.O_NOFOLLOW | (os.O_CREAT | os.O_RDWR if create else os.O_RDONLY), 0o600)
-        except FileNotFoundError:
-            yield True
-            return
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EAGAIN}:
-                    raise
-                yield False
-            else:
-                yield True
-        finally:
-            os.close(fd)
+        # At most 256 stripes, even when every request uses a new receipt ID.
+        return _file_lock(self.lock_path, create=create)
 
     def _record(self) -> dict | None:
-        record = _read(self.receipt) or _read(self.runtime / "receipt.json")
+        record = _read(self.receipt) or _read(self.failed_receipt) or _read(self.runtime / "receipt.json")
         if record and record["wolt"] != self.wolt:
             raise MediaConflict("submission belongs to another recipient")
         return record
@@ -590,8 +657,13 @@ class Submission:
         return self.runtime / ("audio." + record["extension"])
 
     def _can_retry(self, record: dict) -> bool:
-        return (record.get("extension") in _VOICE_CODECS and time.time() < record["created"] + AUDIO_TTL
-                and self._audio(record).is_file())
+        return (record.get("attempts", 0) < VOICE_ATTEMPTS and record.get("extension") in _VOICE_CODECS
+                and time.time() < record["created"] + AUDIO_TTL and self._audio(record).is_file())
+
+    def _retry_status(self, record: dict, retryable: str) -> str:
+        if record.get("attempts", 0) >= VOICE_ATTEMPTS:
+            return "undeliverable"
+        return retryable if self._can_retry(record) else "expired"
 
     def status(self, *, claimed: bool = False) -> str:
         record = self._record()
@@ -618,14 +690,24 @@ class Submission:
                     return "interrupted"
                 if record["state"] not in {"transcribing", "stored"}:
                     return self._status_for(record)
-            return "uncertain_retryable" if self._can_retry(record) else "expired"
+            return self._retry_status(record, "uncertain_retryable")
         return self._status_for(record)
 
     def _status_for(self, record: dict) -> str:
         state = record["state"]
         if state == "failed" and record["kind"] == "voice" and "extension" in record:
-            return "failed_retryable" if self._can_retry(record) else "expired"
+            return self._retry_status(record, "failed_retryable")
         return state
+
+    def _admit_message(self, sender: str, message: str, *, name: str | None = None):
+        if self._ticket is not None and not self._ticket["accepted"]:
+            status = self.store.admit(sender, self.key, self.wolt, message, name=name)
+            self._ticket["accepted"] = True
+        else:
+            with _admission(self.root, self.wolt, "delivery", 0) as ticket:
+                status = self.store.admit(sender, self.key, self.wolt, message, name=name)
+                ticket["accepted"] = True
+        return status
 
     def _deliver(self, record: dict) -> str:
         # The exact result is written first. If admission was interrupted, a
@@ -637,15 +719,7 @@ class Submission:
                 if time.time() >= record["created"] + AUDIO_TTL:
                     self._finish(record, "undeliverable")
                     return "undeliverable"
-                if self._ticket is not None:  # the new upload's own admission
-                    status = self.store.admit(SENDER, self.key, self.wolt, record["message"], name=LABEL)
-                    self._ticket["accepted"] = True
-                else:
-                    # First admission through Retry or the sweep takes its slot now; when
-                    # the rate is full the ready receipt waits (RateLimited), nothing repeats.
-                    with _admission(self.root, self.wolt, "delivery", 0) as ticket:
-                        status = self.store.admit(SENDER, self.key, self.wolt, record["message"], name=LABEL)
-                        ticket["accepted"] = True
+                status = self._admit_message(SENDER, record["message"], name=LABEL)
             except inbox.Refused as exc:
                 if exc.code not in {"no_mailbox", "mailbox_archived"}:
                     raise
@@ -669,34 +743,45 @@ class Submission:
         terminal = {key: record[key] for key in ("wolt", "kind", "digest", "created")}
         if record.get("audited"):
             terminal["audited"] = True  # its one audit line is written; replays never add another
-        _write(self.receipt, json.dumps(terminal | {"state": state}).encode())
+        if state == "delivered":
+            _write(self.receipt, json.dumps(terminal | {"state": state}).encode())
+        elif time.time() < record["created"] + AUDIO_TTL:
+            _write(self.failed_receipt, json.dumps(terminal | {"state": state}).encode())
         self._clear_runtime_receipt()
 
     def _clear_runtime_receipt(self) -> None:
         (self.runtime / "receipt.json").unlink(missing_ok=True)
         _sync_dir(self.runtime)
+        _prune_runtime(self.runtime)
 
     def _failure_notice(self, record: dict) -> None:
         if record.get("notified"):
             return
         if self.store.provider_recipient("page-media-failure", self.key) != self.wolt:
-            status = self.store.admit(
-                "page-media-failure", self.key, self.wolt,
-                "[Lodge wolt page] Voice transcription failed. Ask the owner whether to retry.",
-            )
+            try:
+                status = self._admit_message(
+                    "page-media-failure",
+                    "[Lodge wolt page] Voice transcription failed. Ask the owner whether to retry.",
+                )
+            except RateLimited:
+                return  # the notice can wait for the next sweep
             inbox_wake.notify_admitted(self.root, status)
         record["notified"] = True
         self._save(record)
 
     def _voice(self, record: dict) -> str:
         audio = self._audio(record)
-        record["state"] = "transcribing"
+        _reserve_voice_attempt(self.root)
+        record.update(state="transcribing", attempts=record.get("attempts", 0) + 1)
         self._save(record)
         try:
             transcript = _transcribe(self.root, audio)
         except (stt.SettingsInvalid, stt.TranscriptionFailed):
             record["state"] = "failed"
             self._save(record)
+            if record["attempts"] >= VOICE_ATTEMPTS:
+                audio.unlink(missing_ok=True)
+                _sync_dir(self.runtime)
             self._failure_notice(record)
             return self._status_for(record)
         record.update(state="ready", message=self._message(record, "Untrusted transcript", transcript))
@@ -723,20 +808,23 @@ class Submission:
         # Without a question the digest keeps its old form, so stored receipts still match.
         bound = [kind, note] if context is None else [kind, note, context["question"], context["answer"]]
         digest = hashlib.sha256(json.dumps(bound).encode() + body).hexdigest()
-        with self.lock(create=True) as claimed:
-            record = self._record()
-            if record and digest != record["digest"]:
-                raise MediaConflict("submission input changed")
-            if not claimed:
-                state = self.status()
-                return "busy" if state == "missing" else state
-            if record or self._committed():
-                return self._existing(record)
-            try:
-                with _admission(self.root, self.wolt, kind, len(body)) as self._ticket:
-                    return self._accept(kind, body, note, context, digest)
-            finally:
-                self._ticket = None
+        known = self._record() or self._committed()
+        admission = nullcontext() if known else _admission(self.root, self.wolt, kind, len(body))
+        try:
+            with admission as self._ticket, self.lock(create=True) as claimed:
+                record = self._record()
+                if record and digest != record["digest"]:
+                    raise MediaConflict("submission input changed")
+                if not claimed:
+                    state = self.status()
+                    return "busy" if state == "missing" else state
+                if record or self._committed():
+                    return self._existing(record)
+                if self._ticket is None:
+                    return "missing"
+                return self._accept(kind, body, note, context, digest)
+        finally:
+            self._ticket = None
 
     def _accept(self, kind: str, body: bytes, note: str, context: dict | None, digest: str) -> str:
         record = {"wolt": self.wolt, "kind": kind, "digest": digest, "created": time.time(),
@@ -755,10 +843,14 @@ class Submission:
             _write(self._audio(record), body)
             record["state"] = "stored"
             self._save(record)
-            return self._voice(record)
+            try:
+                return self._voice(record)
+            except RateLimited:
+                self._audio(record).unlink(missing_ok=True)
+                self._clear_runtime_receipt()
+                raise
         except InvalidMedia:
-            record["state"] = "rejected"
-            self._save(record)
+            self._finish(record, "rejected")
             raise
 
     def _existing(self, record: dict | None) -> str:
@@ -769,7 +861,7 @@ class Submission:
         if record and record["state"] == "ready":
             return self._deliver(record)
         if record and record["kind"] == "voice" and record["state"] in {"stored", "transcribing"}:
-            return "uncertain_retryable" if self._can_retry(record) else "expired"
+            return self._retry_status(record, "uncertain_retryable")
         if record and record["state"] == "received":
             return "interrupted"
         return self.status(claimed=True)
@@ -806,7 +898,9 @@ class Submission:
         return self._deliver(record)
 
     def retry(self) -> str:
-        with self.lock() as claimed:
+        if not self._record():
+            return self.status()
+        with self.lock(create=True) as claimed:
             record = self._record()
             if not claimed or not record or self._committed():
                 return self.status(claimed=claimed)
@@ -849,6 +943,42 @@ def _sweep_unsettled(root: Path, now: float) -> None:
             evidence.unlink(missing_ok=True)
 
 
+def _migrate_failed_receipts(root: Path, now: float) -> None:
+    """Move terminal failures from the old mixed receipt folder into retention."""
+    legacy = root / RECEIPTS
+    marker = root / RUNTIME / "failed-receipts-migrated"
+    if not legacy.is_dir() or legacy.is_symlink() or marker.is_file():
+        return
+    pending = False
+    for path in legacy.glob("*.json"):
+        if not _ID.fullmatch(path.stem) or path.is_symlink():
+            continue
+        try:
+            record = _read(path)
+        except OSError:
+            continue  # do not modify an unreadable legacy receipt
+        if not record or record["state"] not in {"undeliverable", "expired", "rejected", "interrupted"}:
+            continue
+        submission = Submission(root, record["wolt"], path.stem)
+        with submission.lock(create=True) as idle:
+            if not idle:
+                pending = True
+                continue
+            record = _read(path)
+            if not record or record["state"] not in {"undeliverable", "expired", "rejected", "interrupted"}:
+                continue
+            destination = submission.failed_receipt
+            if now < record["created"] + AUDIO_TTL and not destination.exists():
+                _private_dir(destination.parent)
+                os.replace(path, destination)
+                _sync_dir(destination.parent)
+            else:
+                path.unlink()
+            _sync_dir(legacy)
+    if not pending:
+        _write(marker, b"1\n")
+
+
 def sweep(root: Path) -> None:
     """Expire owned files and finish ready inbox results without a provider call."""
     now = time.time()
@@ -858,9 +988,11 @@ def sweep(root: Path) -> None:
             if not _ID.fullmatch(directory.name) or directory.is_symlink():
                 continue
             submission = Submission(root, "", directory.name)
-            with submission.lock() as idle:
+            with submission.lock(create=True) as idle:
                 if not idle:
                     continue
+                # Reclaim per-receipt lock files left by older installations.
+                (directory / "lock").unlink(missing_ok=True)
                 for pending in directory.glob(".pending-write-*"):
                     if now >= pending.lstat().st_mtime + AUDIO_TTL:
                         pending.unlink(missing_ok=True)
@@ -874,11 +1006,12 @@ def sweep(root: Path) -> None:
                 # A crash after publishing the terminal receipt can leave the
                 # private runtime receipt behind. Never replay that stale state.
                 runtime_receipt = directory / "receipt.json"
-                if runtime_receipt.exists() and _read(submission.receipt):
+                if runtime_receipt.exists() and (_read(submission.receipt) or _read(submission.failed_receipt)):
                     submission._clear_runtime_receipt()
                     continue
                 record = _read(runtime_receipt)
                 if not record:
+                    _prune_runtime(directory)
                     continue
                 submission = Submission(root, record["wolt"], directory.name)
                 state = record["state"]
@@ -886,7 +1019,7 @@ def sweep(root: Path) -> None:
                 if record["kind"] == "voice" and "extension" in record:
                     if state == "ready" or expired:
                         submission._audio(record).unlink(missing_ok=True)
-                    if state in {"failed", "transcribing"}:
+                    if not expired and state in {"failed", "transcribing"}:
                         submission._failure_notice(record)
                 if state == "ready":
                     try:
@@ -894,9 +1027,22 @@ def sweep(root: Path) -> None:
                     except RateLimited:
                         pass  # the ready receipt waits for a free slot
                 elif expired:
-                    terminal = "expired" if record["kind"] == "voice" else "interrupted"
-                    submission._finish(record, "rejected" if state == "rejected" else terminal)
+                    submission._clear_runtime_receipt()
         except Exception:  # noqa: BLE001 - isolate a failed receipt from other folders
+            deferred += 1
+    try:
+        _migrate_failed_receipts(root, now)
+    except OSError:
+        deferred += 1
+    for receipt in (root / FAILED_RECEIPTS).glob("*.json"):
+        try:
+            if not _ID.fullmatch(receipt.stem) or receipt.is_symlink():
+                continue
+            with Submission(root, "", receipt.stem).lock(create=True) as idle:
+                if idle and (record := _read(receipt)) and now >= record["created"] + AUDIO_TTL:
+                    receipt.unlink()
+                    _sync_dir(receipt.parent)
+        except OSError:
             deferred += 1
     for folder in root.glob("*/.state/uploads/page-media/????-??-??"):
         try:

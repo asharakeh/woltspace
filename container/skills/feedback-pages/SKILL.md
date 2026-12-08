@@ -58,8 +58,10 @@ Options: `questionId` (required), `inputs` (default `['text']`), `choices`
     `.state/uploads/page-media/`, deleted after 30 days (a photo with its
     metadata removed; a video remuxed with its container and stream metadata
     removed). Move what you need into your work.
-  - voice: the transcript from the configured transcription service. The audio is
-    not kept.
+  - voice: the transcript from the configured transcription service. After a
+    failed transcription the audio stays private for up to 24 hours so the
+    owner can retry while attempts remain. A successful transcription removes
+    the audio.
 
 Match the answer to your question by its question ID. One Send gives one inbox
 entry; a retried Send with the same receipt is not queued twice.
@@ -113,8 +115,9 @@ any page on the origin could use the devices without a prompt.
 | Voice | live: 2 minutes or 19 MB; file: 20 MB and 10 minutes; M4A/AAC, WebM/Opus, Ogg/Opus or MP3 |
 | Video | 20 MB and 60 seconds of packet time (live recording stops at 58 s); MOV or MP4 with H.264 or HEVC and optional AAC; remuxed with container and stream metadata removed |
 | Answer | 4 KB of text with an attachment |
-| Rate | about 10 answers a minute per wolt, text or attachment (`429`, send again after a minute) |
-| Storage | about 2 GB of page media in the Lodge (`507` when full; nothing is deleted early) |
+| Rate | up to 10 answers or voice failure notices a minute per wolt (`429`, try again after a minute) |
+| Transcription | up to 10 attempts per minute across the Lodge and three attempts per recording |
+| Storage | About 2 GB of page media and temporary receipts in the Lodge. In-flight and failed receipts share a cap of 4,096. New uploads receive `507` when either limit is reached. |
 
 Videos are never transcribed and never backed up. A restored Lodge keeps the
 inbox entry and lists the clip as lost.

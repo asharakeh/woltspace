@@ -274,7 +274,7 @@ def test_lost_response_committed_row_wins(lodge):
     assert len(rows(root)) == len(wake) == 1
 
 
-def test_text_and_native_capture_surface(lodge, monkeypatch):
+def test_text_route_kept_and_legacy_media_panel_gone(lodge, monkeypatch):
     client, root, wake = lodge
     monkeypatch.setattr(server_app, "OUTCOME_WAIT", 0)
     assert client.post("/wolts/pal/message", json={"text": "existing text", "key": "text"}).json()["ok"]
@@ -282,10 +282,9 @@ def test_text_and_native_capture_surface(lodge, monkeypatch):
     assert len(wake) == 1
     page = client.get("/w/pal")
     assert page.status_code == 200
-    assert 'capture="environment"' in page.text
-    assert '<input type="file" accept="audio/*" data-media-kind="voice">' in page.text
-    assert '<input type="file" accept="video/*" data-media-kind="video">' in page.text
-    assert "wolt-page-media.js" in page.text
+    assert 'id="wolt-media"' not in page.text and "data-media-kind" not in page.text
+    assert "wolt-page-media.js" not in page.text and 'data-tab="site"' in page.text
+    assert client.get("/static/wolt-page-media.js").status_code == 404
 
 
 def _voice_file(container, codec, frames=2, spacing=960):

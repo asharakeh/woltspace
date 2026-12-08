@@ -25,6 +25,27 @@ ID = "01" * 16
 VOICE = b"OggS" + b"synthetic recording for the Box profile"
 
 
+# Lodge settings and credentials a test run may inherit from the shell (a Home
+# session exports these). Read at run time, they would change what the tests see:
+# a provider key enables transcription, an age recipient encrypts backups. Every
+# WOLTSPACE_* goes; module paths the app read at import are patched per fixture.
+INHERITED_EXACT = {"WOLTS_DIR", "OPENAI_API_KEY"}
+
+
+def clear_inherited(monkeypatch, root):
+    for name in list(os.environ):
+        if name in INHERITED_EXACT or name.endswith("_API_KEY") or name.startswith("WOLTSPACE_"):
+            monkeypatch.delenv(name)
+    # Explicit dummy data roots, never a default lodge under the user's home.
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(root))
+    monkeypatch.setenv("WOLTS_DIR", str(root))
+
+
+@pytest.fixture(autouse=True)
+def no_inherited_lodge_settings(tmp_path, monkeypatch):
+    clear_inherited(monkeypatch, tmp_path)
+
+
 @pytest.fixture
 def lodge(tmp_path, monkeypatch):
     box_profile(tmp_path)
@@ -1393,3 +1414,50 @@ def test_audit_directory_is_synced_before_the_marker(lodge, monkeypatch):
     page_media.sweep(root)  # cached-line recovery: directory synced, then marked
     assert events == ["dir-sync", "dir-sync", "marker", "dir-sync", "marker"]
     assert [line["receipt"] for line in audit_lines(root)] == [first, second]
+
+
+def test_inherited_settings_and_credentials_do_not_reach_the_tests(lodge, tmp_path, monkeypatch):
+    client, root, _ = lodge
+    # What a Home shell exports (synthetic values; the pinned runner starts from an empty env).
+    for name, value in {"OPENAI_API_KEY": "synthetic-inherited", "GROQ_API_KEY": "synthetic-inherited",
+                        "WOLTSPACE_BACKUP_AGE_RECIPIENT": "age1synthetic", "WOLTS_DIR": "/nonexistent/wolts",
+                        "WOLTSPACE_WOLTS_DIR": "/nonexistent/wolts", "WOLTSPACE_WOLT_NAME": "somewolt",
+                        "WOLTSPACE_ISOLATION": "external", "WOLTSPACE_ENTRYPOINT": "1"}.items():
+        monkeypatch.setenv(name, value)
+    clear_inherited(monkeypatch, root)
+    for name in os.environ:
+        assert not name.endswith("_API_KEY"), name
+        assert not name.startswith("WOLTSPACE_") or name == "WOLTSPACE_WOLTS_DIR", name
+    assert os.environ["WOLTSPACE_WOLTS_DIR"] == os.environ["WOLTS_DIR"] == str(root)
+    # No provider key: the voice waits for an owner retry and no provider is called.
+    assert send(client, "voice", headers=HEADERS, content=VOICE).json() == {"state": "failed_retryable"}
+    # No age recipient: the backup is the plain archive the restore tests read.
+    assert create_backup(root, out_dir=tmp_path / "archive").archive.name.endswith(".tar.gz")
+
+
+def test_usage_skips_linked_upload_folders(tmp_path):
+    root, outside = tmp_path / "lodge", tmp_path / "outside"
+    (outside / "page-media").mkdir(parents=True)
+    (outside / "page-media" / "big.bin").write_bytes(b"x" * 5000)
+    own = root / "pal" / ".state" / "uploads" / "page-media" / "2026-12-08"
+    own.mkdir(parents=True)
+    (own / ("ab" * 16 + ".jpg")).write_bytes(b"y" * 7)
+    direct = root / "nunu" / ".state" / "uploads"
+    direct.mkdir(parents=True)
+    (direct / "page-media").symlink_to(outside / "page-media")  # the folder itself is a link
+    ancestor = root / "kiki" / ".state"
+    ancestor.mkdir(parents=True)
+    (ancestor / "uploads").symlink_to(outside)  # an ancestor link leads outside the wolt
+    away = tmp_path / "away"
+    (away / ".state" / "uploads" / "page-media").mkdir(parents=True)
+    (away / ".state" / "uploads" / "page-media" / "big.bin").write_bytes(b"z" * 3000)
+    (root / "lulu").symlink_to(away)  # a linked wolt directory outside the lodge
+    assert page_media._usage(root) == 7
+
+
+def test_wolt_message_malformed_json_is_400(lodge):
+    client, root, _ = lodge
+    (root / "woltspace.json").write_text('{"inbox":{"enabled":false}}')
+    for body in (b"{not json", b"[1, 2]", b'"text"'):
+        response = client.post("/wolts/pal/message", content=body, headers={"Content-Type": "application/json"})
+        assert response.status_code == 400, body

@@ -260,7 +260,15 @@ def _transcribe(root: Path, audio: Path) -> str:
 
 def _usage(root: Path) -> int:
     total = 0
-    folders = [root / RUNTIME, *root.glob("*/.state/uploads/page-media")]
+    folders = [root / RUNTIME]
+    lodge = root.resolve()
+    for folder in root.glob("*/.state/uploads/page-media"):
+        # Only a wolt's own folder inside the lodge: not a link, and not reached
+        # through a linked ancestor (a linked wolt directory included).
+        wolt = folder.parents[2]
+        if folder.is_symlink() or folder.resolve() != lodge / wolt.name / ".state" / "uploads" / "page-media":
+            continue
+        folders.append(folder)
     for folder in folders:
         for directory, _, files in os.walk(folder):
             for name in files:

@@ -1406,8 +1406,13 @@ async def wolt_message(name: str, request: Request):
     safe_wolt = "".join(c for c in name if c.isalnum() or c in "-_")
     if inbox.enabled(WOLTS_DIR):
         return await _terminal_mail(request, safe_wolt)
-    body = await request.json()
-    if isinstance(body, dict) and body.get("page_question") is not None:
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "JSON object required"}, status_code=400)
+    if body.get("page_question") is not None:
         # Page answers need the inbox: its keyed admission is what the rate and audit count.
         return JSONResponse({"ok": False, "status": "unavailable"}, status_code=503)
     session_id = await asyncio.to_thread(_wolt_message_target, safe_wolt)

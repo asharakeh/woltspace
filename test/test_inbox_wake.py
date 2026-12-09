@@ -142,6 +142,14 @@ def test_with_the_inbox_off_there_is_no_locator_and_the_command_is_unchanged(lod
     assert not lodge.calls.prepared
 
 
+def test_an_engine_without_native_input_is_marked_for_pasted_hints(lodge, monkeypatch):
+    # native hints on, but this engine has no native input: its mail must still reach it
+    monkeypatch.setattr(sys.modules["native_adapters"], "prepare", lambda *a: None)
+    sessions.start_session(wolt="pal", name="pal-a-b-c")
+    marker = lodge.calls.spawned[0][1]
+    assert marker["inbox_adapter"] == "paste" and marker["native"] is None
+
+
 @pytest.fixture
 def unresolved(lodge, monkeypatch):
     """A start whose spawn never returned: the attempt stays marked."""

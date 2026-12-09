@@ -1814,15 +1814,12 @@ def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: s
     if not mode:
         return ""
     attempt = lifecycle.new_attempt()
-    adapters = _native_adapters() if mode == "native" else None
-    # {kind, addr: a new private attempt dir, attempt}, or None: no native input
-    native = adapters.prepare(registry.wolts_dir, name, resolve_harness(harness), attempt) if adapters else None
-    if mode == "native" and native is None:
-        # this engine has no native input (Antigravity, or a Codex socket path too long):
-        # its mail comes as a pasted hint, or a running session could never be reached
-        mode = "paste"
+    native = _native_adapters() if mode == "native" else None
     registry.update(name, wolt=wolt, launching={
-        "attempt": attempt, "at": int(time.time()), "inbox_adapter": mode, "native": native})
+        "attempt": attempt, "at": int(time.time()), "inbox_adapter": mode,
+        # {kind, addr: a new private attempt dir, attempt}, or None: no native input
+        "native": native.prepare(registry.wolts_dir, name, resolve_harness(harness), attempt)
+        if native else None})
     return attempt
 
 

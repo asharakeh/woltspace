@@ -90,6 +90,7 @@ EXCLUDED_PATH_SUFFIXES = (
     ".space/lodge.db-wal",
     ".space/lodge.db-shm",
     ".space/page-media-runtime",
+    ".space/native",
 )
 
 #: Page-media videos stay out of every backup, full ones included. The receipt

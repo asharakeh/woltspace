@@ -56,7 +56,7 @@ def lodge(tmp_path, monkeypatch):
     monkeypatch.setattr(sessions, "ensure_site", lambda wolt: None)
     monkeypatch.setattr(sessions, "get_tunnel_url", lambda: "")
     native = types.SimpleNamespace(
-        prepare=lambda root, name, harness, attempt: calls.prepared.append(attempt) or {
+        prepare=lambda root, name, harness, attempt, workdir=None: None if harness == "antigravity" else calls.prepared.append(attempt) or {
             "kind": harness, "addr": str(root / ".space" / name / attempt), "attempt": attempt},
         retire=lambda locator: calls.retired.append(locator["attempt"]),
         deliver=lambda record, hint: calls.delivered.append((record.get("name"), hint, held(tmp_path)))
@@ -133,6 +133,19 @@ def test_publication_needs_the_exact_attempt(lodge):
     assert sessions.publish_runtime(lodge.registry, "pal-a-b-c", "pal", attempt, {"x": 1})
     assert not sessions.publish_runtime(lodge.registry, "pal-a-b-c", "pal", attempt, {"y": 2})
     assert record(lodge, "pal-a-b-c")["runtime"] == {"x": 1}
+
+
+def test_native_mode_launches_an_engine_with_no_native_path_in_paste_mode(lodge):
+    """Antigravity has no native adapter: in native mode it is still hinted, by paste, never
+    left with a native mode and no locator (no hint at all)."""
+    lodge.registry.create("pal-agy", wolt="pal")
+    lodge.registry.create("pal-cc", wolt="pal")
+    attempt = sessions.mark_launching(lodge.registry, "pal-agy", "pal", "antigravity", "native")
+    marker = record(lodge, "pal-agy")["launching"]
+    assert attempt and marker["inbox_adapter"] == "paste" and marker["native"] is None
+    assert not lodge.calls.prepared
+    sessions.mark_launching(lodge.registry, "pal-cc", "pal", "claude", "native")
+    assert record(lodge, "pal-cc")["launching"]["inbox_adapter"] == "native" and lodge.calls.prepared
 
 
 def test_with_the_inbox_off_there_is_no_locator_and_the_command_is_unchanged(lodge, monkeypatch):
@@ -1844,6 +1857,56 @@ def test_a_worker_that_gives_up_behind_another_hint_says_so_once(lodge, wake, no
 
 
 # -- one operation per session across workers; failures bounded; a wait with no callback rechecked --
+
+def test_a_paste_session_busy_for_long_is_looked_at_slowly_and_gets_the_hint_when_ready(lodge, wake, notices,
+                                                                                       monkeypatch):
+    """A paste engine sends no turn-end. After the quick looks, the lane keeps being looked at,
+    slower and slower up to SLOW_CAP, without a second line, and the hint goes in once the
+    session takes input again. Then the budget starts over."""
+    held = []
+    monkeypatch.setattr(inbox_wake, "_timer", lambda delay, fire: held.append((delay, fire)))
+    for table in (inbox_wake._RECHECKS, inbox_wake._TIMERS, inbox_wake._HINTS):
+        table.clear()
+    monkeypatch.setattr(inbox_wake, "_schedule", lambda root, wolt, **k: inbox_wake._wake(root, wolt))
+    monkeypatch.setattr(inbox_wake, "_gone", lambda registry, wolt, name: False)
+    lodge.registry.create("pal-a", wolt="pal")
+    lodge.registry.update("pal-a", attempt="a1", inbox_adapter="paste")
+    monkeypatch.setattr(inbox_wake, "_paste", lambda *a, **k: ("pending", "not_ready"))
+    named = mail(lodge, "k1", route={"session": "pal-a", "chat": None})
+    inbox_wake._wake(str(lodge.root), "pal")
+    delays = []
+    for look in range(inbox_wake.RECHECKS + 6):
+        delay, fire = held.pop()
+        delays.append(delay)
+        fire()
+    assert delays == [inbox_wake.RECHECK] * inbox_wake.RECHECKS + [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+    assert notices.lines == [("queued_not_ready", [named.seq], "pal-a", None)]  # said once, then quiet
+    monkeypatch.setattr(inbox_wake, "_paste", lambda *a, **k: ("submitted", "ok"))
+    held.pop()[1]()  # the next slow look: the input box is back
+    assert wake_state(lodge)["lanes"]["pal-a"]["hinted"]["attempt"] == "a1" and not held
+    assert len(notices.lines) == 1 and not inbox_wake._RECHECKS
+
+
+def test_slow_looks_end_and_the_lane_waits_for_the_next_wake(lodge, wake, notices, monkeypatch):
+    held = []
+    monkeypatch.setattr(inbox_wake, "_timer", lambda delay, fire: held.append(fire))
+    for table in (inbox_wake._RECHECKS, inbox_wake._TIMERS, inbox_wake._HINTS):
+        table.clear()
+    monkeypatch.setattr(inbox_wake, "SLOW_LOOKS", 3)
+    monkeypatch.setattr(inbox_wake, "_schedule", lambda root, wolt, **k: inbox_wake._wake(root, wolt))
+    monkeypatch.setattr(inbox_wake, "_gone", lambda registry, wolt, name: False)
+    lodge.registry.create("pal-a", wolt="pal")
+    lodge.registry.update("pal-a", attempt="a1", inbox_adapter="paste")
+    monkeypatch.setattr(inbox_wake, "_paste", lambda *a, **k: ("pending", "not_ready"))
+    mail(lodge, "k1", route={"session": "pal-a", "chat": None})
+    inbox_wake._wake(str(lodge.root), "pal")
+    looks = 1
+    while held:
+        held.pop()()
+        looks += 1
+    assert looks == 1 + inbox_wake.RECHECKS + 3 and len(notices.lines) == 1
+    assert rows(lodge.root, "SELECT state FROM inbox_messages") == [("queued",)]  # custody kept
+
 
 def test_workers_that_want_the_same_session_share_one_hint_and_later_mail_gets_its_own(lodge, wake, notices,
                                                                                       monkeypatch, timers):

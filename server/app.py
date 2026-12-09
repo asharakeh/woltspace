@@ -261,6 +261,12 @@ async def lifespan(app: FastAPI):
     _start_file_watcher()
     _start_tool_gc()
     tunnel_mgr.start_tunnel()
+    try:
+        import inbox_notice
+        if inbox.enabled(WOLTS_DIR):
+            inbox_notice.start_retry(WOLTS_DIR)
+    except Exception as exc:
+        print(f"[inbox] outcome retry failed to start: {type(exc).__name__}: {exc}")
     try:  # mail admitted just before a crash still gets its wake
         import inbox_wake
         await asyncio.to_thread(inbox_wake.reconcile, WOLTS_DIR)
@@ -286,6 +292,12 @@ async def lifespan(app: FastAPI):
     yield
     media_maintenance.cancel()
     await asyncio.gather(media_maintenance, return_exceptions=True)
+    # Stop retries before the connector host goes away.
+    try:
+        import inbox_notice
+        await asyncio.to_thread(inbox_notice.stop_retry, WOLTS_DIR)
+    except Exception as exc:
+        print(f"[inbox] outcome retry did not stop cleanly: {type(exc).__name__}: {exc}")
     # Watchers first: they are what used to outlive the shutdown window.
     stop_file_watchers()
     try:
@@ -3441,7 +3453,49 @@ async def settings_page(request: Request):
         "harnesses": harnesses,
         "harness_labels": {harness["id"]: harness["label"] for harness in harnesses},
         "idle_timeout": get_idle_timeout(),
+        "flags": await run_in_threadpool(_flags_report_or_none),
     })
+
+
+def _flags_report_or_none() -> dict | None:
+    """The Settings page shows everything else even when the flag report fails."""
+    try:
+        return _flags_report()
+    except Exception:  # the panel says so; the page stays up
+        import logging
+
+        logging.getLogger(__name__).exception("flag report failed")
+        return None
+
+
+# Flags read once at start are reported as the server saw them then. Only those keys
+# are kept (an absent key stays absent): never the rest of the environment.
+_BOOT_FLAG_KEYS = ("WOLTSPACE_SHARING_ENABLED", "WOLTSPACE_PUBLIC_TUNNEL")
+
+
+def _boot_flag_env(environ) -> dict[str, str]:
+    return {key: environ[key] for key in _BOOT_FLAG_KEYS if key in environ}
+
+
+_ENV_AT_BOOT = _boot_flag_env(os.environ)
+
+
+def _flags_report() -> dict:
+    """This server's own view of the lodge flags: its environment (read at boot or per
+    use, as each row says) and woltspace.json now. Settings and `woltspace flags` share it.
+    Lodge scope only: the route sits behind the same host guard as the Settings page."""
+    import flag_registry
+
+    environ = flag_registry.sampled(_ENV_AT_BOOT, os.environ)
+    return flag_registry.build_report(
+        flag_registry.load_config(WOLTS_DIR), environ,
+        environment="server environment", observed=flag_registry.LIVE, scopes=("lodge",))
+
+
+@app.get("/api/flags")
+async def flags_report():
+    """Read-only: there is no route that changes a flag."""
+    return JSONResponse(await run_in_threadpool(_flags_report), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/w/{wolt_name}")
@@ -3550,9 +3604,16 @@ async def teams_message(request: Request):
 
 
 async def _teams_owner(request: Request) -> bool:
+    """With an owner address set (WOLTSPACE_TEAMS_OWNER_HOST), only its verified owner; a value
+    that cannot serve as one still refuses. With none set, team settings and rooms have the
+    reach of the rest of the Lodge page: the request already passed the host and origin guard,
+    like the routes that start sessions."""
+    if not os.getenv("WOLTSPACE_TEAMS_OWNER_HOST", "").strip():
+        return True
+    owner_host = _teams_owner_hostname()
     return await run_in_threadpool(
         teams_owner.allowed, request.headers, tunnel_mgr.get_tunnel_mode(),
-        owner_host=_teams_owner_hostname(), write=request.method not in _READ_ONLY_HTTP_METHODS,
+        owner_host=owner_host, write=request.method not in _READ_ONLY_HTTP_METHODS,
     )
 
 

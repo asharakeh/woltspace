@@ -20,10 +20,12 @@ def _text():
 def test_both_tool_installs_take_only_the_managed_pin():
     text = _text()
     assert re.search(r"^ARG WOLTSPACE_PYTHON_VERSION=3\.13(\.\d+)?$", text, re.M)
-    installs = re.findall(r"uv tool install ([^;]*)", text)
+    installs = re.findall(r"uv tool install ([^;\n]*)", text)
     # The dev wheel and the PyPI release both.
-    assert [i for i in installs if "/tmp/local-src" in i] and [i for i in installs if "woltspace==" in i]
-    for args in installs:
+    woltspace_installs = [i for i in installs if "/tmp/local-src" in i or "woltspace==" in i]
+    assert len(woltspace_installs) == 2
+    assert [i for i in woltspace_installs if "/tmp/local-src" in i] and [i for i in woltspace_installs if "woltspace==" in i]
+    for args in woltspace_installs:
         # A bare pin takes a system 3.13 if the base image ships one, and a
         # download would land in root's own data dir, which node cannot read.
         assert args.startswith('--managed-python --no-python-downloads --python "$WOLTSPACE_PYTHON_VERSION" '), args

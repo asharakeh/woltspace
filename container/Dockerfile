@@ -32,16 +32,22 @@ FROM node:22-slim AS codex
 RUN npm install -g @openai/codex
 
 # --- Stage: opencode ---
-# Same pattern. Update opencode: docker build --no-cache-filter=opencode ...
-# UNVERIFIED: npm package name `opencode-ai` (the bare `opencode` name is taken
-# by an unrelated package — confirmed via opencode.ai/docs install guide). Unlike
-# codex (pure JS), opencode-ai pulls a prebuilt native binary via a per-platform
-# optional dependency at install time, so we install into an isolated --prefix
-# and copy the whole tree (binary + relative bin symlink) rather than cherry-
-# picking one package dir. Alternative if npm proves unreliable in-image:
-# `curl -fsSL https://opencode.ai/install | bash` (self-contained binary).
+# OpenCode 2 ships on npm as `@opencode/cli` (`opencode-ai` only carries 1.x).
+# Pinned: 2.x moved its server API and CLI flags between releases, and core
+# drives both (harnesses.py, native/launch.py, native_adapters.py). Bump the
+# pin together with a container check of those three. The package pulls a
+# prebuilt native binary through a per-platform optional dependency, so it is
+# installed into its own --prefix and the whole tree is copied.
+# Update: docker build --no-cache-filter=opencode ...
 FROM node:22-slim AS opencode
-RUN npm install -g --prefix /opt/opencode opencode-ai
+RUN npm install -g --prefix /opt/opencode @opencode/cli@2.4.5
+
+# --- Stage: pi ---
+# Pinned for the same reason as opencode: core drives its CLI flags and its
+# extension API (wpi, harnesses.py, native/pi_hint.js). Benched on 1.8.0.
+# Update: bump the pin with a container check of those three.
+FROM node:22-slim AS pi
+RUN npm install -g --prefix /opt/pi @earendil-works/pi-coding-agent@1.8.0
 
 # --- Stage: antigravity ---
 # Google's installer verifies the SHA-512 of the native build. Only the binary
@@ -134,13 +140,18 @@ ENV PATH="/opt/opencode/bin:${PATH}"
 # rebuilds; created by `opencode auth login` or copied in). wopencode self-heals
 # a per-wolt copy from it, mirroring the codex/claude seed pattern.
 
+# Copy the pi install as one tree, like opencode. wpi sets its per-wolt
+# PI_CODING_AGENT_DIR at launch.
+COPY --from=pi /opt/pi /opt/pi
+ENV PATH="/opt/pi/bin:${PATH}"
+
 # Install worktui (worktree + Claude session manager)
 RUN git clone https://github.com/jerpint/worktui.git /home/node/worktui \
     && cd /home/node/worktui && bun install
 ENV WORKTUI_DIR="/workspace/wolts/.worktui"
 
 # --- The woltspace runtime, from the registries ---
-ARG WOLTSPACE_PYPI_VERSION=0.6.1
+ARG WOLTSPACE_PYPI_VERSION=0.6.3
 # Both pins match this checkout's release (scripts/verify-packages.py). The two
 # artifacts are versioned independently. Pass a version to build another one.
 ARG WOLTSPACE_TUI_VERSION=0.6.0
@@ -180,6 +191,11 @@ RUN set -eux; \
     test -z "$(find "$UV_PYTHON_INSTALL_DIR" ! -type l \( ! -user root -o -perm /022 \))"; \
     gosu node "$(uv python find --managed-python --no-python-downloads "$WOLTSPACE_PYTHON_VERSION")" \
       -c 'import tarfile; tarfile.data_filter'
+
+# Hermes Agent, pinned (benched on 0.19.0). A uv tool like woltspace itself,
+# installed before the local-source COPY so it stays cached. whermes and
+# native/launch.py find it on PATH and read its interpreter from the shebang.
+RUN uv tool install --python "$(command -v python3)" hermes-agent==0.19.0
 
 # Boot is a long-lived python process writing to docker's pipe, which is not a
 # tty: block buffering would hold "scaffolded new wolt", "setup complete" and

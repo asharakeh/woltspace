@@ -1,7 +1,7 @@
-import {api, avatar, button, element, link, mirrorList} from './teams-view.js';
+import {api, avatar, button, element, link} from './teams-view.js';
 
-export function renderSettings(panel, {team, options, mirrors}, id, signal, reload, readOnly) {
-  if ((id ? team?.team_id !== id : team !== null) || !Array.isArray(options) || !Array.isArray(mirrors)) {
+export function renderSettings(panel, {team, options}, id, signal, reload, readOnly) {
+  if ((id ? team?.team_id !== id : team !== null) || !Array.isArray(options)) {
     throw new Error('Invalid team settings');
   }
   const form = element('form', 'team-settings');
@@ -50,7 +50,6 @@ export function renderSettings(panel, {team, options, mirrors}, id, signal, relo
   lead.addEventListener('change', updateLead);
   updateLead();
   fields.append(nameLabel, leadLabel, warning, memberChoices);
-  const links = element('div');
   const actions = element('div', 'settings-actions');
   const save = element('button', 'btn teams-link', id ? 'Save settings' : 'Create team');
   save.type = 'submit';
@@ -63,7 +62,6 @@ export function renderSettings(panel, {team, options, mirrors}, id, signal, relo
     saving = value;
     fields.disabled = value;
     save.disabled = value || !options.length;
-    for (const control of links.querySelectorAll('button')) control.disabled = value;
   }
   function failure(error, unknown) {
     if (signal.aborted) return;
@@ -75,21 +73,7 @@ export function renderSettings(panel, {team, options, mirrors}, id, signal, relo
       notice.replaceChildren(document.createTextNode(unknown + ' '), button('Reload saved state', 'text-action', reload));
     }
   }
-  async function unlink(provider) {
-    if (saving || !window.confirm('Unlink this private ' + provider + ' mirror?')) return;
-    lock(true);
-    try {
-      const result = await api('mirror/unlink', signal, {team_id: id, provider});
-      if (!Array.isArray(result.mirrors)) throw new Error();
-      if (signal.aborted) return;
-      links.replaceChildren(mirrorList(result.mirrors, id, unlink));
-      notice.textContent = 'Mirror unlinked.';
-      lock(false);
-    } catch (error) { failure(error, 'Unlink status unknown.'); }
-  }
-  links.append(mirrorList(mirrors, id, id ? unlink : undefined));
-  if (!id) links.append(element('p', 'team-hint', 'Create the team before linking a private chat.'));
-  form.append(fields, links, actions);
+  form.append(fields, actions);
   panel.replaceChildren(form);
   form.addEventListener('submit', async event => {
     event.preventDefault();

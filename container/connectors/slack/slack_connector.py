@@ -168,10 +168,7 @@ async def _reply_to(event: dict) -> dict | None:
         return None
     from_bot = bool(BOT["bot_id"]) and parent.get("bot_id") == BOT["bot_id"] or (
         bool(BOT["user_id"]) and parent.get("user") == BOT["user_id"])
-    found = {"from_bot": from_bot, "text": plain(str(parent.get("text") or ""))[:wire.MAX_TEXT],
-             "voice": False}
-    if from_bot:
-        found["message_id"] = thread
+    found = {"from_bot": from_bot, "text": plain(str(parent.get("text") or ""))[:wire.MAX_TEXT], "voice": False}
     files = parent.get("files") or []
     if files and files[0].get("name"):
         found["file_name"] = str(files[0]["name"])[:512]
@@ -208,16 +205,11 @@ async def handle_message(event: dict, body: dict) -> None:
     reply_to = await _reply_to(event)
     command = parse_command(text, COMMANDS, PREFIX) if not event.get("files") else None
     if command is not None:
-        command_body = {"name": command.name, "args": list(command.args)[:wire.MAX_ARGS]}
-        if command.name == "team_room":
-            command_body["private"] = True
-        await _send_event(event_id, "command", channel, command_body)
+        await _send_event(event_id, "command", channel,
+                          {"name": command.name, "args": list(command.args)[:wire.MAX_ARGS]})
         return
     if not event.get("files"):
-        message = {"text": text, "reply_to": reply_to}
-        if reply_to and reply_to.get("message_id"):
-            message["private"] = True
-        await _send_event(event_id, "message", channel, message)
+        await _send_event(event_id, "message", channel, {"text": text, "reply_to": reply_to})
         return
     for i, info in enumerate(event["files"]):
         name = str(info.get("name") or f"file_{info.get('id', i)}")

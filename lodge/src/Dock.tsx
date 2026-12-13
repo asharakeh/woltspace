@@ -50,6 +50,7 @@ import {
 } from "dockview-react";
 import "dockview-react/dist/styles/dockview.css";
 import { ChatView, LinkPill, type TermLink } from "./App";
+import { InstallCommand } from "./InstallSuggestion";
 import { DeskList, LodgeHome, Members, Rail, TrayRail, TrayTabs, WoltsPage, titled, waits } from "./Lodge";
 import { LiveGroup, LiveWolt } from "./LiveWolt";
 import * as Popover from "@radix-ui/react-popover";
@@ -59,6 +60,7 @@ import { Profile } from "./Profile";
 import type { Chat } from "./Home";
 import { woltColor, woltFace, type Ctx } from "./Message";
 import type { Msg, State } from "./room";
+import { buildSessionStream, SessionContextBar } from "./SessionStream";
 import { place as placeOf, terminalFor, type From, type Surface } from "./opener";
 import { setSide, sideOf, useSide } from "./side";
 
@@ -67,6 +69,7 @@ type Data = {
   ctx: Ctx;
   chats: Chat[];
   replies: Map<string, Msg[]>;
+  seen?: Record<string, number>;
   say: (thread: string, text: string) => void;
   site: (wolt: string, answer?: (text: string) => void) => ReactNode; // answer: where words its site offers to send go
   composer: (chat: Chat) => ReactNode; // the desk's real message box, for one chat
@@ -322,18 +325,41 @@ function ChatTab({ params, api }: IDockviewPanelProps<{ thread: string }>) {
   if (!chat)
     return <div className="h-full grid place-items-center bg-paper font-mono text-xs text-dim">This chat is gone.</div>;
   const toggle = term.link ? (
-    <div className="flex-none flex items-center justify-between gap-2 px-3 py-1.5 border-b border-line bg-pane-head">
+    <div className="flex-none h-9 flex items-center justify-between gap-2 px-3 border-b border-line bg-pane-head">
       {/* one pill for both faces, on the left: the terminal's own connection while it shows, else this page's line to the lodge */}
       <LinkPill link={(showTerm && link) || d.lodgeLink || null} />
       <FaceSwitch view={view} set={setView} term={term} />
     </div>
   ) : null;
+  const stream = d.state.lodge
+    ? buildSessionStream(
+        chat.id,
+        d.chats.map((c) => c.root),
+        d.replies,
+        d.state,
+        d.seen,
+      )
+    : null;
   const talk = (
     <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-paper text-ink">
       {toggle}
       {/* a page tapped in this chat opens where opener.ts says: this tab's own side (in a group, which has none, a tab) */}
       <ChatView
-        list={[chat.root, ...(d.replies.get(chat.id) || [])]}
+        list={stream ? stream.list : [chat.root, ...(d.replies.get(chat.id) || [])]}
+        replies={stream?.branchReplies}
+        branches={stream?.branchIds}
+        seen={d.seen}
+        open={stream?.mode === "stream" ? (id) => to.chat(id) : undefined}
+        divider={stream?.mode === "thread" && !stream.isDraft ? (d.replies.get(chat.id) || []).length : undefined}
+        header={
+          stream ? (
+            <SessionContextBar
+              stream={stream}
+              onOpenThread={(id) => to.chat(id)}
+              onBackToSession={stream.parentChatId ? () => to.chat(stream.parentChatId) : undefined}
+            />
+          ) : undefined
+        }
         ctx={{ ...d.ctx, openPage: (id: string) => to.open({ kind: "page", id, thread: chat.id }, "chat") }}
         state={d.state}
         stick={stick}
@@ -611,18 +637,47 @@ function MapTab() {
           ) : (
             <>
               <div className="flex-1 min-h-0 flex flex-col">
-                <ChatView
-                  list={list}
-                  ctx={d.ctx}
-                  state={d.state}
-                  stick={stick}
-                  place={chat.id}
-                  terminal={
-                    term.frame && (termOn || showTerm)
-                      ? { url: term.frame, wolt: chat.wolt, shown: showTerm, onLink: setLink }
-                      : undefined
-                  }
-                />
+                {(() => {
+                  const stream = d.state.lodge
+                    ? buildSessionStream(
+                        chat.id,
+                        d.chats.map((c) => c.root),
+                        d.replies,
+                        d.state,
+                        d.seen,
+                      )
+                    : null;
+                  return (
+                    <ChatView
+                      list={stream ? stream.list : list}
+                      replies={stream?.branchReplies}
+                      branches={stream?.branchIds}
+                      seen={d.seen}
+                      open={stream?.mode === "stream" ? (id) => to.chat(id) : undefined}
+                      divider={
+                        stream?.mode === "thread" && !stream.isDraft ? (d.replies.get(chat.id) || []).length : undefined
+                      }
+                      header={
+                        stream ? (
+                          <SessionContextBar
+                            stream={stream}
+                            onOpenThread={(id) => to.chat(id)}
+                            onBackToSession={stream.parentChatId ? () => to.chat(stream.parentChatId) : undefined}
+                          />
+                        ) : undefined
+                      }
+                      ctx={d.ctx}
+                      state={d.state}
+                      stick={stick}
+                      place={chat.id}
+                      terminal={
+                        term.frame && (termOn || showTerm)
+                          ? { url: term.frame, wolt: chat.wolt, shown: showTerm, onLink: setLink }
+                          : undefined
+                      }
+                    />
+                  );
+                })()}
               </div>
               {!showTerm && <div className="flex-none relative border-t border-line">{d.composer(chat)}</div>}
             </>
@@ -1000,6 +1055,7 @@ function Palette({
             <MessageSquare size={15} className="text-dim" />
             New chat
           </Command.Item>
+          <InstallCommand className={item} done={() => onOpen(false)} />
         </Command.Group>
       </Command.List>
     </Command.Dialog>

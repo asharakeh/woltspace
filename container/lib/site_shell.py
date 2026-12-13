@@ -74,6 +74,13 @@ _PAGE_CHAT_OFF_RE = re.compile(
 )
 
 
+_PAGE_CHAT_OFF_RE = re.compile(
+    r"""<meta[^>]+name\s*=\s*["']wolt-page-chat["'][^>]+content\s*=\s*["']off["']"""
+    r"""|<meta[^>]+content\s*=\s*["']off["'][^>]+name\s*=\s*["']wolt-page-chat["']""",
+    re.IGNORECASE,
+)
+
+
 def load_site_config(sdir: Path) -> dict:
     """Read wolt/site/site.json. A missing or broken file means defaults."""
     try:
@@ -104,6 +111,29 @@ def page_chat_disabled_for_lodge() -> bool:
 def page_chat_wanted(site_cfg: dict, page_html: str) -> bool:
     """Whether this page allows page selection chat (decoupled from wolt-shell=off)."""
     if page_chat_disabled_for_lodge():
+        return False
+    if site_cfg.get("page_chat") is False:
+        return False
+    return not _PAGE_CHAT_OFF_RE.search(page_html)
+
+
+def lodge_chat_configured(wolts_dir) -> bool:
+    """woltspace.json `page_lodge_chat.enabled`: off unless exactly true, and off when unreadable."""
+    try:
+        config = json.loads((Path(wolts_dir) / "woltspace.json").read_text())
+        return config.get("page_lodge_chat", {}).get("enabled") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def lodge_chat_switched_off() -> bool:
+    """The lodge's kill switch WOLTSPACE_PAGE_LODGE_CHAT, by the one on/off rule: on unless an off value."""
+    return not flag_parse.enabled(os.environ.get("WOLTSPACE_PAGE_LODGE_CHAT"), True)
+
+
+def lodge_chat_wanted(wolts_dir, site_cfg: dict, page_html: str) -> bool:
+    """Whether a site page gets "Ask in thread": the lodge's switches, site.json, then the page."""
+    if lodge_chat_switched_off() or not lodge_chat_configured(wolts_dir):
         return False
     if site_cfg.get("page_chat") is False:
         return False
@@ -269,11 +299,11 @@ def script_json(data) -> str:
     )
 
 
-def _shell_asset_version() -> str:
-    """Changes whenever the installed shell.js does, so browsers and edge
+def _shell_asset_version(name: str = "shell.js") -> str:
+    """Changes whenever the installed asset does, so browsers and edge
     caches never keep serving the previous release's drawer."""
     try:
-        shell = Path(__file__).resolve().parents[2] / "public" / "static" / "wolt-shell" / "shell.js"
+        shell = Path(__file__).resolve().parents[2] / "public" / "static" / "wolt-shell" / name
         stat = shell.stat()
         return f"{int(stat.st_mtime)}-{stat.st_size}"
     except OSError:
@@ -324,3 +354,10 @@ def inject_shell(page_html: str, manifest: dict) -> str:
 def inject_page_chat(page_html: str, manifest: dict) -> str:
     """Add page-chat metadata and script before </body> (or at the end)."""
     return _inject_before_body_end(page_html, page_chat_tags(manifest))
+
+
+def inject_lodge_selection(page_html: str, wolt_name: str) -> str:
+    """Add lodge-selection.js (its wolt named on the tag) before </body>, or at the end."""
+    tag = (f'<script src="{SHELL_ASSET_BASE}/lodge-selection.js?v={_shell_asset_version("lodge-selection.js")}"'
+           f' data-wolt="{html.escape(wolt_name, quote=True)}"></script>')
+    return _inject_before_body_end(page_html, tag)

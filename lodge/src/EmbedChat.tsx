@@ -11,9 +11,10 @@ import { type Ctx, roomWolts, woltFace } from "./Message";
 import { SessionSheet } from "./Profile";
 import { send } from "./room";
 import { roomPages } from "./roomPages";
-import { SessionThreadsSheet, shortSession } from "./SessionStream";
+import { replyCount, SessionThreadsSheet, shortSession } from "./SessionStream";
 import { nameChats } from "./Threads";
 import { IconButton } from "./ui/Button";
+import { Press } from "./ui/Press";
 import { QuoteCard } from "./ui/QuoteCard";
 
 export function EmbedChat() {
@@ -22,6 +23,7 @@ export function EmbedChat() {
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [listening, setListening] = useState<AudioContext | null | false>(false);
   const [myReacts, setMyReacts] = useState<Record<string, string>>({});
+  const [expanded, setExpanded] = useState(false);
 
   wear(
     c.state.looks,
@@ -57,6 +59,8 @@ export function EmbedChat() {
     seen: c.state.seen || {},
     all: c.msgs,
     rows: true,
+    compact: true,
+    retry: c.onRetry,
     pages: roomPages,
     terminals: c.state.terminals,
     view: (urls) => {
@@ -78,10 +82,14 @@ export function EmbedChat() {
     },
   };
 
-  const fullId = c.view === "thread" ? c.threadId : c.streamData.primaryChatId || c.streamData.threads[0]?.id || "";
+  const settledThreadId = c.isSettledThread ? c.threadId : "";
+  const fullId =
+    c.view === "thread" ? settledThreadId : c.streamData.primaryChatId || c.streamData.threads[0]?.id || "";
+  const compId = c.view === "thread" ? c.composerSlot || c.threadId : c.view === "draft" ? "draft" : `s:${c.streamSes}`;
   const freshThreads = c.streamData.threads.filter((t) => t.fresh).length;
   const shortStream = shortSession(c.wName, c.streamSes);
   const shortThread = shortSession(c.wName, c.threadSes);
+  const realReplyCount = useMemo(() => replyCount(c.activeReplies), [c.activeReplies]);
 
   return (
     <div data-lodge-embed={c.view} className="h-full flex flex-col overflow-hidden bg-paper text-ink">
@@ -100,6 +108,14 @@ export function EmbedChat() {
         threadsOpen={threadsOpen}
         fullId={fullId}
         framed={c.framed}
+        expanded={expanded}
+        onToggleExpand={() => {
+          const next = !expanded;
+          setExpanded(next);
+          if (c.framed) {
+            window.parent.postMessage({ shellphone: 1, type: "embed-expand", expanded: next }, location.origin);
+          }
+        }}
         onBackToStream={() => {
           if (c.view === "thread" && c.threadSes) c.setActiveSession(c.threadSes);
           c.setNavd(true);
@@ -116,8 +132,21 @@ export function EmbedChat() {
         }}
       />
 
+      {c.view === "thread" && c.siblingNotice && (
+        <Press
+          press="none"
+          data-sibling-notice
+          onClick={c.siblingNotice.onOpen}
+          className="flex-none w-full min-h-8 px-3 py-1 border-0 border-b border-line bg-acc-wash flex items-center gap-1.5 font-mono text-caption font-semibold text-acc cursor-pointer text-left"
+        >
+          <span className="inline-block flex-none w-2 h-2 rounded-full bg-acc" aria-hidden />
+          <span className="flex-1 min-w-0 truncate">{c.siblingNotice.label}</span>
+          <span className="flex-none">View →</span>
+        </Press>
+      )}
+
       {c.view === "draft" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto px-3.5 py-4 flex flex-col gap-3">
+        <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 flex flex-col gap-2">
           {c.draftOrigin.page ? (
             <QuoteCard
               page={c.draftOrigin.page}
@@ -135,7 +164,7 @@ export function EmbedChat() {
       ) : c.view === "thread" ? (
         <ChatView
           list={c.activeRoot ? [c.activeRoot, ...c.activeReplies] : []}
-          divider={c.activeReplies.length}
+          divider={realReplyCount || undefined}
           ctx={ctx}
           state={c.state}
           stick={c.stick}
@@ -147,11 +176,7 @@ export function EmbedChat() {
           replies={c.streamData.branchReplies}
           branches={c.streamData.branchIds}
           seen={c.seen}
-          open={(id) => {
-            c.setNavd(true);
-            c.setThreadId(id);
-            c.setView("thread");
-          }}
+          open={c.openThread}
           ctx={ctx}
           state={c.state}
           stick={c.stick}
@@ -172,12 +197,10 @@ export function EmbedChat() {
         </div>
       )}
 
-      <div className="flex-none relative border-t border-line">
+      <div className="flex-none relative">
         <Composer
-          key={c.view === "thread" ? `t:${c.threadId}` : c.view === "draft" ? "draft" : `s:${c.streamSes}`}
-          draft={
-            c.view === "thread" ? `embed:${c.threadId}` : c.view === "draft" ? "embed:draft" : `embed:${c.streamSes}`
-          }
+          key={`c:${compId}`}
+          draft={`embed:${compId}`}
           wolts={c.wObj ? [c.wObj] : c.state.members.wolts}
           people={c.state.members.people}
           working={c.state.working || {}}
@@ -195,7 +218,7 @@ export function EmbedChat() {
               ? `$ ask ${c.wName || "wolt"}…`
               : c.view === "thread"
                 ? "$ reply in thread…"
-                : `$ message ${shortStream || c.wName || "session"}…`
+                : `$ message ${(shortStream && shortStream.length <= 10 ? shortStream : c.wName) || "session"}…`
           }
         />
       </div>
@@ -245,11 +268,7 @@ export function EmbedChat() {
         <SessionThreadsSheet
           label={shortStream || c.wName}
           threads={c.streamData.threads}
-          onSelect={(id) => {
-            c.setNavd(true);
-            c.setThreadId(id);
-            c.setView("thread");
-          }}
+          onSelect={c.openThread}
           onClose={() => setThreadsOpen(false)}
         />
       )}

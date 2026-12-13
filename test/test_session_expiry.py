@@ -232,6 +232,21 @@ def test_by_name_message_falls_back_to_latest_resting_session(monkeypatch):
     resumed.assert_called_once()
 
 
+@pytest.mark.parametrize("raw, error", [
+    (b"{not json", "invalid JSON body"),
+    (b"[1, 2]", "JSON object required"),
+])
+def test_by_name_message_rejects_bad_body_with_400_when_inbox_off(monkeypatch, raw, error):
+    monkeypatch.setattr(server_app.inbox, "enabled", Mock(return_value=False))
+    target = Mock(return_value="friend")
+    monkeypatch.setattr(server_app, "_wolt_message_target", target)
+    response = _client().post("/wolts/pal/message", content=raw,
+                              headers={"content-type": "application/json"})
+    assert response.status_code == 400
+    assert response.json() == {"error": error}
+    target.assert_not_called()
+
+
 def test_rest_route_preserves_resume_identity(monkeypatch):
     record = {"name": "friend", "wolt": "pal", "status": "running", "harness_session_id": "fixed-id"}
     registry = _registry_mock()

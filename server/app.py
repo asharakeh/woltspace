@@ -1423,6 +1423,12 @@ async def wolt_message(name: str, request: Request):
     safe_wolt = "".join(c for c in name if c.isalnum() or c in "-_")
     if inbox.enabled(WOLTS_DIR):
         return await _terminal_mail(request, safe_wolt)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "JSON object required"}, status_code=400)
     session_id = await asyncio.to_thread(_wolt_message_target, safe_wolt)
     if not session_id:
         return JSONResponse(
@@ -1430,7 +1436,6 @@ async def wolt_message(name: str, request: Request):
              "error": f"no live session for wolt '{safe_wolt}'"},
             status_code=404,
         )
-    body = await request.json()
     text = body.get("text")
     if not text:
         return JSONResponse({"error": "text required"}, status_code=400)

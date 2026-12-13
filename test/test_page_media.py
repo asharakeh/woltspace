@@ -1117,7 +1117,8 @@ def test_app_host_keeps_its_own_policy_headers(lodge, monkeypatch):
             pass
 
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), App)
-    monkeypatch.setattr(apps, "running_apps", lambda: [{"name": "demo", "port": upstream.server_port}])
+    monkeypatch.setattr(apps, "running_app", lambda name: {"name": name, "port": upstream.server_port})
+    monkeypatch.setattr(server_app, "_app_ports", {})
     monkeypatch.setattr(server_app.httpx, "AsyncClient", partial(httpx.AsyncClient, trust_env=False))
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     thread.start()

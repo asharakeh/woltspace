@@ -74,13 +74,6 @@ _PAGE_CHAT_OFF_RE = re.compile(
 )
 
 
-_PAGE_CHAT_OFF_RE = re.compile(
-    r"""<meta[^>]+name\s*=\s*["']wolt-page-chat["'][^>]+content\s*=\s*["']off["']"""
-    r"""|<meta[^>]+content\s*=\s*["']off["'][^>]+name\s*=\s*["']wolt-page-chat["']""",
-    re.IGNORECASE,
-)
-
-
 def load_site_config(sdir: Path) -> dict:
     """Read wolt/site/site.json. A missing or broken file means defaults."""
     try:

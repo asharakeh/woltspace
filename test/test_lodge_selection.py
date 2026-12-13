@@ -109,22 +109,6 @@ def test_an_app_subdomain_answers_without_the_lodge_policy(lodge):
     assert "permissions-policy" not in r.headers
 
 
-def test_lodge_selection_suppresses_legacy_page_chat_when_both_flags_on(lodge, monkeypatch):
-    root, client = lodge
-    (root / "woltspace.json").write_text(json.dumps({
-        "inbox": {"enabled": True},
-        "page_chat": {"enabled": True},
-        "page_lodge_chat": {"enabled": True},
-    }))
-    text = client.get("/wolt/alpha/site/").text
-    assert SCRIPT in text
-    assert "page-chat.js" not in text
-    monkeypatch.setattr(lodge_page, "running", lambda socket=None: False)
-    fallback = client.get("/wolt/alpha/site/").text
-    assert SCRIPT not in fallback
-    assert "page-chat.js" in fallback
-
-
 def test_the_script_writes_no_html_and_calls_no_api():
     js = (ROOT / "public/static/wolt-shell/lodge-selection.js").read_text()
     for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "fetch(", "XMLHttpRequest",

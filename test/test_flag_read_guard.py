@@ -27,10 +27,8 @@ ADAPTERS = {
     ("container/lib/conversation_log.py", "enabled", "conversation_log.enabled"),
     ("container/lib/inbox.py", "enabled", "inbox.enabled"),
     ("container/lib/inbox.py", "native_hints", "inbox.native_hints"),
-    ("container/lib/page_chat.py", "enabled", "page_chat.enabled"),
     ("container/lib/team_roster.py", "discovery_enabled", "teams.discovery"),
     ("server/app.py", "_teams_owner", "WOLTSPACE_TEAMS_OWNER_HOST"),
-    ("server/page_chat_routes.py", "_browser_gate", "WOLTSPACE_TEAMS_OWNER_HOST"),
     ("server/teams_owner.py", "configured_host", "WOLTSPACE_TEAMS_OWNER_HOST"),
     ("server/tunnel.py", "start_tunnel", "WOLTSPACE_PUBLIC_TUNNEL"),
     ("src/woltspace/session_archive.py", "enabled", "sessions.archive"),
@@ -43,8 +41,6 @@ ADAPTERS = {
     ("container/lib/session_expiry.py", "get_idle_timeout", "sessions.idle_timeout_seconds"),
     ("container/lib/site_shell.py", "shell_disabled_for_lodge", "WOLTSPACE_SITE_SHELL"),
     ("container/lib/site_shell.py", "lodge_chat_configured", "page_lodge_chat.enabled"),
-    # file-level literal scan matches site.json "page_chat" + woltspace.json "enabled" in site_shell.py
-    ("container/lib/site_shell.py", "lodge_chat_configured", "page_chat.enabled"),
     ("container/lib/site_shell.py", "lodge_chat_switched_off", "WOLTSPACE_PAGE_LODGE_CHAT"),
     ("server/app.py", "set_session_expiry_setting", "sessions.idle_timeout_seconds"),  # the request body's field
     ("server/state.py", "install_starter_seed", "WOLTSPACE_STARTER_SEED"),

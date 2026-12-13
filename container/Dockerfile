@@ -35,7 +35,7 @@ RUN npm install -g @openai/codex
 # OpenCode 2 ships on npm as `@opencode/cli` (`opencode-ai` only carries 1.x).
 # Pinned: 2.x moved its server API and CLI flags between releases, and core
 # drives both (harnesses.py, native/launch.py, native_adapters.py). Bump the
-# pin together with a container check of those three. The package pulls a
+# pin together with test/e2e/harness_iwcl. The package pulls a
 # prebuilt native binary through a per-platform optional dependency, so it is
 # installed into its own --prefix and the whole tree is copied.
 # Update: docker build --no-cache-filter=opencode ...
@@ -45,7 +45,7 @@ RUN npm install -g --prefix /opt/opencode @opencode/cli@2.4.5
 # --- Stage: pi ---
 # Pinned for the same reason as opencode: core drives its CLI flags and its
 # extension API (wpi, harnesses.py, native/pi_hint.js). Benched on 1.8.0.
-# Update: bump the pin with a container check of those three.
+# Update: bump the pin and run test/e2e/harness_iwcl.
 FROM node:22-slim AS pi
 RUN npm install -g --prefix /opt/pi @earendil-works/pi-coding-agent@1.8.0
 
@@ -151,7 +151,7 @@ RUN git clone https://github.com/jerpint/worktui.git /home/node/worktui \
 ENV WORKTUI_DIR="/workspace/wolts/.worktui"
 
 # --- The woltspace runtime, from the registries ---
-ARG WOLTSPACE_PYPI_VERSION=0.6.3
+ARG WOLTSPACE_PYPI_VERSION=0.6.4
 # Both pins match this checkout's release (scripts/verify-packages.py). The two
 # artifacts are versioned independently. Pass a version to build another one.
 ARG WOLTSPACE_TUI_VERSION=0.6.0
@@ -228,9 +228,13 @@ RUN if [ -n "$WOLTSPACE_CLAUDE_MANAGED_SETTINGS" ]; then \
 #
 # The local path packs the tui tarball first: `npm install -g <dir>` only links
 # the directory, and this build deletes it.
+# It also builds the Lodge page (lodge/) before the wheel, as the release build
+# does: the page is not committed, and the wheel carries what that build writes.
 RUN set -eux; \
     if [ "$USE_LOCAL" = "true" ]; then \
       echo "installing woltspace from the local tree"; \
+      (cd /tmp/local-src/lodge && npm ci --no-audit --no-fund && npm run build); \
+      rm -rf /tmp/local-src/lodge/node_modules; \
       uv tool install --managed-python --no-python-downloads --python "$WOLTSPACE_PYTHON_VERSION" "/tmp/local-src"; \
       (cd /tmp/local-src/tui && npm pack --pack-destination /tmp); \
       npm install -g /tmp/woltspace-tui-*.tgz; \

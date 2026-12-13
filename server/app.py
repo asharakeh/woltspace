@@ -139,6 +139,7 @@ from . import inbox_routes, page_media, page_media_routes
 from .inbox_routes import TOKEN_HEADER, router as inbox_router
 from .page_chat_routes import router as page_chat_router
 from . import team_message, team_settings, teams_owner
+from . import lodge_page
 import team_room
 from notify_prompt import session_send_reply_instruction
 from starlette.concurrency import run_in_threadpool
@@ -534,6 +535,28 @@ def _proxy_request_headers(request: Request) -> httpx.Headers:
     return httpx.Headers(forwarded)
 
 
+# Which port an app's requests go to. A page behind the proxy asks many times a minute, and
+# finding out reads the app's process, so a found port is kept for a few seconds and the look
+# runs off the event loop: no request to one app holds up the rest of the lodge. Only a
+# running app is remembered, so an app that has just started is reachable at once; a port
+# that refuses the connection is forgotten at once.
+_APP_PORT_TTL = 3.0
+_app_ports: dict[str, tuple[float, int]] = {}
+
+
+async def _proxied_app_port(name: str) -> int | None:
+    kept = _app_ports.get(name)
+    if kept and time.monotonic() - kept[0] < _APP_PORT_TTL:
+        return kept[1]
+    import apps
+    state = await asyncio.to_thread(apps.running_app, name)
+    if not state:
+        _app_ports.pop(name, None)
+        return None
+    _app_ports[name] = (time.monotonic(), state["port"])
+    return state["port"]
+
+
 @app.middleware("http")
 async def subdomain_proxy(request: Request, call_next):
     """Proxy subdomain requests to app ports.
@@ -546,15 +569,12 @@ async def subdomain_proxy(request: Request, call_next):
     app_name = _extract_app_subdomain(host)
     if app_name:
         try:
-            from apps import running_apps
-            running = {r["name"]: r for r in running_apps()}
-            run_state = running.get(app_name)
-            if not run_state:
+            port = await _proxied_app_port(app_name)
+            if port is None:
                 return HTMLResponse(
                     f"<h1>App '{app_name}' is not running</h1>",
                     status_code=503,
                 )
-            port = run_state["port"]
             # Build the upstream URL preserving path and query string
             path = request.url.path
             qs = f"?{request.url.query}" if request.url.query else ""
@@ -595,6 +615,7 @@ async def subdomain_proxy(request: Request, call_next):
                 headers=resp_headers,
             )
         except httpx.ConnectError:
+            _app_ports.pop(app_name, None)
             return HTMLResponse(
                 f"<h1>Cannot reach app '{app_name}' on port {port}</h1>",
                 status_code=502,
@@ -3452,14 +3473,11 @@ async def subdomain_ws_proxy(ws: WebSocket, path: str):
     if not app_name:
         await ws.close(code=1008)
         return
-    from apps import running_apps
-    running = {r["name"]: r for r in running_apps()}
-    run_state = running.get(app_name)
-    if not run_state:
+    port = await _proxied_app_port(app_name)
+    if port is None:
         await ws.close(code=1008)
         return
 
-    port = run_state["port"]
     # Preserve subprotocols (Vite uses "vite-ping" for keep-alive checks)
     subprotocols = ws.headers.get("sec-websocket-protocol", "").split(", ")
     subprotocols = [s for s in subprotocols if s]
@@ -3834,16 +3852,47 @@ async def placeholder_page():
     return resp or PlainTextResponse("placeholder.html not found", status_code=500)
 
 
+# --- The Lodge page ---
+
+@app.api_route("/api/{path:path}", methods=["GET", "POST"])
+async def lodge_page_call(path: str, request: Request):
+    """The Lodge page's own calls. The lodge's own /api routes are declared above and win,
+    under every method: a method the lodge does not take there is refused, never passed on."""
+    if any(getattr(route, "endpoint", None) is not lodge_page_call
+           and getattr(route, "path", "").startswith("/api/")
+           and route.path_regex.match(request.url.path)
+           for route in app.router.routes):
+        return JSONResponse({"detail": "Method Not Allowed"}, status_code=405)
+    if not lodge_page.running():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return await lodge_page.forward(request)
+
+
+def _classic_home(request: Request):
+    return templates.TemplateResponse(request, "home.html", context={
+        "active_nav": "home",
+        "cache_bust": int(time.time()),
+    })
+
+
+@app.get("/classic")
+async def classic_home(request: Request):
+    """The home page from before the Lodge."""
+    return _classic_home(request)
+
+
 # --- Catch-all: static files ---
 
 @app.get("/{path:path}")
 async def catch_all(path: str, request: Request):
-    # Root → home template (Jinja2)
+    # Root → the Lodge page. The earlier home answers at /classic, at its own
+    # views (/?view=wolts), and at the root while the Lodge page is off.
     if path == "" or path == "/":
-        return templates.TemplateResponse(request, "home.html", context={
-            "active_nav": "home",
-            "cache_bust": int(time.time()),
-        })
+        if lodge_page.running() and "view" not in request.query_params:
+            return await lodge_page.forward(request)
+        return _classic_home(request)
+    if lodge_page.serves(f"/{path}") and lodge_page.running():
+        return await lodge_page.forward(request)
 
     # Try wolt site first, then platform public dir
     resp = await _serve_static(f"/{path}", request)

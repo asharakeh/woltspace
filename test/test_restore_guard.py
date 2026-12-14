@@ -171,10 +171,12 @@ def test_mail_acknowledged_more_than_30_days_ago_restores_until_a_write_prunes_i
     assert rows(restored, "SELECT seq FROM sqlite_sequence WHERE name='inbox_messages'") == [(1,)]
 
 
-def test_existing_lodge_with_retired_migration_12_connects_and_restores(tmp_path):
-    """A lodge upgraded when migration 12 existed still boots, serves teams and restores cleanly."""
+def test_a_fork_era_backup_restores_and_its_copy_boots_clean(tmp_path):
+    """A backup of a lodge a fork build left (retired 12/13 keys, tables and rows) is not
+    refused; the restored copy drops them at its first boot and keeps its team room."""
     import team_room
     import team_roster
+    from test_lodge_db import FORK_ERA_NAMES, make_fork_era  # ty: ignore[unresolved-import]
 
     source = lodge(tmp_path / "wolts", mail=False)
     (source / "pal" / "wolt" / "wolt.json").write_text('{"name": "pal"}')
@@ -184,39 +186,13 @@ def test_existing_lodge_with_retired_migration_12_connects_and_restores(tmp_path
     )
     assert created
     with lodge_db.write(source) as conn:
-        for ddl in backup._TEAM_MIRROR_TABLES.values():
-            conn.execute(ddl)
-        conn.execute("INSERT INTO meta(key, value) VALUES ('migration:12', '1700000000')")
-        link_id = conn.execute(
-            "INSERT INTO team_mirror_links(team_id, provider, chat, owner, active)"
-            " VALUES (?, 'telegram', '100', '100', 1)",
-            (team,),
-        ).lastrowid
-        conn.execute(
-            "INSERT INTO team_mirror_deliveries(link_id, post_id, message_id) VALUES (?, ?, '42')",
-            (link_id, post["id"]),
-        )
-
-    for readonly in (False, True):
-        conn = lodge_db.connect(source, readonly=readonly)
-        try:
-            assert 12 in lodge_db.applied_migrations(conn)
-            assert conn.execute("SELECT value FROM meta WHERE key='min_schema'").fetchone()[0] == "10"
-        finally:
-            conn.close()
-    assert team_room.read(source, team)["posts"] == [post]
+        make_fork_era(conn, team=team, post=post["id"])
 
     archive = backup.create_backup(source, out_dir=tmp_path / "out").archive
     restored = backup.restore_backup(archive, to=tmp_path / "back").wolts_dir
-    assert rows(restored, "SELECT team_id, provider, active FROM team_mirror_links") == [(team, "telegram", 0)]
-    assert rows(restored, "SELECT post_id, message_id FROM team_mirror_deliveries") == [(post["id"], "42")]
-    lodge_db.connect(restored).close()
-
-    # Tampered migration-12 state (missing migration:11) is still refused.
-    bad = tmp_path / "bad"
-    archive2 = backup.create_backup(source, out_dir=tmp_path / "out2").archive
-    restored2 = backup.restore_backup(archive2, to=bad).wolts_dir
-    with lodge_db.write(restored2) as conn:
-        conn.execute("DELETE FROM meta WHERE key='migration:11'")
-    with pytest.raises(backup.RestoreRefused, match="safe_state_unknown"):
-        backup.disarm(restored2, "/elsewhere", bad)
+    assert rows(restored, "SELECT count(*) FROM team_mirror_links") == [(1,)]  # restored as it was
+    with lodge_db.write(restored) as conn:  # the copy's first boot
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        keys = {row[0] for row in conn.execute("SELECT key FROM meta")}
+    assert not names & FORK_ERA_NAMES and {"migration:12", "migration:13"}.isdisjoint(keys)
+    assert team_room.read(restored, team)["posts"] == [post]

@@ -63,6 +63,7 @@ def phone(tmp_path, monkeypatch):
     mod.GUIDE = tmp_path / "no-skill.md"  # the once-said pointer to the app's skill has its own test
     mod.CLIENT = Lodge()
     mod.CLIENT.phone = mod
+    mod.engines = lambda: {}  # no lodge to ask: every chat on its timer, as before; the engine tests set their own
     return mod
 
 
@@ -446,6 +447,118 @@ def test_working_indicator_follows_only_the_waiting_thread(phone):
     session = phone.chat(c["thread"])["session"]
     asyncio.run(phone.on_send(notification(phone.route_of(c), "done", session)))
     assert phone.state(0)["working_in"] == {}
+
+
+def _handed(phone, session="softie-test-chat-111111", **extra):
+    c, m = new_chat(phone)
+    phone.keep(c["thread"], "softie", chosen=True, session=session, **extra)
+    asyncio.run(phone.hand_in(phone.chat(c["thread"]), m))
+    return phone.chat(c["thread"])
+
+
+def test_a_busy_engine_shows_working_after_its_answer_and_past_the_timer(phone):
+    c = _handed(phone)
+    phone.engines = lambda: {"softie-test-chat-111111": ("busy", time.time())}
+    asyncio.run(phone.on_send(notification(phone.route_of(c), "first part, still going", "softie-test-chat-111111")))
+    assert phone.chat(c["thread"]).get("working_until") is None  # the answer cleared the timer
+    assert phone.state(0)["working_in"] == {"softie": [c["thread"]]}  # its engine still works
+    phone.keep(c["thread"], "softie", working_until=1, handed_at=0)  # and long past five minutes
+    assert phone.state(0)["working_in"] == {"softie": [c["thread"]]}
+
+
+def test_a_wolt_working_on_its_own_shows_without_a_hand_in(phone):
+    c, _ = new_chat(phone)
+    phone.keep(c["thread"], "softie", chosen=True, session="softie-test-chat-111111")
+    phone.engines = lambda: {"softie-test-chat-111111": ("busy", time.time())}  # a cron, mail, its terminal
+    assert phone.state(0)["working_in"] == {"softie": [c["thread"]]}
+
+
+def test_idle_before_the_hand_in_is_a_message_not_picked_up_yet(phone):
+    before = time.time() - 5
+    c = _handed(phone)
+    phone.engines = lambda: {"softie-test-chat-111111": ("idle", before)}
+    assert phone.state(0)["working_in"] == {"softie": [c["thread"]]}  # the line shows at once
+    phone.keep(c["thread"], "softie", working_until=time.time() - 1)  # but never past the timer
+    assert phone.state(0)["working_in"] == {}
+
+
+def test_idle_after_the_hand_in_ends_working_even_with_no_words(phone):
+    c = _handed(phone)
+    assert phone.chat(c["thread"])["working_until"] > time.time()
+    phone.engines = lambda: {"softie-test-chat-111111": ("idle", time.time() + 1)}  # its turn ended without writing here
+    assert phone.state(0)["working_in"] == {}
+
+
+@pytest.mark.parametrize("known", [{}, {"softie-test-chat-111111": ("unknown", 0.0)}, {"other": ("busy", 0.0)}])
+def test_unknown_or_unreported_engines_keep_the_timer(phone, known):
+    c = _handed(phone)
+    phone.engines = lambda: known
+    assert phone.state(0)["working_in"] == {"softie": [c["thread"]]}
+    phone.keep(c["thread"], "softie", working_until=None)
+    assert phone.state(0)["working_in"] == {}
+
+
+def test_a_chat_with_no_session_keeps_the_timer(phone):
+    c, _ = new_chat(phone)
+    phone.engines = lambda: {"softie-test-chat-111111": ("busy", 0.0)}
+    phone.keep(c["thread"], "softie", working_until=time.time() + 60)
+    assert phone.state(0)["working_in"] == {"softie": [c["thread"]]}
+    phone.keep(c["thread"], "softie", working_until=None)
+    assert phone.state(0)["working_in"] == {}
+
+
+def test_the_next_session_counts_beside_the_chats_own(phone):
+    c, _ = new_chat(phone)
+    phone.keep(c["thread"], "softie", chosen=True, session="softie-test-chat-111111", next="softie-test-chat-222222")
+    phone.engines = lambda: {"softie-test-chat-111111": ("idle", 1.0), "softie-test-chat-222222": ("busy", 1.0)}
+    assert phone.state(0)["working_in"] == {"softie": [c["thread"]]}
+    phone.engines = lambda: {"softie-test-chat-111111": ("idle", 1.0), "softie-test-chat-222222": ("unknown", 1.0)}
+    assert phone.state(0)["working_in"] == {}  # one unknown: the timer decides, and there is none
+
+
+def test_each_group_member_shows_by_its_own_session(phone):
+    g, _ = new_chat(phone)
+    phone.keep(g["thread"], "softie", members=["softie", "commie"], lead="softie", gid="g1", closed=False)
+    phone.keep("slot-a", "softie", parent=g["thread"], session="softie-test-chat-111111")
+    phone.keep("slot-b", "commie", parent=g["thread"], session="commie-test-chat-333333")
+    phone.engines = lambda: {"softie-test-chat-111111": ("busy", 1.0), "commie-test-chat-333333": ("idle", 1.0)}
+    assert phone.state(0)["working_in"] == {"softie": [g["thread"]]}
+
+
+def test_engines_reads_running_sessions_from_the_lodge_once_per_two_seconds(phone, monkeypatch):
+    calls = []
+    listing = {"sessions": [
+        {"name": "softie-test-chat-111111", "status": "running", "engine": "busy", "engine_since": 5},
+        {"name": "softie-test-chat-222222", "status": "running", "engine": "idle", "engine_since": 6},
+        {"name": "softie-test-chat-333333", "status": "running"},  # its engine reports nothing
+        {"name": "softie-test-chat-444444", "status": "orphaned", "engine": "busy"},
+        {"name": "softie-test-chat-555555", "status": "running", "engine": "elsewhere"}]}
+
+    class Answer(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    def urlopen(url, timeout=0):
+        calls.append(url)
+        return Answer(json.dumps(listing).encode())
+    monkeypatch.setattr(phone.urllib.request, "urlopen", urlopen)
+    phone._engines_cache = (0.0, {})
+    phone._engines_refreshing.acquire()
+    phone._refresh_engines()
+    assert phone._engines_cache[1] == {"softie-test-chat-111111": ("busy", 5.0), "softie-test-chat-222222": ("idle", 6.0)}
+    assert calls == [phone.LODGE_API + "/sessions?view=lodge"]
+    assert phone._engines_cache[0] > time.monotonic() + 1
+    assert not phone._engines_refreshing.locked()
+
+    def down(url, timeout=0):
+        raise OSError("refused")
+    monkeypatch.setattr(phone.urllib.request, "urlopen", down)
+    phone._engines_refreshing.acquire()
+    phone._refresh_engines()
+    assert phone._engines_cache[1] == {}  # the lodge isn't answering: every chat on its timer
 
 
 def test_phone_upload_and_document_reply(door):
@@ -2271,6 +2384,27 @@ def test_the_lodge_lists_a_wolts_earlier_sessions_apart_from_its_live_ones(phone
     assert [s["name"] for s in phone.wolt_sessions("softie")] == ["softie-a-b-123456"]
     earlier = phone.wolt_sessions("softie", earlier=True)
     assert [(s["name"], s["at"], s["terminal"]) for s in earlier] == [("softie-c-d-222222", 20, ""), ("softie-e-f-333333", 10, "")]
+
+
+def test_wolt_sessions_without_a_wolt_lists_all_wolts_with_chat_links(phone, monkeypatch):
+    c, _ = new_chat(phone, wolt="softie")
+    phone.keep(c["thread"], "softie", session="softie-a-b-123456")
+    rows = {"sessions": [
+        {"name": "softie-a-b-123456", "wolt": "softie", "status": "running", "alive": True, "last_activity": 30,
+         "harness": "claude", "model": "opus"},
+        {"name": "astre-c-d-222222", "wolt": "astre", "status": "running", "alive": True, "last_activity": 50,
+         "harness": "codex", "model": "gpt-6", "title": "Reviewing PR"},
+        {"name": "commie-e-f-333333", "wolt": "commie", "status": "stopped", "last_activity": 40},
+    ]}
+    monkeypatch.setattr(phone, "LODGE_URL", "https://home.example.org")
+    _asked_lodge(phone, monkeypatch, json.dumps(rows).encode())
+    live = phone.wolt_sessions()
+    assert [s["name"] for s in live] == ["astre-c-d-222222", "softie-a-b-123456"]
+    assert live[0]["wolt"] == "astre" and live[0]["harness"] == "codex" and "chat" not in live[0]
+    assert live[1]["wolt"] == "softie" and live[1]["chat"] == c["thread"]
+    assert [s["name"] for s in phone.wolt_sessions("", earlier=True)] == ["commie-e-f-333333"]
+    assert phone.stop_session("", "astre-c-d-222222")[0] == 404
+    assert phone.resume_session("", "commie-e-f-333333")[0] == 404
 
 
 def test_the_owner_resumes_only_an_earlier_session_of_that_wolt(phone, monkeypatch):

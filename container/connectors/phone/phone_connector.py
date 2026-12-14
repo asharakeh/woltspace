@@ -651,8 +651,8 @@ def wolt_site(wolt, page=""):
 _status_cache = (0, {})
 
 
-def wolt_sessions(wolt, earlier=False, *, auto_resumable_only=False):
-    """A lodge phone: the wolt's live sessions on the host's own lodge (name, title, what it's on, when, its terminal).
+def wolt_sessions(wolt="", earlier=False, *, auto_resumable_only=False):
+    """A lodge phone: live sessions on the host's own lodge (for one wolt, or all wolts when `wolt` is empty).
     With earlier, the ones that are not running any more instead: the newest the lodge still lists, to resume."""
     try:
         with urllib.request.urlopen(LODGE_API + "/sessions?view=lodge", timeout=3) as r:
@@ -663,15 +663,35 @@ def wolt_sessions(wolt, earlier=False, *, auto_resumable_only=False):
                 base = str(json.load(r).get("url") or "").rstrip("/")
     except Exception:
         return None
+    chat_by_session = {}
+    try:
+        for c in chats():
+            if not c.get("parent") and not c.get("members") and isinstance(c.get("session"), str) and c["session"]:
+                chat_by_session.setdefault(c["session"], c["thread"])
+    except Exception:
+        pass
     out = []
     for x in (d if isinstance(d, list) else d.get("sessions", [])):
+        row_wolt = str(x.get("wolt") or "")
         live = x.get("status") == "running" and x.get("alive") is not False
-        if x.get("wolt") == wolt and isinstance(x.get("name"), str) and live is not earlier:
+        if (not wolt or row_wolt == wolt) and row_wolt and isinstance(x.get("name"), str) and live is not earlier:
             if auto_resumable_only and not _can_auto_resume(x):
                 continue
-            out.append({"name": x["name"], "title": str(x.get("title") or "")[:120], "summary": str(x.get("summary") or "")[:240],
-                        "at": x.get("last_activity") or x.get("created_at") or 0,
-                        "terminal": f"{base}/tui?session={urllib.parse.quote(x['name'])}" if live and base.startswith("https://") else ""})
+            item = {
+                "name": x["name"],
+                "wolt": row_wolt,
+                "title": str(x.get("title") or "")[:120],
+                "summary": str(x.get("summary") or "")[:240],
+                "at": x.get("last_activity") or x.get("created_at") or 0,
+                "terminal": f"{base}/tui?session={urllib.parse.quote(x['name'])}" if live and base.startswith("https://") else "",
+            }
+            if x.get("harness"):
+                item["harness"] = str(x["harness"])[:40]
+            if x.get("model"):
+                item["model"] = str(x["model"])[:80]
+            if x["name"] in chat_by_session:
+                item["chat"] = chat_by_session[x["name"]]
+            out.append(item)
     return sorted(out, key=lambda s: -s["at"])
 
 
@@ -838,6 +858,8 @@ def create_wolt(name, kind):
 def stop_session(wolt, name):
     """A lodge phone: its owner stops one of a wolt's live sessions. Only a session the lodge lists as that wolt's own and
     running; a stopped session keeps its work and can be resumed."""
+    if not isinstance(wolt, str) or not wolt:
+        return 404, {"error": "no such live session"}
     live = wolt_sessions(wolt)
     if live is None:
         return 502, {"error": "the lodge isn't answering"}
@@ -1012,6 +1034,8 @@ def lodge_change(path, timeout, failed):
 def resume_session(wolt, name):
     """A lodge phone: its owner wakes one of a wolt's earlier sessions. Only a session the lodge lists as that wolt's
     own and not running; it comes back with its work, as a live session to talk to."""
+    if not isinstance(wolt, str) or not wolt:
+        return 404, {"error": "no such earlier session"}
     earlier = wolt_sessions(wolt, earlier=True)
     if earlier is None:
         return 502, {"error": "the lodge isn't answering"}
@@ -1543,13 +1567,59 @@ def page_version() -> str:
         return VERSION
 
 
+_engines_cache = (0.0, {})
+_engines_refreshing = threading.Lock()
+
+
+def _refresh_engines():
+    """Each running session's engine state, from the lodge's session list, kept 2 s. One at a time, in its own thread."""
+    global _engines_cache
+    found = {}
+    try:
+        with urllib.request.urlopen(LODGE_API + "/sessions?view=lodge", timeout=3) as r:
+            d = json.load(r)
+        for x in (d if isinstance(d, list) else d.get("sessions", [])):
+            if (isinstance(x, dict) and isinstance(x.get("name"), str) and x.get("status") == "running"
+                    and x.get("engine") in ("busy", "idle", "unknown")):
+                since = x.get("engine_since")
+                found[x["name"]] = (x["engine"], float(since) if isinstance(since, (int, float)) else 0.0)
+    except Exception:
+        found = {}  # the lodge isn't answering: every chat falls back to its timer
+    finally:
+        _engines_cache = (time.monotonic() + 2, found)
+        _engines_refreshing.release()
+
+
+def engines() -> dict:
+    """{session: (busy | idle | unknown, since)} for sessions whose engine reports its turns. Never waits: a stale
+    answer starts one refresh in the background, so the page's 2 s polls make at most one lodge call per 2 s."""
+    if time.monotonic() >= _engines_cache[0] and _engines_refreshing.acquire(blocking=False):
+        threading.Thread(target=_refresh_engines, daemon=True).start()
+    return _engines_cache[1]
+
+
+def is_working(c: dict, known: dict, now: float) -> bool:
+    """Whether a chat (or one member's slot of a group) shows its wolt working. Its sessions (the chat's own and the
+    one its next message goes to) say so when their engine reports: any busy is working; all idle is working only
+    while a hand-in is not picked up yet (newer than every idle, within the timer). Anything else: the timer alone."""
+    timer = c.get("working_until", 0) > now
+    said = [known.get(s) for s in {c.get("session"), c.get("next")} if s]
+    if not said or any(x is None or x[0] == "unknown" for x in said):
+        return any(x and x[0] == "busy" for x in said) or timer
+    if any(x[0] == "busy" for x in said):
+        return True
+    handed = c.get("handed_at", c.get("working_until", 0) - 300)
+    return timer and all(handed > since for _, since in said)
+
+
 def state(n: int, rx: int = 0) -> dict:
     me = (owners() or [""])[0]
     all_chats = chats()
     working = {}
     now = time.time()
+    known = engines()
     for c in all_chats:
-        if c.get("working_until", 0) > now:
+        if is_working(c, known, now):
             working.setdefault(c["wolt"], []).append(c.get("parent", c["thread"]))
     with LOCK, db() as conn:
         if conn.execute("select 1 from page_activity where due<=? limit 1", (time.time(),)).fetchone():
@@ -1876,7 +1946,8 @@ async def hand_in(c: dict, m: dict) -> None:
         return
     lock = CHAT_LOCKS.setdefault(c["thread"], asyncio.Lock())
     async with lock:
-        keep(c["thread"], c["wolt"], working_until=time.time() + 300)
+        now = time.time()
+        keep(c["thread"], c["wolt"], working_until=now + 300, handed_at=now)
         try:
             await _hand_in(chat(c["thread"]) or c, m)
         except Exception:

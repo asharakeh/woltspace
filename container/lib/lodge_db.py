@@ -301,15 +301,7 @@ _MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
     )""",
     )),
 ]
-# Fork-only schema changes never take the next integer: that is upstream's.
-# They record a `fork-cleanup:` or `fork-migration:` meta key instead.
 _BREAKING: set[int] = {6, 10}
-# The fork once used 12 (team mirrors, reverted) and 13 (page chat, removed).
-# Their tables are dropped once, and a key only with its own table, so an
-# upstream 12 or 13 is never touched.
-_FORK_CLEANUP = "fork-cleanup:retire-12-13"
-_FORK_RETIRED = ((12, ("team_mirror_deliveries", "team_mirror_links")),
-                 (13, ("page_chat_messages", "page_chat_threads")))
 
 
 class SchemaTooNew(sqlite3.DatabaseError):
@@ -441,34 +433,15 @@ def _refuse_newer(conn: sqlite3.Connection) -> int:
     return floor
 
 
-def _fork_cleaned(conn: sqlite3.Connection) -> bool:
-    try:
-        return conn.execute("SELECT 1 FROM meta WHERE key=?", (_FORK_CLEANUP,)).fetchone() is not None
-    except sqlite3.OperationalError:  # no meta table: a new file
-        return False
-
-
-def _retire_fork_migrations(conn: sqlite3.Connection) -> None:
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    for version, names in _FORK_RETIRED:
-        if names[-1] in tables:
-            for name in names:  # their indexes go with them
-                conn.execute(f"DROP TABLE IF EXISTS {name}")
-            conn.execute("DELETE FROM meta WHERE key=?", (f"migration:{version}",))
-
-
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Apply every migration meta has no record of, in one transaction, and
     record the floor and this build. Writes nothing to a file above this build."""
     _refuse_newer(conn)
-    if {version for version, _ in _MIGRATIONS} <= _applied(conn) and _fork_cleaned(conn):
+    if {version for version, _ in _MIGRATIONS} <= _applied(conn):
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
-        cleaned = _fork_cleaned(conn)  # another process may have won
-        if not cleaned:
-            _retire_fork_migrations(conn)
-        done = _applied(conn)
+        done = _applied(conn)  # another process may have won
         floor = _refuse_newer(conn)
         for version, statements in sorted(_MIGRATIONS):
             if version in done:
@@ -479,8 +452,6 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
                 "INSERT INTO meta(key, value) VALUES (?, strftime('%s','now'))",
                 (f"migration:{version}",),
             )
-        if not cleaned:
-            conn.execute("INSERT INTO meta(key, value) VALUES (?, strftime('%s','now'))", (_FORK_CLEANUP,))
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('min_schema', ?), ('written_by', ?)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value",

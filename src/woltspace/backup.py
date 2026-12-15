@@ -1388,8 +1388,6 @@ def _refuse_team_state(conn: sqlite3.Connection, tables: set[str]) -> None:
     layout = dict(conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"
         " AND (name LIKE 'team%' OR tbl_name IN ('teams', 'team_members', 'team_posts'))"
-        # Fork-only: the retired migration 12's mirror tables are passive; boot drops them.
-        " AND tbl_name NOT IN ('team_mirror_links', 'team_mirror_deliveries')"
     ))
     migrated = "meta" in tables and conn.execute(
         "SELECT 1 FROM meta WHERE key = 'migration:9'"

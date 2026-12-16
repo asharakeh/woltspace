@@ -61,6 +61,7 @@ def phone(tmp_path, monkeypatch):
     spec.loader.exec_module(mod)
     mod.wolts = lambda: [{"wolt": "softie", "owner": ME, "creature": "raccoon"}, {"wolt": "commie", "owner": ME, "creature": "beaver"}]
     mod._cached_wolts = lambda: mod.wolts()
+    mod._refresh_wolts = lambda: mod.wolts()
     mod.GUIDE = tmp_path / "no-skill.md"  # the once-said pointer to the app's skill has its own test
     mod.CLIENT = Lodge()
     mod.CLIENT.phone = mod
@@ -3238,3 +3239,116 @@ def test_phone_db_is_the_owners_alone(phone, monkeypatch, tmp_path):
             assert ((loose / name).stat().st_mode & 0o777) == 0o600, name
     finally:
         old.close()
+
+
+def test_wolt_created_outside_connector_accepted_on_first_notify_and_page_check(tmp_path, monkeypatch):
+    state = {"wolts": [{"name": "pal", "type": "raccoon"}], "fetches": 0}
+
+    class ExternalWoltLodge(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/wolts":
+                state["fetches"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(state["wolts"]).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_PATCH(self):
+            if self.path == "/wolts/wolt-a/settings":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server, api = _mock_lodge_server(ExternalWoltLodge)
+    try:
+        mod = _live_phone(tmp_path, monkeypatch, api)
+        # Warm cache with only "pal"
+        assert [w["wolt"] for w in mod.wolts()] == ["pal"]
+        assert state["fetches"] == 1
+
+        # New wolt "nunu" created outside Phone appears in /wolts; first notify accepts it immediately
+        state["wolts"].append({"name": "nunu", "type": "otter"})
+        res = asyncio.run(mod.on_send(notification("", "hello from nunu", session="nunu-warm-den-000001")))
+        assert res["status"] == "delivered"
+        assert state["fetches"] == 2
+        msgs = [m for m in mod.after(0) if m["id"] == res["message_id"]]
+        assert msgs and msgs[0]["creature"] == "otter"
+
+        # Another wolt "wolt-a" created outside Phone; page check (set_look) accepts it immediately
+        state["wolts"].append({"name": "wolt-a", "type": "beaver"})
+        code, _ = mod.set_look("wolt-a", {"hat": "beret"})
+        assert code == 200
+        assert state["fetches"] == 3
+
+        # Truly absent wolt is refused after exactly one refresh (from warm cache)
+        mod.wolts()
+        before = state["fetches"]
+        res_absent = asyncio.run(mod.on_send(notification("", "who?", session="ghost-warm-den-000001")))
+        assert res_absent["status"] == "refused"
+        assert state["fetches"] == before + 1
+
+        # /group-open @wolt accepts a wolt created outside Phone after cache was warmed
+        mod.CLIENT.welcome = {"features": ["fresh_chat", "session_follow_guard", "from_wolt"]}
+        state["wolts"].append({"name": "wolt-b", "type": "otter"})
+        c_pal, _ = new_chat(mod, wolt="pal")
+        res_group = asyncio.run(mod.on_send(notification(
+            mod.route_of(c_pal), "/group-open @wolt-b Sync\nhello wolt-b", session="pal-warm-den-000001"
+        )))
+        assert res_group["status"] == "delivered"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_miss_refresh_runs_off_the_loop_on_working_lodge(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    class LateWoltLodge(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/wolts":
+                calls["n"] += 1
+                rows = [{"name": "pal", "type": "raccoon"}]
+                if calls["n"] >= 2:
+                    rows.append({"name": "nunu", "type": "otter"})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(rows).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server, api = _mock_lodge_server(LateWoltLodge)
+    try:
+        mod = _live_phone(tmp_path, monkeypatch, api)
+        on_loop = []
+        real_urlopen = mod.urllib.request.urlopen
+
+        def traced(*a, **k):
+            on_loop.append(threading.current_thread() is threading.main_thread())
+            return real_urlopen(*a, **k)
+
+        monkeypatch.setattr(mod.urllib.request, "urlopen", traced)
+
+        async def run():
+            return await mod.on_send(notification("", "hi", session="nunu-cool-den-000001"))
+
+        res = asyncio.run(run())
+        assert res["status"] == "delivered"
+        assert on_loop == [False, False], f"expected two off-loop fetches (warm + miss), got: {on_loop}"
+    finally:
+        server.shutdown()
+        server.server_close()

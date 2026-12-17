@@ -397,6 +397,55 @@ def _graft_runtime_lib(layout: RuntimeLayout) -> None:
         sys.path.insert(0, lib_dir)
 
 
+def _app_sharing_check(layout: RuntimeLayout) -> DoctorCheck | None:
+    """Warn when any app has public=true while WOLTSPACE_SHARING_ENABLED is off."""
+    _graft_runtime_lib(layout)
+    import flag_parse
+
+    raw = os.environ.get("WOLTSPACE_SHARING_ENABLED")
+    if raw is None:
+        env_file = layout.wolts_dir / ".env"
+        if env_file.is_file():
+            try:
+                from dotenv import dotenv_values
+                raw = dotenv_values(env_file).get("WOLTSPACE_SHARING_ENABLED")
+            except Exception:  # noqa: BLE001
+                raw = None
+    if flag_parse.enabled(raw, False):
+        return None
+
+    public_apps: set[str] = set()
+    for folder in ("apps", "projects"):
+        root = layout.wolts_dir / folder
+        if not root.is_dir() or root.is_symlink():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            manifest = entry / "woltspace.json"
+            if manifest.is_symlink() or not manifest.is_file():
+                continue
+            try:
+                data = json.loads(manifest.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("public") is True:
+                public_apps.add(entry.name)
+
+    if not public_apps:
+        return None
+    return DoctorCheck(
+        "app-sharing",
+        "warn",
+        f"public app(s) will not be shared while WOLTSPACE_SHARING_ENABLED is off: {', '.join(sorted(public_apps))}",
+        remedy="Set WOLTSPACE_SHARING_ENABLED=true in .env or the server environment to restore public links.",
+    )
+
+
 def run_doctor(
     layout: RuntimeLayout, *, check_port: bool = True, as_entrypoint: bool = False
 ) -> list[DoctorCheck]:
@@ -510,6 +559,8 @@ def run_doctor(
     from .session_archive import keep_days_notice
     if notice := keep_days_notice(layout.wolts_dir):
         checks.append(DoctorCheck("session-archive-setting", "warn", notice))
+    if app_sharing := _app_sharing_check(layout):
+        checks.append(app_sharing)
     if archive_on(layout.wolts_dir):  # advice only: woltspace never writes an engine's settings
         checks.append(DoctorCheck(
             "session-archive", "pass", "sessions.archive is on",

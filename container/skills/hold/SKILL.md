@@ -6,7 +6,7 @@ description: Keep this session from resting while a background task you started 
 # Hold: keep a session up for a background task
 
 The lodge rests a session once nobody has used it for the idle window the
-owner set (any whole number of hours; one day unless they chose otherwise). A rest stops the session's tmux and
+owner set (any whole number of hours; 8 hours unless they chose otherwise). A rest stops the session's tmux and
 everything running inside it. The conversation is kept, and the next message
 wakes the session with its full history.
 

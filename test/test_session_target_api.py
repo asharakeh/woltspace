@@ -37,6 +37,7 @@ def _layout(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "WOLTS_DIR", wolts)
     monkeypatch.setattr(sessions, "WOLTS_DIR", wolts)
     monkeypatch.setattr(paths, "WOLTS_DIR", wolts)
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(wolts))
     return wolts, home, repo
 
 
@@ -47,7 +48,7 @@ def test_runtime_capabilities_distinguish_host_from_external(monkeypatch):
     assert response.json() == {
         "isolation": "host",
         "supports_host_workdirs": True,
-        "default_execution_policy": "prompt",
+        "default_execution_policy": "auto",
         "policy_version": 1,
         "record_version": 2,
         "levels": harnesses.levels("host"),
@@ -290,10 +291,10 @@ def test_harness_tiers_route_saves_and_validates(tmp_path, monkeypatch):
 @pytest.mark.skipif(not shutil.which("node"), reason="TUI requires Node")
 @pytest.mark.parametrize("harness", ["claude", "codex"])
 @pytest.mark.parametrize("approved, override, expected", [
-    (False, None, "prompt"),
-    (True, None, "bypass"),
+    (False, None, "auto"),
+    (True, None, "auto"),
     (True, "prompt", "prompt"),
-    (False, "auto", None),
+    (False, "auto", "auto"),
     (True, "auto", "auto"),
 ])
 def test_tui_payload_through_api_resolves_grants_and_harness_command(
@@ -457,6 +458,7 @@ def test_antigravity_launch_and_exact_resume(tmp_path, monkeypatch, fake_runtime
     from session_targets import SessionTarget
 
     wolts, home, repo = _layout(tmp_path, monkeypatch)
+    (wolts / "woltspace.json").write_text(json.dumps({"sessions": {"default_execution_policy": "prompt"}}))
     (home / "wolt" / "wolt.json").write_text(json.dumps({
         "name": "maple", "type": "otter", "harness": "antigravity",
     }))

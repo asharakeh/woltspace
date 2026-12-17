@@ -72,21 +72,40 @@ _VALID = ("SELECT r.mailbox, b.wolt FROM inbox_readers r JOIN inbox_mailboxes b 
 
 
 def enabled(wolts_dir) -> bool:
-    """The lodge's switch: woltspace.json `inbox.enabled`, off when unreadable."""
+    """The lodge's switch: woltspace.json `inbox.enabled`, on by default, off when unreadable."""
     try:
         config = json.loads((Path(wolts_dir) / "woltspace.json").read_text())
-        return config.get("inbox", {}).get("enabled") is True
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
         return False
+    if not isinstance(config, dict):
+        return False
+    section = config.get("inbox", {})
+    if not isinstance(section, dict):
+        return False
+    if "enabled" not in section:
+        return True
+    return section["enabled"] is True
 
 
 def native_hints(wolts_dir) -> bool:
-    """woltspace.json `inbox.native_hints`: True for native hooks, missing or false for a
+    """woltspace.json `inbox.native_hints`: True for native hooks (default), false for a
     pasted hint. Any other value is Invalid (a launch refuses before its effects)."""
     try:
-        value = json.loads((Path(wolts_dir) / "woltspace.json").read_text()).get("inbox", {}).get("native_hints", False)
-    except (OSError, ValueError, AttributeError):
+        config = json.loads((Path(wolts_dir) / "woltspace.json").read_text())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
         return False
+    if not isinstance(config, dict):
+        return False
+    section = config.get("inbox", {})
+    if not isinstance(section, dict):
+        return False
+    if "native_hints" not in section:
+        return True
+    value = section["native_hints"]
     if isinstance(value, bool):
         return value
     raise Invalid("inbox.native_hints must be true or false")

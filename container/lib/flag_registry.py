@@ -58,7 +58,6 @@ NOTES = frozenset({
       for name in ("inbox", "teams", "conversation_log", "sessions", "page_lodge_chat")),
     "ambiguous: not true or false; treated as off",
     "invalid: not true or false; launches refuse until fixed",
-    "on through the older keep_days setting",
     "ambiguous: not an on/off word; treated as on",
     "invalid: not a usable owner address; every owner check refuses",
     HEALTH, f"server default; {HEALTH}", AT_START_UNKNOWN, REPORT_ERROR, UNRECOGNISED,
@@ -127,33 +126,30 @@ def _exactly_true(name: str, leaf: str) -> Callable[[object], Reading]:
     return parse
 
 
+def _default_true(name: str, leaf: str) -> Callable[[object], Reading]:
+    """On when missing or JSON true (`is True`); off when false, unreadable or anything else."""
+    def parse(config) -> Reading:
+        part = _section(config, name)
+        if isinstance(part, tuple):
+            return part
+        if leaf not in part:
+            return ("on", "default", "")
+        if part[leaf] is True or part[leaf] is False:
+            return ("on" if part[leaf] else "off", "woltspace.json", "")
+        return ("off", "woltspace.json", "ambiguous: not true or false; treated as off")
+    return parse
+
+
 def _native_hints(config) -> Reading:
-    """inbox.native_hints: a boolean, missing is off; any other value refuses launches."""
+    """inbox.native_hints: a boolean, missing is on; any other value refuses launches."""
     part = _section(config, "inbox")
     if isinstance(part, tuple):
         return part
     if "native_hints" not in part:
-        return ("off", "default", "")
+        return ("on", "default", "")
     if isinstance(part["native_hints"], bool):
         return ("on" if part["native_hints"] else "off", "woltspace.json", "")
     return ("error", "woltspace.json", "invalid: not true or false; launches refuse until fixed")
-
-
-def _session_archive(config) -> Reading:
-    """sessions.archive `is True`; without it, an older sessions.keep_days still means on."""
-    if config is UNREADABLE:
-        return ("off", "default", "woltspace.json unreadable: treated as off")
-    sessions = config.get("sessions") if isinstance(config, dict) else None
-    if not isinstance(sessions, dict):
-        note = "" if sessions is None else "invalid: sessions is not an object; treated as off"
-        return ("off", "default" if not note else "woltspace.json", note)
-    if "archive" in sessions:
-        if sessions["archive"] is True or sessions["archive"] is False:
-            return ("on" if sessions["archive"] else "off", "woltspace.json", "")
-        return ("off", "woltspace.json", "ambiguous: not true or false; treated as off")
-    if "keep_days" in sessions:
-        return ("on", "woltspace.json", "on through the older keep_days setting")
-    return ("off", "default", "")
 
 
 def _flag(key: str, default: bool) -> Callable[[object], Reading]:
@@ -207,7 +203,7 @@ def _whole_hours(value) -> bool:
 
 def _idle_timeout(config) -> Reading:
     """sessions.idle_timeout_seconds: missing or not a whole number of hours is the
-    one-day default; null or an unreadable file means never close."""
+    8-hour default; null or an unreadable file means never close."""
     part = _section(config, "sessions")
     if isinstance(part, tuple):
         return part
@@ -220,12 +216,12 @@ def _idle_timeout(config) -> Reading:
 
 
 def _execution_policy(config) -> Reading:
-    """sessions.default_execution_policy: a level, or the runtime's own default."""
+    """sessions.default_execution_policy: a level, else auto (malformed falls back to runtime default)."""
     part = _section(config, "sessions")
     if isinstance(part, tuple):  # the reader falls back to the runtime default
         return part
     if "default_execution_policy" not in part:
-        return ("off", "default", "")
+        return ("on", "default", "set to auto")
     level = part["default_execution_policy"]
     if isinstance(level, str) and level in LEVELS:
         return ("on", "woltspace.json", f"set to {level}")
@@ -331,29 +327,28 @@ def _build(_=None) -> Reading:
 
 
 FLAGS = (
-    Flag("inbox.enabled", "Lodge inbox", "config", "each use", "woltspace.json, else off",
-         _exactly_true("inbox", "enabled")),
+    Flag("inbox.enabled", "Lodge inbox", "config", "each use", "woltspace.json, else on",
+         _default_true("inbox", "enabled")),
     Flag("inbox.native_hints", "Inbox native hints", "config", "each use",
-         "woltspace.json, else off", _native_hints),
-    Flag("teams.discovery", "Teams discovery", "config", "each use", "woltspace.json, else off",
-         _exactly_true("teams", "discovery")),
+         "woltspace.json, else on", _native_hints),
+    Flag("teams.discovery", "Teams discovery", "config", "each use", "woltspace.json, else on",
+         _default_true("teams", "discovery")),
     Flag("conversation_log.enabled", "Conversation log", "config", "each use",
          "woltspace.json, else off", _exactly_true("conversation_log", "enabled")),
     Flag("sessions.archive", "Session archive", "config", "each use",
-         "sessions.archive, else legacy sessions.keep_days, else off", _session_archive,
-         aliases=("sessions.keep_days",)),
+         "woltspace.json, else off", _exactly_true("sessions", "archive")),
     Flag("WOLTSPACE_SHARING_ENABLED", "Public app sharing", "env", "at start",
-         "server environment (an on/off value), else on", _flag("WOLTSPACE_SHARING_ENABLED", True),
+         "server environment (an on/off value), else off", _flag("WOLTSPACE_SHARING_ENABLED", False),
          security=True),
     Flag("WOLTSPACE_TEAMS_OWNER_HOST", "Teams owner-only gate", "env", "each use",
          "server environment, else off", _owner_gate, security=True),
     Flag("WOLTSPACE_PUBLIC_TUNNEL", "Public tunnel", "env", "at start",
          "server environment (the launcher resolves it: environment, then .env, then native off, container on), else on", _public_tunnel, security=True),
     Flag("sessions.idle_timeout_seconds", "Idle session close", "config", "each use",
-         "woltspace.json (null, or whole hours in seconds: 3600 to 31536000), else one day",
+         "woltspace.json (null, or whole hours in seconds: 3600 to 31536000), else 8 hours",
          _idle_timeout),
     Flag("sessions.default_execution_policy", "Default permission level", "config", "each use",
-         "woltspace.json (prompt, auto or bypass), else the runtime default", _execution_policy,
+         "woltspace.json (prompt, auto or bypass), else auto", _execution_policy,
          security=True),
     Flag("channels.wolf.enabled", "Wolf scheduler", "channel", "at start",
          "WOLTSPACE_WOLF (an on/off value), else config.json (an on/off value), else on",
@@ -399,7 +394,7 @@ FLAGS = (
          "the schedule's wolf.json entry (telegram or slack; other text means telegram), else none",
          _item("wolf.json", "off", lambda value: bool(value) and isinstance(value, str)), scope="cron"),
     Flag("WOLTSPACE_NODE_SUDO", "Sudo in the image", "build", "at start",
-         "build argument (empty, true or false), else on; the launcher checks the image label",
+         "build argument (empty, true or false), else off; the launcher checks the image label",
          _build, scope="build", security=True),
     Flag("WOLTSPACE_CLAUDE_MANAGED_SETTINGS", "Managed Claude settings", "build", "at start",
          "build argument (any non-empty file), else none", _build, scope="build", security=True),

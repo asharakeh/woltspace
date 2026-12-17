@@ -13,7 +13,7 @@ def test_teams_page_is_a_session_guide(tmp_path, monkeypatch):
 
     with patch("lodge_db.connect", side_effect=AssertionError("unexpected database read")):
         config = tmp_path / "woltspace.json"
-        assert 'id="nav-teams"' not in client.get("/connectors").text
+        assert 'id="nav-teams"' in client.get("/connectors").text
         config.write_text('{"teams":{"discovery":false}}')
         off_page = client.get("/teams")
         assert off_page.status_code == 200

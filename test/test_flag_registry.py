@@ -304,7 +304,7 @@ def _get(path, host="localhost:7777", method="GET"):
 @pytest.fixture
 def lodge(tmp_path, monkeypatch):
     (tmp_path / "woltspace.json").write_text(json.dumps({"teams": {"discovery": True},
-                                                         "sessions": {"keep_days": 3}}))
+                                                         "sessions": {"archive": True}}))
     monkeypatch.setattr(app_module, "WOLTS_DIR", tmp_path)
     monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(tmp_path))
     monkeypatch.setattr(app_module, "_ENV_AT_BOOT", {"WOLTSPACE_PUBLIC_TUNNEL": "false"})
@@ -321,7 +321,8 @@ def test_settings_and_the_route_show_one_report(lodge):
     assert report["observed"] == fr.LIVE
     assert rows["WOLTSPACE_PUBLIC_TUNNEL"]["state"] == "off"
     assert rows["teams.discovery"]["state"] == "on"
-    assert rows["sessions.archive"]["note"] == "on through the older keep_days setting"
+    assert rows["sessions.archive"]["state"] == "on"
+    assert rows["sessions.archive"]["source"] == "woltspace.json"
     page = _get("/settings").text
     assert report["coverage"] in page and "woltspace flags" in page
     flags_panel = page[page.index('id="flags"'):]
@@ -855,3 +856,14 @@ def test_a_seed_app_must_be_explicitly_not_public(tmp_path, public, accepted):
     else:
         with pytest.raises(seed.SeedError, match="live deployment state"):
             seed.inspect_seed(package)
+
+
+def test_keep_days_alone_leaves_session_archive_off():
+    assert _parse("sessions.archive", {"sessions": {"keep_days": 7}}) == ("off", "default", "")
+
+
+def test_dockerfile_node_sudo_defaults_to_false_and_purges_sudo():
+    dockerfile = (Path(__file__).resolve().parent.parent / "container" / "Dockerfile").read_text()
+    assert "ARG WOLTSPACE_NODE_SUDO=false" in dockerfile
+    assert 'LABEL woltspace.node_sudo="${WOLTSPACE_NODE_SUDO:-false}"' in dockerfile
+    assert '""|false) SUDO_FORCE_REMOVE=yes apt-get purge -y sudo && rm -rf /etc/sudoers.d ;;' in dockerfile

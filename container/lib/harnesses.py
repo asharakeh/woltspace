@@ -1441,13 +1441,30 @@ def get_default_harness() -> str:
         return DEFAULT_HARNESS
 
 
-def configured_default_level() -> str | None:
-    """The lodge's configured sessions.default_execution_policy, or None."""
+DEFAULT_EXECUTION_POLICY = "auto"
+
+
+def configured_default_level(*, explicit_only: bool = False) -> str | None:
+    """The lodge's configured sessions.default_execution_policy, else auto (None on bad config).
+
+    With explicit_only=True, returns None when the setting is absent rather than
+    falling back to DEFAULT_EXECUTION_POLICY.
+    """
+    fallback = None if explicit_only else DEFAULT_EXECUTION_POLICY
     try:
         cfg = json.loads(_woltspace_json_path().read_text())
-        level = cfg.get("sessions", {}).get("default_execution_policy")
-    except (json.JSONDecodeError, OSError, AttributeError):
+    except FileNotFoundError:
+        return fallback
+    except (json.JSONDecodeError, OSError, RecursionError):
         return None
+    if not isinstance(cfg, dict):
+        return None
+    sessions = cfg.get("sessions", {})
+    if not isinstance(sessions, dict):
+        return None
+    if "default_execution_policy" not in sessions:
+        return fallback
+    level = sessions["default_execution_policy"]
     return level if isinstance(level, str) and level in LEVEL_NAMES else None
 
 
@@ -1456,12 +1473,16 @@ def get_default_level(
 ) -> str | None:
     """Use the lodge's level if offered, or Ask for an Ask-only engine."""
     offered = levels(isolation).get(resolve_harness(harness), {})
-    level = configured_default_level()
-    if isinstance(level, str):
-        if level in offered:
-            return level
+    explicit = configured_default_level(explicit_only=True)
+    if explicit is not None:
+        if explicit in offered:
+            return explicit
         if warn_unsupported:
-            logger.warning("Unsupported inherited execution policy: requested=%s", level)
+            logger.warning("Unsupported inherited execution policy: requested=%s", explicit)
+    else:
+        level = configured_default_level()
+        if isinstance(level, str) and level in offered:
+            return level
     # A pre-existing grant would otherwise make the host default to Bypass.
     return "prompt" if offered.keys() == {"prompt"} else None
 

@@ -24,6 +24,7 @@ def test_a_dm_resent_by_slack_is_delivered_once_and_a_click_edits_its_picker(mon
     for name in ("alpha", "beta"):
         (wolts / name / "wolt").mkdir(parents=True)
         (wolts / name / "wolt" / "wolt.json").write_text('{"type": "beaver"}')
+    (wolts / "woltspace.json").write_text('{"inbox": {"enabled": false}}')
     monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(wolts))
     monkeypatch.setenv("SLACK_OWNER_USER", OWNER)
     import chat_lodge

@@ -112,7 +112,7 @@ def test_empty_memory_still_gets_teams_and_the_lookup_is_named_only_with_an_inbo
     prompt = spawn(lodge)[1]
     assert "[Woltspace boot context]" not in prompt and prompt.startswith(TEAMS)
     assert "woltspace inbox teams" in block(prompt)
-    (lodge / "woltspace.json").write_text(json.dumps({"teams": {"discovery": True}}))  # inbox off
+    (lodge / "woltspace.json").write_text(json.dumps({"teams": {"discovery": True}, "inbox": {"enabled": False}}))  # inbox off
     teams = block(spawn(lodge)[1])
     assert teams.splitlines()[-1] == "- and 1 more" and "woltspace inbox" not in teams
 

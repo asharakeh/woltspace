@@ -32,6 +32,7 @@ def telegram(monkeypatch, tmp_path):
     for name in ("wolt-a", "kit"):
         (wolts / name / "wolt").mkdir(parents=True)
         (wolts / name / "wolt" / "wolt.json").write_text(json.dumps({"name": name, "type": "beaver"}))
+    (wolts / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     connector, side = wire_telegram(monkeypatch, wolts, owners=("12345",))
     start = MagicMock(return_value={"name": "pal-new-reed-654321", "url": ""})
     deliver = MagicMock(side_effect=lambda name, msg: {"ok": name == LIVE, "url": ""})

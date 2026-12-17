@@ -497,10 +497,7 @@ first; `woltspace backup sessions` refreshes it on its own. Snapshots leave the
 folder out, so they do not grow with it. Unset (or false), nothing changes, and
 `woltspace backup sessions` (with `--out` or `--sent` too) refuses: nothing new is
 stored or sent. An archive kept from before can still be listed, deleted from and
-lock-checked. An older `"keep_days"` there, with no
-`"archive"`, still counts as on; `woltspace backup` and `woltspace doctor` say
-once that it is no longer used. When `"archive"` is set, it alone decides.
-Nothing here writes any engine's settings.
+lock-checked. Nothing here writes any engine's settings.
 
 ```bash
 woltspace backup sessions                     # store what is new

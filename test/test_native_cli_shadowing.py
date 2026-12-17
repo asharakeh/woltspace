@@ -469,7 +469,7 @@ def test_no_flag_unless_the_image_says_false(tmp_path, label, shell):
 
 def test_the_dockerfile_labels_the_build_arg_the_launcher_reads():
     key = re.search(r'Labels "([^"]+)"', LAUNCHER.read_text()).group(1)
-    assert f'LABEL {key}="${{WOLTSPACE_NODE_SUDO:-true}}"' in (ROOT / "container" / "Dockerfile").read_text()
+    assert f'LABEL {key}="${{WOLTSPACE_NODE_SUDO:-false}}"' in (ROOT / "container" / "Dockerfile").read_text()
 
 
 def test_build_needs_no_wolts_and_only_builds(tmp_path):

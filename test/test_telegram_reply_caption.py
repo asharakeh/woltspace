@@ -81,6 +81,7 @@ async def _routed(handler: str, update, context, state=None, **patches):
 
     with pytest.MonkeyPatch.context() as mp:
         connector, side = telegram(mp, Path("/nonexistent-wolts"), owners=("12345",))
+        mp.setattr(chat_lodge.inbox, "enabled", lambda *_: False)
         mp.setattr(connector, "is_allowed", lambda update: True)
         mp.setattr(side, "_wolt_exists", lambda name: True)
         mp.setattr(side, "_load_chat_state", lambda chat: dict(state or {}))

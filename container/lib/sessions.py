@@ -2383,7 +2383,7 @@ def start_session(
         raise HarnessNotInstalled(problem)
     lodge_default = get_default_level(harness, isolation)
     if not execution_policy and isolation == "host" and lodge_default is None:
-        if configured_default_level() == "auto":
+        if configured_default_level(explicit_only=True) == "auto":
             # Configured Auto is unsupported by this engine on the host (e.g.
             # opencode, hermes, pi). Never escalate a granted wolt from Auto to
             # Bypass: drop to Ask where offered, or let policy_flags refuse

@@ -83,6 +83,7 @@ async def _route_text(update, context, state=None):
 
     with pytest.MonkeyPatch.context() as mp:
         connector, side = telegram(mp, Path("/nonexistent-wolts"), owners=("12345",))
+        mp.setattr(chat_lodge.inbox, "enabled", lambda *_: False)
         mp.setattr(connector, "is_allowed", lambda update: True)
         mp.setattr(side, "_wolt_exists", lambda name: True)
         mp.setattr(side, "_load_chat_state", lambda chat: dict(state or {}))
@@ -526,6 +527,7 @@ class TestOptionalDog:
         from connector_loopback import Pair, telegram
 
         connector, side = telegram(monkeypatch, tmp_path / "wolts", owners=("1",))
+        monkeypatch.setattr(chat_lodge.inbox, "enabled", lambda *_: False)
         update = MagicMock()
         update.effective_user.id = 1
         update.effective_chat.id = 123

@@ -129,7 +129,7 @@ def test_routing_that_needs_no_choice_holds_nothing(side, monkeypatch, case):
 
 def test_with_the_inbox_off_one_pick_starts_one_session_and_a_failure_says_resend(side, monkeypatch):
     import chat_lodge
-    (side.root / "woltspace.json").write_text("{}")
+    (side.root / "woltspace.json").write_text('{"inbox": {"enabled": false}}')
     handle(side)
     click(side)
     click(side)
@@ -162,7 +162,7 @@ def test_a_command_the_lodge_does_not_have_is_answered_not_raised(side):
 
 
 def test_command_release_keeps_the_newly_started_session(side):
-    (side.root / "woltspace.json").write_text("{}")
+    (side.root / "woltspace.json").write_text('{"inbox": {"enabled": false}}')
     handle(side)
     handle(side, "command", {"name": "wolt", "args": ["alpha"]}, "command")
     [spawned] = side.calls["spawned"]

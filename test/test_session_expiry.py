@@ -59,14 +59,14 @@ def _registry_mock():
     return registry
 
 
-def test_policy_defaults_to_a_day_and_round_trips(tmp_path, monkeypatch):
+def test_policy_defaults_to_8_hours_and_round_trips(tmp_path, monkeypatch):
     path = tmp_path / "woltspace.json"
     monkeypatch.setattr(session_expiry, "_config_path", lambda: path)
-    assert session_expiry.get_idle_timeout() == 86400
+    assert session_expiry.get_idle_timeout() == 28800
     path.write_text('{"sessions": {}}')
-    assert session_expiry.get_idle_timeout() == 86400
+    assert session_expiry.get_idle_timeout() == 28800
     path.write_text('{"other": 1}')
-    assert session_expiry.get_idle_timeout() == 86400
+    assert session_expiry.get_idle_timeout() == 28800
     assert session_expiry.set_idle_timeout(None) is None
     assert session_expiry.get_idle_timeout() is None  # an explicit "Never" sticks
     assert session_expiry.set_idle_timeout(14400) == 14400
@@ -92,12 +92,12 @@ def test_policy_takes_any_whole_number_of_hours(tmp_path, monkeypatch):
     for hours in (1, 2, 12, 36, 8760):
         assert session_expiry.set_idle_timeout(hours * 3600) == hours * 3600
         assert session_expiry.get_idle_timeout() == hours * 3600
-    # written by hand: whole hours are read as they are, anything else is the one-day default
+    # written by hand: whole hours are read as they are, anything else is the 8-hour default
     path.write_text('{"sessions": {"idle_timeout_seconds": 43200}}')
     assert session_expiry.get_idle_timeout() == 43200
     for bad in ("5", "5400", "31539600", "true", '"43200"'):
         path.write_text('{"sessions": {"idle_timeout_seconds": %s}}' % bad)
-        assert session_expiry.get_idle_timeout() == 86400, bad
+        assert session_expiry.get_idle_timeout() == 28800, bad
 
 
 def test_setting_route_is_the_write_authority(monkeypatch):
@@ -170,6 +170,7 @@ def test_a_malformed_hold_is_no_hold():
 
 
 def test_dead_iwcl_session_resumes_with_attribution(monkeypatch):
+    monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
     monkeypatch.setattr(server_app, "deliver_message", Mock(return_value={"status": "session-dead"}))
     resumed = Mock(return_value={"name": "friend", "status": "resumed"})
     monkeypatch.setattr(server_app, "resume_session", resumed)
@@ -196,6 +197,7 @@ def test_stopped_session_is_not_resumed_on_contact(monkeypatch):
 
 
 def test_running_session_with_dead_tmux_is_resumed_on_contact(monkeypatch):
+    monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
     monkeypatch.setattr(server_app, "deliver_message", Mock(return_value={"status": "session-dead", "session": "friend"}))
     resumed = Mock(return_value={"name": "friend", "status": "resumed"})
     monkeypatch.setattr(server_app, "resume_session", resumed)
@@ -209,6 +211,7 @@ def test_running_session_with_dead_tmux_is_resumed_on_contact(monkeypatch):
 
 
 def test_message_lock_wait_does_not_block_the_event_loop(monkeypatch):
+    monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
     def held_lock(*_args, **_kwargs):
         time.sleep(0.5)
         return {"status": "delivered", "session": "friend"}
@@ -231,6 +234,7 @@ def test_message_lock_wait_does_not_block_the_event_loop(monkeypatch):
 
 
 def test_by_name_message_falls_back_to_latest_resting_session(monkeypatch):
+    monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
     monkeypatch.setattr(server_app, "resolve_active_session", Mock(return_value=None))
     registry = _registry_mock()
     registry.list.return_value = [

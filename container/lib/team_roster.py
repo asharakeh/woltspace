@@ -48,12 +48,21 @@ _NO_BRACKETS = str.maketrans("[]", "()")
 
 
 def discovery_enabled(wolts_dir) -> bool:
-    """woltspace.json `teams.discovery`: off unless exactly true, and off when unreadable."""
+    """woltspace.json `teams.discovery`: on by default, off when false or unreadable."""
     try:
         config = json.loads((Path(wolts_dir) / "woltspace.json").read_text())
-        return config.get("teams", {}).get("discovery") is True
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
         return False
+    if not isinstance(config, dict):
+        return False
+    section = config.get("teams", {})
+    if not isinstance(section, dict):
+        return False
+    if "discovery" not in section:
+        return True
+    return section["discovery"] is True
 
 
 def _plain(text: str) -> str:

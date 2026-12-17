@@ -111,6 +111,7 @@ def test_create_refuses_the_apps_folders_names(tmp_path, client, typed, slug, wh
 
 def test_old_session_links_do_not_recreate_the_folder(tmp_path, client):
     """Review Focus 5."""
+    (tmp_path / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     _session(tmp_path, RESTING, status="resting", harness_session_id="abc")
     assert client.post("/wolts/pal/archive").status_code == 200
 

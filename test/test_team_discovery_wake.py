@@ -66,7 +66,8 @@ def test_the_first_hint_after_a_bare_relaunch_carries_current_teams_once(lodge, 
 
 
 def test_a_failed_cleanup_never_changes_a_delivered_hint(lodge, paste, notices, monkeypatch):
-    (lodge.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": True}, "teams": {"discovery": True}}))
+    (lodge.root / "woltspace.json").write_text(json.dumps({
+        "inbox": {"enabled": True, "native_hints": False}, "teams": {"discovery": True}}))
     team_roster.Store(lodge.root).create("Current team", lead="pal")
     row = live(lodge, paste, "pal-rest")
     lodge.registry.update("pal-rest", teams_due=row["attempt"])

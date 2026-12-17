@@ -183,7 +183,7 @@ def test_a_broken_transcript_hook_does_not_stop_the_mail(lodge):
 
 
 def test_with_the_inbox_off_the_message_is_pasted_as_before(lodge):
-    (lodge.root / "woltspace.json").unlink()
+    (lodge.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     assert handle(lodge) == [f"🪵 sent to {LIVE}\n{LIVE}"]
     [(name, text)] = lodge.calls["pasted"]
     assert name == LIVE and text.startswith(f"[telegram message from human, chat_id={CHAT}]: hello pal\n")

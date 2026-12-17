@@ -49,8 +49,7 @@ def store(tmp_path, monkeypatch):
 
 
 def _client(store, on=True):
-    if on:
-        (store.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": True}}))
+    (store.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": bool(on)}}))
     return TestClient(FastAPI(routes=inbox_routes.router.routes), base_url="http://localhost:7777")
 
 

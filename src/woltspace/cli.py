@@ -626,8 +626,6 @@ def _backup(args) -> int:
 
     layout = RuntimeLayout.from_env()
     wolts_dir = args.wolts_dir or layout.wolts_dir
-    if notice := session_archive.keep_days_notice(Path(wolts_dir)):
-        print(f"notice: {notice}", file=sys.stderr)
     archive_on = session_archive.enabled(Path(wolts_dir))
     kept = (Path(wolts_dir) / session_archive.ARCHIVE).is_dir()
     if args.what == "sessions" and not archive_on and not (kept and args.action in ("list", "delete", "check-lock")):

@@ -8,7 +8,7 @@ pytest_plugins = ["test_held_message_negative"]
 def test_new_with_inbox_off_delivers_into_exactly_the_new_session(side, monkeypatch):
     import chat_lodge
 
-    (side.root / "woltspace.json").write_text("{}")
+    (side.root / "woltspace.json").write_text('{"inbox": {"enabled": false}}')
     name, pasted, spawned = "alpha-new-grove-000003", [], []
 
     def spawn(wolt, chat):

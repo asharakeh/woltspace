@@ -63,6 +63,7 @@ def slack(tmp_path, monkeypatch):
     for name in ("alpha", "beta"):
         (tmp_path / name / "wolt").mkdir(parents=True)
         (tmp_path / name / "wolt" / "wolt.json").write_text('{"type": "beaver"}')
+    (tmp_path / "woltspace.json").write_text('{"inbox": {"enabled": false}}')
     pasted: list = []
     for name, value in [
         ("message_session", lambda name, text: pasted.append((name, text)) or {"ok": True, "url": ""}),

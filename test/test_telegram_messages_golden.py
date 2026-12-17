@@ -139,6 +139,7 @@ def lodge(monkeypatch, tmp_path):
     for name, creature in (("pal", "raccoon"), ("bud", "beaver"), ("ots", "otter"), ("rex", "dog")):
         (wolts_dir / name / "wolt").mkdir(parents=True)
         (wolts_dir / name / "wolt" / "wolt.json").write_text(json.dumps({"type": creature}))
+    (wolts_dir / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     connector, side = telegram(monkeypatch, wolts_dir)
     monkeypatch.setattr(side, "history_dir", tmp_path / "history")
     monkeypatch.setattr(connector, "is_allowed", lambda update: True)

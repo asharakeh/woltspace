@@ -65,6 +65,7 @@ def test_the_summary_counts_each_open_or_archived_mailbox_human_first(store):
 
 def test_the_route_serves_counts_only_and_only_while_the_inbox_is_on(store):
     client = TestClient(FastAPI(routes=inbox_routes.router.routes), base_url="http://localhost:7777")
+    (store.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     off = client.get("/inbox/summary")
     assert (off.status_code, off.json()) == (404, {"error": "inbox_disabled"})
     (store.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": True}}))

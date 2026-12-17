@@ -24,8 +24,8 @@ from settings_files import edit_json, settings_section
 # Whole hours keep a slip (5, meaning five seconds) from closing every session at once.
 IDLE_TIMEOUT_STEP = 3600
 IDLE_TIMEOUT_MAX = 8760 * 3600
-# A lodge nobody has configured closes sessions idle for 8 hours; "Never" is an explicit null.
-DEFAULT_IDLE_TIMEOUT = 28800
+# A lodge nobody has configured closes sessions idle for a day; "Never" is an explicit null.
+DEFAULT_IDLE_TIMEOUT = 86400
 
 
 def valid_idle_timeout(value) -> bool:

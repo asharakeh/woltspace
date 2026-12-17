@@ -199,18 +199,17 @@ def import_grants(conn, wolts_dir: str | Path) -> tuple[dict, list[Path]]:
 
 def needs_grant(mode: str, isolation: str, lodge_default: str | None = None) -> bool:
     """Whether this level needs the wolt's host grant. Bypass always does on the
-    host. Auto is the default level where offered (no host grant required unless
-    the lodge explicitly restricts default_execution_policy to prompt); Auto is
-    the engine's own guarded mode, not a skip of every check."""
+    host. Auto does too, unless the lodge owner made Auto the lodge default:
+    writing that setting is the consent, for every wolt, and Auto is the
+    engine's own guarded mode, not a skip of every check."""
     if isolation != "host" or mode not in GRANTED_MODES:
         return False
     return not (mode == "auto" and lodge_default == "auto")
 
 
 def default_mode(isolation: str, granted: bool, lodge_default: str | None = None) -> str:
-    """The level of a session that asks for none: the lodge default (auto where
-    offered, or an explicit woltspace.json override) when it needs no grant or
-    has one, else Bypass where granted or isolated, else Ask."""
+    """The level of a session that asks for none: the lodge's own choice where it
+    needs no grant or has one, else Bypass where granted or isolated, else Ask."""
     if lodge_default in VALID_MODES and (
         granted or not needs_grant(lodge_default, isolation, lodge_default)
     ):
@@ -228,18 +227,19 @@ def resolve_execution_policy(
 ) -> tuple[ExecutionPolicy, AutoGrant | None]:
     """Resolve defaults and enforce host consent for the exact target.
 
-    Auto is the default level where the engine offers it (no host grant required
-    unless the lodge explicitly sets default_execution_policy to prompt). Host
-    Bypass always requires a grant for the exact wolt and directory. For engines
-    that do not offer Auto, an unconfigured lodge falls back to Bypass where
-    granted or isolated, and prompt otherwise.
+    On the host the grant *is* the consent, so it also decides the default: a
+    caller that asks for nothing gets Bypass exactly where someone has already
+    approved this wolt in this directory, and prompt everywhere else. Without
+    that, every unattended native session — the bot's spawns, the lodge's —
+    booted prompt-mode with nobody there to answer, because no spawn path asks
+    for a level by name.
 
     One grant allows both Auto and Bypass. Explicit still beats implicit in
-    both directions: `requested="prompt"` keeps asking even where a grant
-    exists, and Bypass (or Auto when the lodge restricted the default to prompt)
-    without a grant is refused rather than quietly downgraded. `lodge_default`
-    (from sessions.default_execution_policy, defaulting to auto where offered)
-    drives default_mode and needs_grant.
+    both directions: `requested="prompt"` keeps asking even where the grant
+    exists, and Auto or Bypass without a grant is refused rather than quietly
+    downgraded. `lodge_default` (woltspace.json sessions.default_execution_policy,
+    already checked against the engine) replaces that default; see default_mode.
+    A lodge default of Auto also stands in for the grant for Auto (needs_grant).
     """
     grant = grants.find(target) if isolation == "host" else None
     mode = requested or default_mode(isolation, grant is not None, lodge_default)

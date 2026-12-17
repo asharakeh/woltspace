@@ -26,7 +26,7 @@ def config(lodge, **inbox_section):
 @pytest.fixture
 def paste(lodge, monkeypatch):
     """Paste mode, and the terminal controlled: readiness, quiet, the agent's pane, the paste."""
-    config(lodge, native_hints=False)
+    config(lodge)
     state = types.SimpleNamespace(ready=True, agent="%1", error=None, during_quiet=None, pastes=[], waits=[],
                                   schedules=[], in_paste_lock=False, live=None)
     real_lock = sessions._paste_lock
@@ -78,7 +78,7 @@ def outcomes(lodge):
 
 # -- the mode, chosen at each real launch ---------------------------------------------
 
-@pytest.mark.parametrize("flag, mode", [({}, "native"), ({"native_hints": False}, "paste"),
+@pytest.mark.parametrize("flag, mode", [({}, "paste"), ({"native_hints": False}, "paste"),
                                         ({"native_hints": True}, "native")])
 def test_a_launch_records_its_mode_and_paste_mode_prepares_nothing(lodge, flag, mode):
     config(lodge, **flag)
@@ -91,13 +91,13 @@ def test_a_launch_records_its_mode_and_paste_mode_prepares_nothing(lodge, flag, 
 
 def test_a_paste_mode_engine_command_is_the_stock_one(lodge, monkeypatch):
     monkeypatch.delitem(sys.modules, "native_adapters")
-    config(lodge, native_hints=False)
+    config(lodge)
     sessions.start_session(wolt="pal", name="pal-a-b-c")
     def command():  # a fresh session id each call
         return re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "ID",
                       sessions.prepare_session_command("pal-a-b-c", "spawn", "hi"))
     pasted = command()
-    (lodge.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
+    (lodge.root / "woltspace.json").write_text("{}")
     assert pasted == command()
     assert "WOLTSPACE_NATIVE" not in pasted and "--settings" not in pasted
 

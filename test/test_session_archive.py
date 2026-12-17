@@ -194,9 +194,8 @@ def test_off_unless_the_lodge_sets_sessions_archive(tmp_path):
 
 
 @pytest.mark.parametrize("sessions, on", [({"archive": True}, True), ({"archive": False}, False), ({}, False),
-                                          ({"archive": "yes"}, False), ({"keep_days": None}, False),
-                                          ({"keep_days": 7}, False),
-                                          ({"keep_days": 30, "archive": False}, False)])
+                                          ({"archive": "yes"}, False), ({"keep_days": None}, True),  # older key
+                                          ({"keep_days": 30, "archive": False}, False)])  # archive wins
 def test_the_archive_switch_is_sessions_archive_true(tmp_path, sessions, on):  # review (c)
     root = tmp_path / "wolts"
     root.mkdir()
@@ -243,6 +242,24 @@ def test_doctor_advises_on_claude_retention_only_when_the_archive_is_on(tmp_path
         where = "~/.claude/settings.json" if isolation == "host" else "<wolt>/.claude/settings.json"
         assert where in checks["session-archive"].remedy
     assert (root / "woltspace.json").read_text() == before and not (root / "wolt-a" / ".claude").exists()
+
+
+@pytest.mark.parametrize("sessions, notice", [({"keep_days": None}, True), ({"keep_days": 5, "archive": True}, True),
+                                              ({"archive": True}, False)])
+def test_an_old_keep_days_gets_a_one_line_notice(tmp_path, monkeypatch, capsys, sessions, notice):
+    from woltspace.cli import main as cli_main
+    from woltspace.doctor import run_doctor
+    from woltspace.layout import RuntimeLayout, installation_root
+    root = tmp_path / "wolts"
+    (root / "wolt-a").mkdir(parents=True)
+    (root / "woltspace.json").write_text(json.dumps({"sessions": sessions}))
+    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(root))
+    assert cli_main(["backup", "--tag", "n", "--out", str(tmp_path / "out")]) == 0
+    err = capsys.readouterr().err
+    assert ("keep_days is no longer used" in err) is notice and err.count("keep_days is no longer used") <= 1
+    checks = {c.name: c for c in run_doctor(RuntimeLayout(wolts_dir=root, install_root=installation_root(),
+                                                          host="127.0.0.1", port=18777), check_port=False)}
+    assert ("session-archive-setting" in checks) is notice
 
 
 @pytest.mark.parametrize("isolation", ["external", "host"])

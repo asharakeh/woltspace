@@ -149,7 +149,7 @@ def test_native_mode_launches_an_engine_with_no_native_path_in_paste_mode(lodge)
 
 
 def test_with_the_inbox_off_there_is_no_locator_and_the_command_is_unchanged(lodge, monkeypatch):
-    (lodge.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
+    (lodge.root / "woltspace.json").write_text("{}")
     sessions.start_session(wolt="pal", name="pal-a-b-c")
     assert lodge.calls.spawned[0][1] == {} and "native" not in record(lodge, "pal-a-b-c")  # no marker at all
     assert not lodge.calls.prepared
@@ -269,7 +269,7 @@ def test_a_live_session_gets_one_hint_after_the_lock_and_custody_is_unchanged(lo
 def test_nothing_happens_without_eligible_mail(lodge, wake, why):
     status = mail(lodge)
     if why == "off":
-        (lodge.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
+        (lodge.root / "woltspace.json").write_text("{}")
         inbox_wake.notify_admitted(lodge.root, status)
         time.sleep(0.2)
     else:
@@ -1261,7 +1261,7 @@ def test_a_hint_is_not_placed_when_the_session_changed_after_the_wake_read_it(lo
 # -- #643 review: with the inbox off a launch is as on main; on, a provable non-start clears ------
 
 def test_with_the_inbox_off_a_lost_spawn_leaves_no_marker_and_ends_as_on_main(lodge, monkeypatch):
-    (lodge.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
+    (lodge.root / "woltspace.json").write_text("{}")
 
     def lost(name, cwd, command):
         raise subprocess.TimeoutExpired("tmux", 10)
@@ -1277,7 +1277,7 @@ def test_with_the_inbox_off_a_lost_spawn_leaves_no_marker_and_ends_as_on_main(lo
 
 
 def test_a_marker_left_from_inbox_on_days_holds_nothing_once_the_inbox_is_off(lodge, unresolved, monkeypatch):
-    (lodge.root / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
+    (lodge.root / "woltspace.json").write_text("{}")
     monkeypatch.setattr(sessions, "_tmux_sessions", lambda: set())
     assert lodge.registry.reconcile() == [unresolved]
     lodge.registry.update(unresolved, status="running")

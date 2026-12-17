@@ -65,7 +65,6 @@ def test_sec_fetch_cross_site_write_is_rejected_without_origin(monkeypatch):
 
 
 def test_native_cli_message_without_browser_headers_still_delivers(monkeypatch):
-    monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
     delivered = Mock(return_value={"status": "delivered"})
     monkeypatch.setattr(server_app, "deliver_message", delivered)
 
@@ -84,7 +83,6 @@ def test_native_cli_message_without_browser_headers_still_delivers(monkeypatch):
 
 
 def test_same_origin_browser_write_still_delivers(monkeypatch):
-    monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
     delivered = Mock(return_value={"status": "delivered"})
     monkeypatch.setattr(server_app, "deliver_message", delivered)
 

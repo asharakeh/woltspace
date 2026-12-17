@@ -30,7 +30,6 @@ def _registry(tmp_path, monkeypatch, **fields):
     registry._write("pal", SENDER, data)
     monkeypatch.setattr("sessions.SessionRegistry", lambda *_a, **_k: registry)
     monkeypatch.setattr(server_app, "WOLTS_DIR", tmp_path)
-    (tmp_path / "woltspace.json").write_text('{"inbox": {"enabled": false}}')
     return registry
 
 

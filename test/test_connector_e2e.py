@@ -42,7 +42,6 @@ def world(monkeypatch):
     wolts = root / "w"
     (wolts / "pal" / "wolt").mkdir(parents=True)
     (wolts / "pal" / "wolt" / "wolt.json").write_text('{"type": "raccoon"}')
-    (wolts / "woltspace.json").write_text('{"inbox": {"enabled": false}}')
     monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(wolts))
     import chat_lodge
     import connector_registry

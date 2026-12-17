@@ -489,8 +489,7 @@ def test_importing_the_inbox_does_nothing(tmp_path):
 
 
 @pytest.mark.parametrize("config, on", [
-    (None, True), ("{}", True), ('{"inbox": {"enabled": false}}', False),
-    ('{"inbox": {"enabled": "yes"}}', False), ("[1]", False),
+    (None, False), ("{}", False), ('{"inbox": {"enabled": "yes"}}', False), ("[1]", False),
     ("not json", False), ('{"inbox": {"enabled": true}}', True),
 ])
 def test_the_inbox_is_off_unless_woltspace_json_enables_it(tmp_path, config, on):

@@ -686,7 +686,6 @@ class TestMessageRouteOnABootingAgent:
 
     def test_agent_booting_is_409_and_never_resumes(self, monkeypatch):
         server_app, client = self._client()
-        monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
         booting = {"status": "agent-booting", "session": NAME,
                    "detail": "the agent is still booting"}
         monkeypatch.setattr(server_app, "deliver_message", Mock(return_value=booting))
@@ -705,7 +704,6 @@ class TestMessageRouteOnABootingAgent:
 
     def test_a_session_still_launching_waits_once_and_answers_409(self, lodge, monkeypatch):
         server_app, client = self._client()
-        monkeypatch.setattr(server_app.inbox, "enabled", lambda *_: False)
         monkeypatch.setattr(server_app, "WOLTS_DIR", lodge.reg.wolts_dir)
         resumed = Mock(return_value={"name": NAME, "status": "revived"})
         monkeypatch.setattr(server_app, "resume_session", resumed)

@@ -32,6 +32,7 @@ ADAPTERS = {
     ("server/teams_owner.py", "configured_host", "WOLTSPACE_TEAMS_OWNER_HOST"),
     ("server/tunnel.py", "start_tunnel", "WOLTSPACE_PUBLIC_TUNNEL"),
     ("src/woltspace/session_archive.py", "enabled", "sessions.archive"),
+    ("src/woltspace/session_archive.py", "keep_days_notice", "sessions.archive"),
     # the one tunnel parser the supervisor, status and container report share (via KEY)
     ("src/woltspace/tunnel_flag.py", "file_value", "WOLTSPACE_PUBLIC_TUNNEL"),
     ("src/woltspace/tunnel_flag.py", "resolve", "WOLTSPACE_PUBLIC_TUNNEL"),
@@ -171,14 +172,14 @@ def through_a_constant(environ):
     return environ[KEY] if KEY in environ else None
 def _sessions(config):
     return config.get("sessions", {})
-def archive_flag(config):
-    return _sessions(config)["archive"]
+def legacy(config):
+    return _sessions(config)["keep_days"]
 '''
     assert python_reads("x.py", source) == {
         ("x.py", "tunnel_ok", "WOLTSPACE_PUBLIC_TUNNEL"), ("x.py", "sharing", "WOLTSPACE_SHARING_ENABLED"),
         ("x.py", "through_a_constant", "WOLTSPACE_PUBLIC_TUNNEL"),
         ("x.py", "owner", "WOLTSPACE_TEAMS_OWNER_HOST"),
-        ("x.py", "hints", "inbox.native_hints"), ("x.py", "archive_flag", "sessions.archive")}
+        ("x.py", "hints", "inbox.native_hints"), ("x.py", "legacy", "sessions.archive")}
     shell = 'start() {\n  if [ "${WOLTSPACE_SHARING_ENABLED:-1}" = 1 ]; then :; fi\n}\n'
     assert shell_reads("launcher", shell) == {("launcher", "start", "WOLTSPACE_SHARING_ENABLED")}
 

@@ -106,7 +106,6 @@ def lodge(monkeypatch, tmp_path):
 
     (tmp_path / "wolts" / WOLT / "wolt").mkdir(parents=True)
     (tmp_path / "wolts" / WOLT / "wolt" / "wolt.json").write_text("{}")
-    (tmp_path / "wolts" / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     connector, side = telegram(monkeypatch, tmp_path / "wolts", owners=("12345",))
     adapter = Pair(connector, side)
     monkeypatch.setattr(side, "history_dir", tmp_path / "history")

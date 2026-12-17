@@ -183,9 +183,6 @@ def test_start_session_native_policy_and_grant_are_persisted(
     monkeypatch.setattr(sessions, "WOLTS_DIR", wolts)
     monkeypatch.setattr(paths, "WOLTS_DIR", wolts)
     monkeypatch.setenv("WOLTSPACE_ISOLATION", "host")
-    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(wolts))
-    # Explicit prompt default for the prompt-mode assertion below.
-    (wolts / "woltspace.json").write_text(json.dumps({"sessions": {"default_execution_policy": "prompt"}}))
 
     default = sessions.start_session(wolt="testwolt", workdir=repo)
     assert default["execution_policy"]["mode"] == "prompt"
@@ -203,13 +200,12 @@ def test_start_session_native_policy_and_grant_are_persisted(
     assert "--permission-mode auto" in auto_cmd
     assert "--dangerously-skip-permissions" not in auto_cmd
 
-    # With default_execution_policy unset (defaults to auto), an implicit spawn
-    # gets auto even when a grant exists.
-    (wolts / "woltspace.json").unlink()
+    # And the caller that asks for nothing — every real spawn path — gets
+    # Bypass, as before, because the grant is already there to say so.
     implicit = sessions.start_session(wolt="testwolt", workdir=repo)
-    assert implicit["execution_policy"]["mode"] == "auto"
+    assert implicit["execution_policy"]["mode"] == "bypass"
     assert implicit["auto_grant"]["canonical_workdir"] == str(repo.resolve())
-    assert "--permission-mode auto" in sessions.prepare_session_command(
+    assert "--dangerously-skip-permissions" in sessions.prepare_session_command(
         implicit["name"], "spawn"
     )
 
@@ -285,7 +281,7 @@ def test_a_lodge_default_of_auto_needs_no_grant_but_bypass_still_does(tmp_path):
 def test_the_lodge_default_level_is_read_per_engine(tmp_path, monkeypatch):
     from harnesses import get_default_level
     monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(tmp_path))
-    assert get_default_level("claude", "host") == "auto"  # no woltspace.json defaults to auto
+    assert get_default_level("claude", "host") is None  # no woltspace.json
     (tmp_path / "woltspace.json").write_text(
         json.dumps({"sessions": {"default_execution_policy": "auto"}}))
     assert get_default_level("claude", "host") == "auto"
@@ -460,9 +456,7 @@ def test_antigravity_host_consent_lodge_default_and_revocation(
         args = shlex.split(cmd)
         return args, json.loads(args[args.index("--settings") + 1])
 
-    # With prompt default and no grant: defaults to Ask; Auto and Bypass are refused.
-    (wolts / "woltspace.json").write_text(
-        json.dumps({"sessions": {"default_execution_policy": "prompt"}}))
+    # Without grant or lodge default: defaults to Ask; Auto and Bypass are refused.
     ask = sessions.start_session(wolt="gravy", workdir=repo)
     assert ask["execution_policy"]["mode"] == "prompt"
     ask_args, ask_settings = _parse(sessions.prepare_session_command(ask["name"], "spawn"))
@@ -487,11 +481,9 @@ def test_antigravity_host_consent_lodge_default_and_revocation(
     with pytest.raises(PermissionError, match="Auto and Bypass are not approved"):
         sessions.start_session(wolt="gravy", workdir=repo, execution_policy="bypass")
 
-    # Set lodge default back to prompt; exact-target host grant enables Auto and Bypass,
+    # Clear lodge default; exact-target host grant enables Auto and Bypass,
     # while explicit Ask still wins and revocation restores refusal.
-    (wolts / "woltspace.json").write_text(
-        json.dumps({"sessions": {"default_execution_policy": "prompt"}})
-    )
+    (wolts / "woltspace.json").unlink()
     store = AutoGrantStore(wolts)
     target = SessionTarget.resolve("gravy", repo, wolts_dir=wolts)
     store.grant(target)
@@ -521,77 +513,3 @@ def test_antigravity_host_consent_lodge_default_and_revocation(
     for blocked in ("auto", "bypass"):
         with pytest.raises(PermissionError, match="Auto and Bypass are not approved"):
             sessions.start_session(wolt="gravy", workdir=repo, execution_policy=blocked)
-
-
-def test_unconfigured_host_granted_non_auto_engines_stay_bypass(
-    tmp_path, monkeypatch, fake_runtime
-):
-    import harnesses
-    import sessions
-
-    wolts = _host_wolt(tmp_path, monkeypatch)
-    monkeypatch.setattr(harnesses, "_engine_on_path", lambda binary: True)
-    monkeypatch.setenv("WOLTSPACE_ISOLATION", "host")
-    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(wolts))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    AutoGrantStore(wolts).grant(SessionTarget.resolve("testwolt", repo, wolts_dir=wolts))
-
-    for engine in ("pi", "opencode", "hermes"):
-        started = sessions.start_session(wolt="testwolt", harness=engine, workdir=repo)
-        assert started["execution_policy"]["mode"] == "bypass", engine
-
-
-def test_unconfigured_lodge_emits_no_unsupported_default_warning(tmp_path, monkeypatch, caplog):
-    from harnesses import get_default_level
-
-    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(tmp_path))
-    caplog.clear()
-    assert get_default_level("codex", "external", warn_unsupported=True) is None
-    assert get_default_level("pi", "host", warn_unsupported=True) is None
-    assert [r.getMessage() for r in caplog.records if r.name == "harnesses"] == []
-
-
-def test_explicit_auto_still_blocks_escalation_and_warns_for_non_auto_engines(
-    tmp_path, monkeypatch, fake_runtime, caplog
-):
-    import harnesses
-    import sessions
-
-    wolts = _host_wolt(tmp_path, monkeypatch)
-    monkeypatch.setattr(harnesses, "_engine_on_path", lambda binary: True)
-    monkeypatch.setenv("WOLTSPACE_ISOLATION", "host")
-    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(wolts))
-    (wolts / "woltspace.json").write_text(
-        json.dumps({"sessions": {"default_execution_policy": "auto"}})
-    )
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    AutoGrantStore(wolts).grant(SessionTarget.resolve("testwolt", repo, wolts_dir=wolts))
-
-    for engine in ("opencode", "hermes"):
-        caplog.clear()
-        started = sessions.start_session(wolt="testwolt", harness=engine, workdir=repo)
-        assert started["execution_policy"]["mode"] == "prompt", engine
-        assert [r.getMessage() for r in caplog.records if r.name == "harnesses"] == [
-            "Unsupported inherited execution policy: requested=auto"
-        ]
-
-    with pytest.raises(ValueError, match="does not offer"):
-        sessions.start_session(wolt="testwolt", harness="pi", workdir=repo)
-
-
-def test_unconfigured_host_antigravity_resolves_to_auto(tmp_path, monkeypatch, fake_runtime):
-    import harnesses
-    import sessions
-
-    wolts = _host_wolt(tmp_path, monkeypatch)
-    monkeypatch.setattr(harnesses, "_engine_on_path", lambda binary: True)
-    monkeypatch.setenv("WOLTSPACE_ISOLATION", "host")
-    monkeypatch.setenv("WOLTSPACE_WOLTS_DIR", str(wolts))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-
-    started = sessions.start_session(wolt="testwolt", harness="antigravity", workdir=repo)
-    assert started["execution_policy"]["mode"] == "auto"
-    assert started["auto_grant"] is None

@@ -84,17 +84,16 @@ RUN apt-get update && apt-get install -y \
     && apt-get update && apt-get install -y gh \
     && rm -rf /var/lib/apt/lists/*
 
-# By default, WOLTSPACE_NODE_SUDO=false leaves node no way back to root: no
-# sudoers rule and no sudo binary (sudo refuses its own removal without
-# SUDO_FORCE_REMOVE). Boot is unaffected: the root phase runs before gosu, not
-# through sudo. Pass WOLTSPACE_NODE_SUDO=true to allow node to install packages
-# at runtime via sudo.
-ARG WOLTSPACE_NODE_SUDO=false
-LABEL woltspace.node_sudo="${WOLTSPACE_NODE_SUDO:-false}"
+# Allow node user to install packages at runtime. WOLTSPACE_NODE_SUDO=false
+# leaves node no way back to root: no sudoers rule and no sudo binary (sudo
+# refuses its own removal without SUDO_FORCE_REMOVE). Boot is unaffected: the
+# root phase runs before gosu, not through sudo.
+ARG WOLTSPACE_NODE_SUDO=true
+LABEL woltspace.node_sudo="${WOLTSPACE_NODE_SUDO:-true}"
 RUN case "$WOLTSPACE_NODE_SUDO" in \
-      ""|false) SUDO_FORCE_REMOVE=yes apt-get purge -y sudo && rm -rf /etc/sudoers.d ;; \
-      true) echo "node ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/node \
-            && chmod 0440 /etc/sudoers.d/node ;; \
+      ""|true) echo "node ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/node \
+               && chmod 0440 /etc/sudoers.d/node ;; \
+      false) SUDO_FORCE_REMOVE=yes apt-get purge -y sudo && rm -rf /etc/sudoers.d ;; \
       *) echo "WOLTSPACE_NODE_SUDO must be true or false" >&2; exit 1 ;; \
     esac
 

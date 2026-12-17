@@ -70,7 +70,6 @@ def call(client, verb, token="", **body):
 def test_the_lodge_serves_the_inbox_only_when_enabled(tmp_path, monkeypatch):
     import server.app as server_app
     monkeypatch.setattr(inbox_routes, "WOLTS_DIR", tmp_path)
-    (tmp_path / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     lodge = TestClient(server_app.app, base_url="http://localhost:7777")
     assert lodge.post("/inbox/fetch").json() == {"error": "inbox_disabled"}
     enable(tmp_path)
@@ -158,7 +157,6 @@ def _session_reg(root, *args):
 
 def test_the_launchers_grant_is_fresh_per_session_and_absent_while_off(tmp_path, store):
     session(tmp_path, "s1")
-    (tmp_path / "woltspace.json").write_text(json.dumps({"inbox": {"enabled": False}}))
     assert _session_reg(tmp_path, "inbox-grant", "s1").stdout == ""  # off: nothing is made
     assert rows(tmp_path, "SELECT count(*) FROM inbox_readers") == [(0,)]
     enable(tmp_path)

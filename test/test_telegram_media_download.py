@@ -87,7 +87,6 @@ async def test_failed_ack_does_not_stop_the_voice_message(monkeypatch, tmp_path)
     from connector_loopback import telegram
 
     tg, side = telegram(monkeypatch, tmp_path / "wolts", owners=("12345",))
-    monkeypatch.setattr(chat_lodge.inbox, "enabled", lambda *_: False)
     update = _voice_update()
     update.message.reply_text = AsyncMock(side_effect=TimedOut("slow"))
     context = _context(AsyncMock(return_value=_file_returning(b"ogg")))

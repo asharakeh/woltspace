@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import signal
 import subprocess
 import time
@@ -422,12 +421,6 @@ def start_app(name: str) -> dict:
             state["tunnel_pid"] = share_result.get("pid")
         except Exception:
             pass  # Non-fatal — app starts even if tunnel fails
-    elif app.public and not SHARING_ENABLED:
-        print(
-            f"[apps] {name} has public=true, but public app sharing is off "
-            "(set WOLTSPACE_SHARING_ENABLED=true to enable)",
-            file=sys.stderr,
-        )
 
     return state
 
@@ -546,14 +539,15 @@ def set_app_keeper(name: str, keeper: str) -> WoltspaceApp:
 
 # --- Sharing (cloudflared tunnels) ---
 
-# Env var switch — off by default; set to a truthy value (e.g. true/1) to enable sharing.
-SHARING_ENABLED = flag_parse.enabled(os.environ.get("WOLTSPACE_SHARING_ENABLED"), False)
+# Env var kill switch — if set to anything falsy, sharing is disabled entirely.
+# Default: sharing is enabled (no env var needed).
+SHARING_ENABLED = flag_parse.enabled(os.environ.get("WOLTSPACE_SHARING_ENABLED"), True)
 
 
 def _check_sharing_enabled():
     """Raise if sharing is disabled by env var."""
     if not SHARING_ENABLED:
-        raise RuntimeError("Sharing is disabled (set WOLTSPACE_SHARING_ENABLED=true to enable)")
+        raise RuntimeError("Sharing is disabled (WOLTSPACE_SHARING_ENABLED=0)")
 
 
 def _get_subdomain_url(app_name: str) -> str | None:

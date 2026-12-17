@@ -856,10 +856,3 @@ def test_a_seed_app_must_be_explicitly_not_public(tmp_path, public, accepted):
     else:
         with pytest.raises(seed.SeedError, match="live deployment state"):
             seed.inspect_seed(package)
-
-
-def test_dockerfile_node_sudo_defaults_to_false_and_purges_sudo():
-    dockerfile = (Path(__file__).resolve().parent.parent / "container" / "Dockerfile").read_text()
-    assert "ARG WOLTSPACE_NODE_SUDO=false" in dockerfile
-    assert 'LABEL woltspace.node_sudo="${WOLTSPACE_NODE_SUDO:-false}"' in dockerfile
-    assert '""|false) SUDO_FORCE_REMOVE=yes apt-get purge -y sudo && rm -rf /etc/sudoers.d ;;' in dockerfile

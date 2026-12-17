@@ -48,7 +48,6 @@ ADAPTERS = {
     ("src/woltspace/channels.py", "plan", "DEV_MODE"),
     ("src/woltspace/container_entrypoint.py", "run_node_phase", "DEV_MODE"),
     ("src/woltspace/doctor.py", "_sharing_allowed", "WOLTSPACE_ALLOW_SHARED_DATA_ROOT"),
-    ("src/woltspace/doctor.py", "_app_sharing_check", "WOLTSPACE_SHARING_ENABLED"),
     # second readers of a connector switch, on the connector's own rule (flag_parse)
     ("server/app.py", "_telegram_configured", "ENABLE_TELEGRAM_BOT"),
     ("src/woltspace/whatsapp_setup.py", "configure", "ENABLE_WHATSAPP_AGENT"),

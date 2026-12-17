@@ -553,7 +553,6 @@ class TestUnitShareApp:
     def test_share_raises_if_not_running(self, tmp_path, monkeypatch):
         """share_app raises ValueError when app has no running state."""
         import apps as apps_mod
-        monkeypatch.setattr(apps_mod, "SHARING_ENABLED", True)
         monkeypatch.setattr(apps_mod, "_RUNNING_STATE_DIR", tmp_path)
         monkeypatch.setattr(apps_mod, "WOLTS_DIR", tmp_path)
         with pytest.raises(ValueError, match="not running"):
@@ -600,7 +599,6 @@ class TestUnitShareApp:
     def test_share_returns_existing_tunnel_if_alive(self, tmp_path, monkeypatch):
         """share_app returns existing quick tunnel info if tunnel process is alive."""
         import apps as apps_mod
-        monkeypatch.setattr(apps_mod, "SHARING_ENABLED", True)
         monkeypatch.setattr(apps_mod, "_RUNNING_STATE_DIR", tmp_path)
         monkeypatch.setattr(apps_mod, "WOLTS_DIR", tmp_path)
         monkeypatch.setattr(apps_mod, "_is_pid_alive", lambda pid: True)
@@ -621,7 +619,6 @@ class TestUnitShareApp:
     def test_share_uses_subdomain_when_tunnel_url_set(self, tmp_path, monkeypatch):
         """share_app returns subdomain URL when CLOUDFLARE_TUNNEL_URL is set."""
         import apps as apps_mod
-        monkeypatch.setattr(apps_mod, "SHARING_ENABLED", True)
         monkeypatch.setattr(apps_mod, "_RUNNING_STATE_DIR", tmp_path)
         monkeypatch.setattr(apps_mod, "WOLTS_DIR", tmp_path)
         monkeypatch.setenv("CLOUDFLARE_TUNNEL_URL", "https://jerpint.woltspace.com")
@@ -639,7 +636,6 @@ class TestUnitShareApp:
     def test_share_falls_back_to_quick_tunnel(self, tmp_path, monkeypatch):
         """share_app uses quick tunnel when CLOUDFLARE_TUNNEL_URL is not set."""
         import apps as apps_mod
-        monkeypatch.setattr(apps_mod, "SHARING_ENABLED", True)
         monkeypatch.setattr(apps_mod, "_RUNNING_STATE_DIR", tmp_path)
         monkeypatch.setattr(apps_mod, "WOLTS_DIR", tmp_path)
         monkeypatch.delenv("CLOUDFLARE_TUNNEL_URL", raising=False)
@@ -668,66 +664,8 @@ class TestUnitShareApp:
 
         apps_mod._write_state("my-proj", {"name": "my-proj", "port": 4500, "pid": 99})
 
-        with pytest.raises(RuntimeError, match="set WOLTSPACE_SHARING_ENABLED=true to enable"):
+        with pytest.raises(RuntimeError, match="Sharing is disabled"):
             apps_mod.share_app("my-proj")
-
-    def test_sharing_default_is_off_and_public_app_warns_on_start(self, tmp_path, monkeypatch, capsys):
-        import flag_parse
-        import apps as apps_mod
-
-        assert flag_parse.enabled(None, False) is False
-        assert flag_parse.enabled("true", False) is True
-        assert flag_parse.enabled("1", False) is True
-        assert apps_mod.SHARING_ENABLED is False
-
-        app_dir = tmp_path / "apps" / "pub-demo"
-        app_dir.mkdir(parents=True)
-        monkeypatch.setattr(apps_mod, "WOLTS_DIR", tmp_path)
-        monkeypatch.setattr(apps_mod, "APPS_DIR", tmp_path / "apps")
-        monkeypatch.setattr(apps_mod, "_RUNNING_STATE_DIR", tmp_path / "run")
-        monkeypatch.setattr(apps_mod, "SHARING_ENABLED", False)
-        monkeypatch.setattr(apps_mod, "_identity", lambda pid: None)
-        monkeypatch.setattr(
-            apps_mod,
-            "get_app",
-            lambda name: apps_mod.WoltspaceApp(
-                name=name, keeper="pal", path=app_dir, stack="node", start="true", port=4555, public=True,
-            ),
-        )
-        apps_mod.start_app("pub-demo")
-        err = capsys.readouterr().err
-        assert "[apps] pub-demo has public=true, but public app sharing is off" in err
-
-    def test_doctor_warns_when_public_app_exists_with_sharing_off(self, tmp_path, monkeypatch):
-        from woltspace.doctor import run_doctor
-        from woltspace.layout import RuntimeLayout, installation_root
-
-        monkeypatch.delenv("WOLTSPACE_SHARING_ENABLED", raising=False)
-        app_dir = tmp_path / "apps" / "pub-demo"
-        app_dir.mkdir(parents=True)
-        (app_dir / "woltspace.json").write_text(json.dumps({"name": "pub-demo", "public": True}))
-        layout = RuntimeLayout(wolts_dir=tmp_path, install_root=installation_root(), host="127.0.0.1", port=18777)
-
-        checks = {c.name: c for c in run_doctor(layout, check_port=False)}
-        assert checks["app-sharing"].status == "warn"
-        assert "pub-demo" in checks["app-sharing"].detail
-
-        # Silent when enabled in .env
-        (tmp_path / ".env").write_text("WOLTSPACE_SHARING_ENABLED=true\n")
-        checks_env_file = {c.name: c for c in run_doctor(layout, check_port=False)}
-        assert "app-sharing" not in checks_env_file
-
-        # Silent when enabled in process env
-        (tmp_path / ".env").unlink()
-        monkeypatch.setenv("WOLTSPACE_SHARING_ENABLED", "1")
-        checks_env = {c.name: c for c in run_doctor(layout, check_port=False)}
-        assert "app-sharing" not in checks_env
-
-        # Silent when no public apps
-        monkeypatch.delenv("WOLTSPACE_SHARING_ENABLED", raising=False)
-        (app_dir / "woltspace.json").write_text(json.dumps({"name": "pub-demo", "public": False}))
-        checks_private = {c.name: c for c in run_doctor(layout, check_port=False)}
-        assert "app-sharing" not in checks_private
 
     def test_unshare_all_stops_all_tunnels(self, tmp_path, monkeypatch):
         """unshare_all_apps kills all tunnel processes."""

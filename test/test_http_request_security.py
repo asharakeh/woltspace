@@ -444,3 +444,17 @@ def test_legacy_tools_subsystem_removed(monkeypatch, tmp_path):
     assert client.get("/tools/demo/echo", headers={"Host": "localhost:7777"}).status_code == 404
     assert client.post("/tools/demo/echo", headers=loopback_headers).status_code in (404, 405)
     assert not marker.exists()
+
+
+def test_a_refused_host_is_logged_with_its_tunnel_headers(caplog):
+    with caplog.at_level("WARNING", logger="woltspace.origin_guard"):
+        response = _client().get(
+            "/sessions",
+            headers={"host": "stray.trycloudflare.com", "cf-ray": "8f00aa-YYZ", "cf-connecting-ip": "203.0.113.9"},
+        )
+
+    assert response.status_code == 403
+    [record] = [r for r in caplog.records if r.name == "woltspace.origin_guard"]
+    message = record.getMessage()
+    assert "'stray.trycloudflare.com'" in message and "'/sessions'" in message
+    assert "'8f00aa-YYZ'" in message and "'203.0.113.9'" in message

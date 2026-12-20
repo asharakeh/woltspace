@@ -511,14 +511,16 @@ def _extract_app_subdomain(host_header: str) -> str | None:
 
 
 def _local_request(host: str, headers) -> bool:
-    """A loopback Host name Cloudflare did not stamp (a tunnel that rewrites Host still sends cf-ray)."""
-    return ((host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost"))
+    """A loopback or opted-in (WOLTSPACE_ALLOWED_HOSTS) Host name Cloudflare did not stamp
+    (a tunnel that rewrites Host still sends cf-ray)."""
+    return ((host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost")
+             or host in _extra_hostnames())
             and "cf-ray" not in headers and "cf-connecting-ip" not in headers)
 
 
 async def _lodge_caller_allowed(host: str, headers: dict) -> bool:
-    """Loopback Host without Cloudflare's stamp is local; anyone else needs the owner's token once
-    `access` is set (unreadable refuses)."""
+    """Local (`_local_request`) passes; anyone else needs the owner's token once `access` is set
+    (unreadable refuses)."""
     if _local_request(host, headers):
         return True
     try:

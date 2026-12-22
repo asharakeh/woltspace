@@ -28,7 +28,9 @@ Every change (`POST`) must come from the page itself, in a browser (`Sec-Fetch-S
 | `/api/wolt/memory` | GET | A wolt's boot memory (identity, context, learnings, archive list), read-only |
 | `/api/wolts/settings` | POST | Rename a wolt, or change its engine and model |
 | `/api/creatures` | GET | What a new wolt can be |
-| `/api/wolts/new` | POST | Make a wolt |
+| `/api/wolts/hello` | POST | Say hi to a wolt: start a session with it, as classic's button did; gives `session` and `thread`, the chat the lodge keeps for it |
+| `/api/wolts/join` | POST | A wolt opened with no chat while a session of it runs: a kept chat joined to its newest live session; gives `session` and `thread`, empty when none runs |
+| `/api/wolts/new` | POST | Make a wolt; gives its first `session` and `thread`, that session's chat |
 | `/api/wolts/archive` | POST | Archive a wolt |
 | `/api/wolts/archived` | GET | The archived wolts |
 | `/api/wolts/unarchive` | POST | Bring an archived wolt back |
@@ -38,7 +40,7 @@ Every change (`POST`) must come from the page itself, in a browser (`Sec-Fetch-S
 | `/api/sessions/stop` | POST | Stop a live session |
 | `/api/sessions/resume` | POST | Wake an earlier session |
 | `/api/apps` | GET | The lodge's apps |
-| `/api/apps/change` | POST | Start, stop, restart, share or unshare an app |
+| `/api/apps/change` | POST | Start, stop, restart, share or unshare an app, or change where it answers |
 | `/api/apps/logs` | GET | An app's last lines |
 | `/api/wolves` | GET | Every scheduled wolf wake-up |
 | `/api/wolves/fires` | GET | Recent wolf runs |

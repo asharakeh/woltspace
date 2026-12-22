@@ -386,8 +386,10 @@ def _fetch_wolts(refresh: bool = False) -> list[dict]:
                 _WOLTS_CACHE["retry_after"] = time.monotonic() + _WOLTS_FAIL_TTL
             return list(_WOLTS_CACHE["value"])
     me = (owners() or [""])[0]
-    # the wolt card shows what drives it and what it says it is (short strings from its wolt.json, nothing else)
-    about = lambda w: {k: str(w[k])[:240] for k in ("harness", "model", "role", "description", "emoji", "display_name") if isinstance(w.get(k), str) and w[k]}
+    # the wolt card shows what drives it and what it says it is (short strings from its wolt.json, nothing else);
+    # origin "starter" marks the wolt a new lodge greets you with, until you have said hi to it once (say_hello)
+    keys = ("harness", "model", "role", "description", "emoji", "display_name") + (() if welcomed() else ("origin",))
+    about = lambda w: {k: str(w[k])[:240] for k in keys if isinstance(w.get(k), str) and w[k]}
     cards = [{"wolt": w["name"], "owner": me, "creature": w.get("base_type") or w.get("type") or "raccoon", **about(w),
               **({"look": w["look"]} if isinstance(w.get("look"), dict) else {})}
              for w in listed if isinstance(w, dict) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,28}", str(w.get("name", "")))]
@@ -951,7 +953,63 @@ def create_wolt(name, kind):
     except Exception:
         return 502, {"error": "the lodge isn't answering"}
     invalidate_wolts()
-    return 200, {"ok": True, "wolt": str(d.get("wolt") or ""), "session": str(d.get("name") or "")}
+    wolt, session = str(d.get("wolt") or ""), str(d.get("name") or "")
+    return 200, {"ok": True, "wolt": wolt, "session": session, "thread": watch_chat(wolt, session)}
+
+
+def watch_chat(wolt: str, session: str, doing: str = "is waking up") -> str:
+    """A session the owner just started from the page (Say hi, a new wolt) gets its chat at once, kept like any other:
+    the lodge's notice opens it, and the owner's first words there go to that session, as when a session writes
+    first ("next"). The page opens it on its terminal face. "" when there is no session to join."""
+    if not (wolt and session):
+        return ""
+    w = wolt_card(wolt)
+    line = f"{wolt} {doing} in its terminal. What you write here reaches the same session."
+    root = append("wolt", new_chat=(wolt, {"next": session}), wolt=wolt, owner=w["owner"], creature=w["creature"],
+                  text=line, meta={"via": "lodge phone", "from": session, "session": session, **noted(line, "lodge")})
+    return root["id"]
+
+
+def join_running(wolt):
+    """A wolt with no chat yet, opened on the page, while a session of it runs: one started some other way than the
+    page's own buttons (another wolt made it, a terminal, a cron). It gets the same kept chat as Say hi, joined to its
+    newest live session, so the owner sees it working and talks to it. Nothing when no session of it is running."""
+    if not isinstance(wolt, str) or not known_wolt(wolt):
+        return 404, {"error": "no such wolt"}
+    live = wolt_sessions(wolt)
+    if live is None:
+        return 502, {"error": "the lodge isn't answering"}
+    taken = {str(c.get("session") or c.get("next") or "") for c in chats() if c.get("wolt") == wolt and not c.get("parent")}
+    free = [x["name"] for x in live if x["name"] not in taken and not x.get("chat")]
+    if not free:
+        return 200, {"ok": True, "wolt": wolt, "session": "", "thread": ""}
+    return 200, {"ok": True, "wolt": wolt, "session": free[0], "thread": watch_chat(wolt, free[0], "is working")}
+
+
+def welcomed() -> bool:
+    """Whether the owner has said hi to the starter wolt once: the welcome card is shown until then."""
+    with LOCK, db() as c:
+        return bool(c.execute("select 1 from kv where k='welcomed'").fetchone())
+
+
+def say_hello(wolt):
+    """A new lodge's welcome card: "Say hi" to the starter wolt starts a session with it, as the classic lodge's
+    button did. The wolt opens the conversation itself; nothing is typed for the owner. Once it has started, the
+    card is gone for good (welcomed)."""
+    if not isinstance(wolt, str) or not known_wolt(wolt):
+        return 404, {"error": "no such wolt"}
+    req = urllib.request.Request(f"{LODGE_API}/sessions/new/lodge", method="POST", headers={"Content-Type": "application/json"},
+                                 data=json.dumps({"wolt": wolt}).encode())
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            d = json.load(r)
+    except Exception:
+        return 502, {"error": "the lodge could not start it"}
+    with LOCK, db() as c:
+        c.execute("insert or replace into kv values ('welcomed', 'true')")
+    invalidate_wolts()
+    session = str(d.get("name") or "")
+    return 200, {"ok": True, "wolt": wolt, "session": session, "thread": watch_chat(wolt, session)}
 
 
 def stop_session(wolt, name):
@@ -1113,11 +1171,12 @@ def mark_read(marks):
     return 200, {"ok": True, "read": kept}
 
 
-def lodge_change(path, timeout, failed):
-    """Ask the lodge for one change (a POST with no body). Its own refusal comes back in its own words, with its
+def lodge_change(path, timeout, failed, body=None):
+    """Ask the lodge for one change (a POST, with `body` as JSON when there is one). Its own refusal comes back in its own words, with its
     own 4xx; anything else is a 502 and `failed`."""
+    data, headers = (b"", {}) if body is None else (json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(urllib.request.Request(LODGE_API + path, data=b"", method="POST"), timeout=timeout) as r:
+        with urllib.request.urlopen(urllib.request.Request(LODGE_API + path, data=data, headers=headers, method="POST"), timeout=timeout) as r:
             said = json.load(r)
     except urllib.error.HTTPError as e:
         try:
@@ -1178,22 +1237,34 @@ def unarchive_wolt(wolt):
     return code, ({"ok": True} if code == 200 else said)
 
 
-APP_CHANGES = {"start": 40, "stop": 20, "restart": 60, "share": 45, "unshare": 20}  # what an owner may do to an app: seconds to wait
+# what an owner may do to an app: seconds to wait
+APP_CHANGES = {"start": 40, "stop": 20, "restart": 60, "share": 45, "unshare": 20,
+               "tailnet_on": 20, "tailnet_off": 20, "cloudflare_on": 20, "cloudflare_off": 20, "local": 20}
+# the changes to where an app answers: the lodge's switches each one sets
+_APP_REACH = {"tailnet_on": {"tailnet": True}, "tailnet_off": {"tailnet": False},
+              "cloudflare_on": {"cloudflare": True}, "cloudflare_off": {"cloudflare": False},
+              "local": {"cloudflare": False, "tailnet": False}}
 
 
 def change_app(name, change):
-    """A lodge phone: its owner starts, stops, restarts or shares one of the lodge's apps, or takes its public link
-    back. Only an app the lodge lists, only these changes; the app's new line for the tray comes back."""
+    """A lodge phone: its owner starts, stops, restarts or shares one of the lodge's apps, takes its public link
+    back, or changes where it answers. Only an app the lodge lists, only these changes; the app's new line for the tray comes back."""
     apps = lodge_apps()
     if apps is None:
         return 502, {"error": "the lodge isn't answering"}
     if not isinstance(name, str) or name not in {a["name"] for a in apps}:
         return 404, {"error": "no such app"}
     if change not in APP_CHANGES:
-        return 400, {"error": "an app can be started, stopped, restarted, shared or unshared"}
-    code, said = lodge_change(f"/apps/{urllib.parse.quote(name, safe='')}/{change}", APP_CHANGES[change], f"the lodge could not {change} it")
-    if code != 200:
-        return code, said
+        return 400, {"error": "an app can be started, stopped, restarted, shared or unshared, or have where it answers changed"}
+    app, wait = f"/apps/{urllib.parse.quote(name, safe='')}", APP_CHANGES[change]
+    if change in _APP_REACH:  # every switch is tried, so one refusal does not leave the other open
+        done = [lodge_change(f"{app}/{switch}", wait, "the lodge could not change where it answers", {"on": on})
+                for switch, on in _APP_REACH[change].items()]
+    else:
+        done = [lodge_change(f"{app}/{change}", wait, f"the lodge could not {change} it")]
+    for code, said in done:
+        if code != 200:
+            return code, said
     return 200, {"ok": True, "app": next((a for a in lodge_apps() or [] if a["name"] == name), None)}
 
 
@@ -1214,14 +1285,10 @@ def app_logs(name):
 
 def lodge_apps():
     """A lodge phone: the lodge's apps for the tray (name, what it is, its emoji, running, its link on the lodge's
-    address, and its public link while it is shared)."""
+    address, its public link while it is shared, and where it answers: its port, Cloudflare, Tailscale, its guests)."""
     try:
         with urllib.request.urlopen(LODGE_API + "/apps", timeout=3) as r:
             d = json.load(r)
-        base = LODGE_URL
-        if not base:
-            with urllib.request.urlopen(LODGE_API + "/tunnel", timeout=3) as r:
-                base = str(json.load(r).get("url") or "").rstrip("/")
     except Exception:
         return None
     out = []
@@ -1229,11 +1296,15 @@ def lodge_apps():
         if not isinstance(x, dict) or not x.get("name"):
             continue
         path = str(x.get("url") or "")
+        port, guests = x.get("configured_port") or x.get("port"), x.get("guests")
         out.append({"name": str(x["name"])[:60], "description": str(x.get("description") or "")[:200], "emoji": str(x.get("emoji") or "")[:8],
                     "keeper": str(x.get("keeper") or "")[:60], "running": bool(x.get("running")),
                     "shared": str(x.get("tunnel_url") or "")[:300] if x.get("sharing") else "",
-                    "url": base + path if base.startswith("https://") and path.startswith("/") else "",
-                    "path": path if re.fullmatch(r"/app/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/", path) else ""})
+                    "url": LODGE_URL + path if LODGE_URL.startswith("https://") and path.startswith("/") else "",
+                    "path": path if re.fullmatch(r"/app/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/", path) else "",
+                    "port": port if type(port) is int and 1 <= port <= 65535 else 0,
+                    "cloudflare": bool(x.get("cloudflare_on")), "tailnet": bool(x.get("tailnet_on")),
+                    "guests": max(0, min(guests, 1000)) if type(guests) is int else 0})
     return sorted(out, key=lambda a: (not a["running"], a["name"]))
 
 
@@ -3181,6 +3252,12 @@ class Page(http.server.BaseHTTPRequestHandler):
             return self.answer(code, result)
         if url.path in ("/api/sessions/talk", "/api/sessions/new") and isinstance(data, dict):
             code, response = session_action(data.get("thread"), url.path.rsplit("/", 1)[1], data.get("name"))
+            return self.answer(code, response)
+        if url.path == "/api/wolts/hello" and isinstance(data, dict):
+            code, response = say_hello(data.get("wolt"))
+            return self.answer(code, response)
+        if url.path == "/api/wolts/join" and isinstance(data, dict):
+            code, response = join_running(data.get("wolt"))
             return self.answer(code, response)
         if url.path == "/api/wolts/new" and isinstance(data, dict):
             code, response = create_wolt(data.get("name"), data.get("creature"))

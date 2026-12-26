@@ -52,6 +52,17 @@ def test_the_map_names_everything(kind):
     assert [name for name in OFFERED[kind] if f"`{name}`" not in MAP] == []
 
 
+def test_the_command_page_names_native_commands_and_their_own_verbs():
+    rows = [line for line in (ROOT / "docs/cli.md").read_text().splitlines() if line.startswith(("| `", "`"))]
+    parser = build_parser()
+    (nouns,) = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    for noun, command in nouns.choices.items():
+        verbs = [v for a in command._actions if isinstance(a, argparse._SubParsersAction) for v in a.choices]
+        mine = " ".join(r for r in rows if re.search(rf"`{noun}[ `]", r))
+        assert mine, noun
+        assert [v for v in verbs if not re.search(rf"[` ]{v}[ `]", mine)] == [], noun
+
+
 @pytest.mark.parametrize("line", LINES)
 def test_every_line_says_where_to_read(line):
     pointers, urls = POINTER.findall(line), ON_GITHUB.findall(line)

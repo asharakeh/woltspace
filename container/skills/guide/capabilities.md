@@ -6,6 +6,7 @@ they live in the file named, or in the command's own help.
 
 ## 1. Install, start and update
 
+- A short guide for people, from install to first wolt: `docs/how-to.md`
 - What Woltspace is, how to install and remove it: `README.md` on [GitHub](https://github.com/jerpint/woltspace/blob/main/README.md)
 - First run on your own machine, step by step, with fixes for common trouble: `docs/native-first-run.md`
 - Native or Docker, and what differs: `docs/native-and-container.md`

@@ -42,7 +42,7 @@ done, and asks when a choice is yours.
 | Talk from Telegram, Slack or WhatsApp | `/connectors` in the lodge, "Set up with a wolt"; then [these commands](chat-commands.md) |
 | Speak instead of typing | [turn voice on](voice.md) |
 | Use another engine or model | [switch a wolt's engine](switching-models.md) |
-| Work from a terminal | `woltspace tui`, [the cockpit](../tui/README.md) |
+| Work from a terminal | `woltspace tui`, [the cockpit](https://github.com/jerpint/woltspace/blob/main/tui/README.md) |
 
 You don't have to remember any of this. Ask any wolt "can Woltspace do this, and how?" and it can look it up.
 

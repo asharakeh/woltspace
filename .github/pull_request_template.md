@@ -13,6 +13,5 @@
 ## How it was tested
 
 -
-- [ ] If a user can see the change: the doc or skill about it is updated, and `container/skills/guide/capabilities.md` points to it
 
 <!-- Do not add AI attribution trailers or quote private chats. -->

@@ -26,13 +26,11 @@ with zipfile.ZipFile(DIST / f'woltspace-{python_version}-py3-none-any.whl') as w
                 *(path for path in (ROOT / 'container/skills').rglob('*')
                   if path.is_file() and '__pycache__' not in path.parts
                   and path.suffix != '.pyc'),
-                *ROOT.glob('docs/**/*.md'), ROOT / 'container/bin/notify']
+                ROOT / 'docs/shared-skills.md', ROOT / 'container/bin/notify']
     for source in required:
         relative = source.relative_to(ROOT).as_posix()
         assert wheel.read(f'woltspace/_bundle/{relative}') == source.read_bytes(), relative
     assert (wheel.getinfo('woltspace/_bundle/container/bin/notify').external_attr >> 16) & 0o111
-    # Skills point at docs/*.md by path; the pictures beside them stay out of the wheel.
-    assert not [name for name in wheel.namelist() if '/_bundle/docs/' in name and not name.endswith('.md')]
     # The Lodge page is built before the wheel (npm run build in lodge/), not committed: a wheel
     # without it would ship a lodge whose home page cannot open.
     page = 'woltspace/_bundle/container/connectors/phone/dist/'

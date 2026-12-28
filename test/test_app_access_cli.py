@@ -27,6 +27,7 @@ def ask(lodge, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setattr(server_app, "_tailnet_apps_kept", None)
     monkeypatch.delenv("WOLTSPACE_ALLOWED_HOSTS", raising=False)
     monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *a, **kw: [()])
+    monkeypatch.setattr(server_app, "_app_dns_ok", lambda entry: None)  # the command looks for itself
     apps._write_state("notes", {"name": "notes", "keeper": "wolt-a", "port": 4010, "pid": 1})
     ctl = _ctl(TestClient(server_app.app, base_url="http://localhost:7777"), monkeypatch)
 
@@ -48,30 +49,30 @@ def _access(lodge_dir, **blocks):
 def test_each_switch_is_said_in_the_same_words_and_nothing_else_changes(ask, lodge, cloudflare, monkeypatch):  # noqa: F811
     monkeypatch.setenv("WOLTSPACE_ALLOWED_HOSTS", "my-mac.tail0000.ts.net")
     out = ask("notes")
-    assert out.startswith("notes: Just me\nOpens at: https://notes.example.org\n") and "!" not in out
+    assert out.startswith("notes: Private\nOpens at: https://notes.example.org\n") and "!" not in out
     assert "http://notes.localhost:7777/" in out
     out = ask("notes", "--tailnet")
-    assert "notes: Just me + Tailscale" in out and "https://my-mac.tail0000.ts.net:4010/" in out
+    assert "notes: Private + Tailscale" in out and "https://my-mac.tail0000.ts.net:4010/" in out
     out = ask("notes", "--local")
-    assert "notes: This computer only" in out and "Fix: woltspace app access notes --cloudflare" in out
+    assert "notes: Local only" in out and "Fix: woltspace app access notes --cloudflare" in out
     assert "example.org" not in out and "ts.net" not in out
     assert ask("notes", "--tailnet").startswith("notes: Tailscale\n")
     ask("notes", "--no-tailnet")
-    assert ask("notes", "--cloudflare").startswith("notes: Just me\n")
+    assert ask("notes", "--cloudflare").startswith("notes: Private\n")
     assert _manifest(lodge)["tailnet"] is False and cloudflare.writes == []
 
 
 def test_a_public_link_says_when_cloudflare_still_asks_for_a_sign_in(ask, lodge, cloudflare):  # noqa: F811
     out = ask("notes", "--public")
-    assert out.startswith("notes: Public link\n") and "asks visitors of the public link to sign in" in out
+    assert out.startswith("notes: Public\n") and "asks visitors of the public link to sign in" in out
     cloudflare.policies["W"].append({"id": "b", "decision": "bypass", "include": [{"everyone": {}}]})
     assert "!" not in ask("notes")
     cloudflare.policies["W"][-1]["decision"] = "allow"  # everyone, but each after a sign-in
     assert "asks visitors" in ask("notes")
     cloudflare.apps.pop()  # no login on the apps at all
     assert "!" not in ask("notes")
-    assert ask("notes", "--private").startswith("notes: Just me\n") and _manifest(lodge)["public"] is False
-    assert ask("notes", "--private").startswith("notes: Just me\n")  # twice is fine
+    assert ask("notes", "--private").startswith("notes: Private\n") and _manifest(lodge)["public"] is False
+    assert ask("notes", "--private").startswith("notes: Private\n")  # twice is fine
     assert cloudflare.writes == []
 
 
@@ -88,7 +89,8 @@ def test_a_guest_cloudflare_stops_is_named(ask, lodge, cloudflare):  # noqa: F81
 
     app_sharing.set_shares(lodge, "notes", ["sam@example.com"])
     out = ask("notes")
-    assert "notes: Invited people\nInvited: sam@example.com" in out
+    assert "notes: Shared\nInvited: sam@example.com" in out
+    assert "notes: Shared (sam@example.com)\n" in ask()
     assert "not let in at Cloudflare: sam@example.com" in out and "woltspace app share notes --sync" in out
     app_sharing.sync(lodge)
     assert "!" not in ask("notes")
@@ -122,14 +124,14 @@ def test_where_the_access_setting_stands_is_said_with_and_without_a_name(ask, lo
     assert ("https://lodge.example.org/app/notes/" in one) == (bool(says) and "broken" not in says)
     assert ("Only you will" in every) == ("access" in blocks and "broken" not in says)
     assert ("Whoever can open your Lodge will" in every) == ("Only you will" not in every)
-    assert "notes: Just me" in every and "Fix: woltspace app start maps" in every
+    assert "notes: Private" in every and "Fix: woltspace app start maps" in every
 
 
 def test_a_lodge_on_this_computer_only_and_one_without_apps(ask, lodge, monkeypatch):  # noqa: F811
     monkeypatch.setattr(server_app.tunnel_mgr, "get_tunnel_domain", lambda: "")
     monkeypatch.setattr(server_app.tunnel_mgr, "get_tunnel_url", lambda: "")
     out = ask("notes")
-    assert out.startswith("notes: This computer only\n") and "app access notes --cloudflare" not in out
+    assert out.startswith("notes: Local only\n") and "app access notes --cloudflare" not in out
     assert "no Cloudflare address" in out and out.count("Opens at") == 1 and "notes.localhost" in out
     monkeypatch.setattr(server_app, "discover_apps", lambda: [])
     out = ask()
@@ -140,7 +142,7 @@ def test_json_and_what_is_refused(ask, lodge, monkeypatch, capsys):  # noqa: F81
     import apps
 
     said = json.loads(ask("notes", "--json"))
-    assert said["who"] == "Just me" and said["links"][0] == "https://notes.example.org" and said["blockers"] == []
+    assert said["who"] == "Private" and said["links"][0] == "https://notes.example.org" and said["blockers"] == []
     assert said["cloudflare"]["checked"] is True
     every = json.loads(ask("--json"))
     assert [a["name"] for a in every["apps"]] == ["maps", "notes"] and every["blockers"] == []
@@ -153,7 +155,7 @@ def test_json_and_what_is_refused(ask, lodge, monkeypatch, capsys):  # noqa: F81
     path = lodge / "apps" / "notes" / "woltspace.json"
     path.write_text(json.dumps({**_manifest(lodge), "public": True}))
     assert "ask the owner first" in ask("notes") and APPS_AUD not in ask("notes")
-    assert ask("notes", "--private").startswith("notes: Just me") and _manifest(lodge)["public"] is False
+    assert ask("notes", "--private").startswith("notes: Private") and _manifest(lodge)["public"] is False
 
 
 def test_missing_dns_warns_and_omits_dead_cloudflare_link(ask, lodge, monkeypatch):  # noqa: F811

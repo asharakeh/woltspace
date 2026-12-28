@@ -59,7 +59,7 @@ Then write `woltspace.json` — **this is required** for the platform to discove
 | `source` | no | Origin URL if cloned |
 | `emoji` | no | Display emoji (auto-assigned) |
 | `public` | no | If `true`, the app has a public link whenever it runs. See "Who can open an app". Default: `false`. |
-| `cloudflare` | no | Whether the app answers on the lodge's Cloudflare domain at all, even for the owner. Left out: on, for the owner only. `false`: this computer only. Set it with `woltspace app access`. |
+| `cloudflare` | no | Whether the app answers on the lodge's Cloudflare domain at all, even for the owner. Left out: on, for the owner only. `false`: off there, for the owner too. Set it with `woltspace app access`. |
 | `tailnet` | no | If `true`, the app also answers on the lodge's private names (a Tailscale name in `WOLTSPACE_ALLOWED_HOSTS`) at its own port, e.g. `my-mac.tail1234.ts.net:4006`. Set it with `woltspace app access`. Default: `false`. |
 
 **Important:** Only `woltspace.json` is recognized. Not `project.json`, not `app.json`.
@@ -120,16 +120,16 @@ These five are all there is, in the words the Lodge uses. Change one only when t
 
 | Who can open it | Who that is | Set it with | It needs | What can be in the way, and the fix |
 |---|---|---|---|---|
-| **Just me** (default) | the owner: on this computer, and at the lodge's Cloudflare address after signing in | `woltspace app access my-app --cloudflare`, if it was turned off | nothing on this computer; elsewhere a named tunnel and the access setting | No access setting: it opens from the Lodge only, not from its own address. Fix: `woltspace access setup` |
-| **Invited people** | the owner and the emails or `@domain`s on the app's list. They see this app, never the Lodge | `woltspace app share my-app --to sam@example.com` | a named tunnel, the access setting in force with the apps' login, an API token that may edit Access policies | The command names what is missing and shares nothing. Someone on the list whom Cloudflare still stops: `woltspace app share my-app --sync` |
-| **Public link** | everyone who has the link | `woltspace app access my-app --public`; end it with `--private` | the app running, and public links allowed in this lodge | Off on fresh installs: see "Public links" |
-| **This computer only** | whoever uses this computer. Off at Cloudflare and on Tailscale, for the owner too. Every app of a lodge without a Cloudflare address is like this until Tailscale is on | `woltspace app access my-app --local` | nothing | It also ends a public link. The guest list is kept, but opens nothing |
+| **Private** (default) | the owner: on this computer, and at the lodge's Cloudflare address after signing in | `woltspace app access my-app --cloudflare`, if it was turned off | nothing on this computer; elsewhere a named tunnel and the access setting | No access setting: it opens from the Lodge only, not from its own address. Fix: `woltspace access setup` |
+| **Shared** | the owner and the emails or `@domain`s on the app's list. They see this app, never the Lodge | `woltspace app share my-app --to sam@example.com` | a named tunnel, the access setting in force with the apps' login, an API token that may edit Access policies | The command names what is missing and shares nothing. Someone on the list whom Cloudflare still stops: `woltspace app share my-app --sync` |
+| **Public** | everyone who has the link | `woltspace app access my-app --public`; end it with `--private` | the app running, and public links allowed in this lodge | Off on fresh installs: see "Making an app public" |
+| **Local only** | whoever uses this computer. Off at Cloudflare and on Tailscale, for the owner too. Every app of a lodge without a Cloudflare address is like this until Tailscale is on | `woltspace app access my-app --local` | nothing | It also ends a public link. The guest list is kept, but opens nothing |
 | **Tailscale** (beside any of the others) | everyone on the owner's tailnet, with no sign-in | `woltspace app access my-app --tailnet`; off with `--no-tailnet` | the lodge on the tailnet, and `tailscale serve` for the app's port | The woltspace tailscale skill has the steps |
 
 The Lodge tells the user to ask you for these, in these words:
 
 - **"Finish my app sign-in setup"**, or to repair a damaged sign-in setting: run `woltspace access setup` (without `--now`), do what it says is missing, then have the user open the Lodge at its Cloudflare address and sign in within 10 minutes. `woltspace app access` shows when it is done.
-- **"Turn on public app links"**: tell the user what it allows, any app made public is then open to everyone with its link, and ask for a yes. Only then change `WOLTSPACE_SHARING_ENABLED` in the lodge's `.env`: see "Public links".
+- **"Turn on public app links"**: tell the user what it allows, any app made public is then open to everyone with its link, and ask for a yes. Only then change `WOLTSPACE_SHARING_ENABLED` in the lodge's `.env`: see "Making an app public".
 - **"Set up phone access for my lodge"**: ask which they want. The woltspace tailscale skill is for their own devices only, with no public address. The woltspace cloudflare skill gives the lodge an address of its own with a sign-in, and is the one that lets them invite people.
 
 The app has to be running (`woltspace app start my-app`). A restored copy of a lodge shares no app.
@@ -155,10 +155,10 @@ woltspace app share my-app --sync                     # tell Cloudflare the list
 
 The lodge checks one login for all apps, the one for `*.<domain>`. An app with a Cloudflare login of its own (made by hand for `my-app.<domain>`) refuses even people who signed in there, and `woltspace app access my-app` says so.
 
-### Public links
+### Making an app public
 
 - **Off on fresh installs.** New lodges have `WOLTSPACE_SHARING_ENABLED=false` in the lodge's `.env`, which turns off public links only. Ask the user before you change it; it counts after a restart of the lodge.
-- **With a named tunnel** the link is `my-app.<domain>`. If a Cloudflare login covers `*.<domain>`, which the setup recommends, visitors still have to sign in there, so the link is not open to everyone. Tell the user before you send it. Often they want **Invited people**.
+- **With a named tunnel** the link is `my-app.<domain>`. If a Cloudflare login covers `*.<domain>`, which the setup recommends, visitors still have to sign in there, so the link is not open to everyone. Tell the user before you send it. Often they want **Shared**.
 - **Without one** the lodge opens a quick tunnel for the app: a random `trycloudflare.com` link that changes at each restart, open to everyone who has it.
 - **Stop them all:** `curl -X POST http://localhost:<lodge port>/apps/unshare-all`
 

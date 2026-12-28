@@ -127,7 +127,7 @@ No surprises: the user knows who can open the app before you make it, and gets a
 - A Cloudflare address, but the sign-in is not confirmed: "Whoever can open your Lodge will be able to open it, from there. Your sign-in isn't confirmed yet, so nobody can be invited. Shall we finish setup first?"
 - The sign-in is confirmed, but the lodge does not know the apps' login yet: "Only you will be able to open it, from your Lodge. To open it at its own address or invite people, one setup step is left. Shall we do it first?"
 
-**After you start it**, run `woltspace app access {name}`. Fix what it says is in the way, or tell the user. Then give them the first link it prints and say: "Only you can open it. Tell me if you want to invite someone or make a public link." While the sign-in is not confirmed, say "whoever can open your Lodge" instead of "only you". While that one setup step is left, the app opens from the Lodge only: say "Only you can open it, from your Lodge", and offer that step instead of an invite.
+**After you start it**, run `woltspace app access {name}`. Fix what it says is in the way, or tell the user. Then give them the first link it prints and say: "Only you can open it. Tell me if you want to invite someone or make it public." While the sign-in is not confirmed, say "whoever can open your Lodge" instead of "only you". While that one setup step is left, the app opens from the Lodge only: say "Only you can open it, from your Lodge", and offer that step instead of an invite.
 
 What each choice means and needs is one table in the woltspace apps skill, "Who can open an app".
 

@@ -155,6 +155,7 @@ from . import inbox_routes
 from .inbox_routes import TOKEN_HEADER, router as inbox_router
 from . import access, app_sharing, team_message, team_settings, teams_owner
 import access_settings
+import app_access
 from cloudflare_access import CloudflareError, NotReady
 from . import lodge_page
 import team_room
@@ -879,7 +880,7 @@ def _app_host_refused(app_name: str) -> HTMLResponse:
     an app that is private, off, stopped or not there, so it tells a stranger nothing."""
     lodge_host = tunnel_mgr.get_tunnel_hostname()
     return _app_gate_page(
-        "Open this app from your Lodge", "Private apps only open for the lodge owner or invited people.",
+        "Open this app from your Lodge", "Apps here open only for the lodge owner and the people they are shared with.",
         f"https://{lodge_host}/app/{app_name}/" if lodge_host else "", "Open from my Lodge")
 
 
@@ -3135,6 +3136,28 @@ def _apps_reach() -> dict:
     }
 
 
+_APP_DNS_TTL = 60.0
+_app_dns: dict[str, tuple[float, bool | None]] = {}
+
+
+def _app_dns_ok(entry: dict) -> bool | None:
+    """Whether the app's own Cloudflare name is in DNS; None when that is not known, or not asked because the
+    app has no such name. It never waits: it answers what was last seen, and once that is a minute old a
+    thread looks again for the next caller."""
+    host = app_access.dns_host(entry)
+    if not host:
+        return None
+    asked, seen = _app_dns.get(host, (None, None))
+    if asked is None or time.monotonic() - asked >= _APP_DNS_TTL:
+        _app_dns[host] = (time.monotonic(), seen)  # one look at a time
+
+        def look() -> None:
+            _app_dns[host] = (time.monotonic(), app_access.check_dns([host])[host])
+
+        threading.Thread(target=look, daemon=True).start()
+    return seen
+
+
 def _app_entry(app_obj: WoltspaceApp, run_state: dict | None) -> dict:
     """An app's manifest, its running state, and where it answers. `cloudflare` and `tailnet` are
     the switches as written; `cloudflare_on` and `tailnet_on` are what holds now. A quick tunnel
@@ -3142,7 +3165,7 @@ def _app_entry(app_obj: WoltspaceApp, run_state: dict | None) -> dict:
     guests = app_sharing.shares(WOLTS_DIR, app_obj.name)
     sharing = is_state_sharing(run_state, app_obj) or has_live_quick_tunnel(run_state)
     reach = _apps_reach()
-    return {
+    entry = {
         **app_obj.model_dump(),
         **reach,
         "configured_port": app_obj.port,
@@ -3157,6 +3180,7 @@ def _app_entry(app_obj: WoltspaceApp, run_state: dict | None) -> dict:
         "shares": guests,
         "app_url": f"https://{app_obj.name}.{reach['tunnel_domain']}" if reach["tunnel_domain"] else "",
     }
+    return {**entry, "dns_ok": _app_dns_ok(entry)}
 
 
 @app.get("/apps/{name}")
@@ -3398,7 +3422,7 @@ async def app_set_shares(name: str, payload: dict = Body(...)):
         if app_obj is None and (add or asked == ["sync"]):
             raise LookupError(f"App {name} not found")
         if add and app_obj.cloudflare is False:
-            raise AppPolicyError(f"{name} is locked to This computer only. Switch it to Just me first.")
+            raise AppPolicyError(f"{name} is Local only. Switch it to Private first.")
         if asked == ["sync"]:
             app_sharing.sync(WOLTS_DIR)
             return sorted(listed), ""

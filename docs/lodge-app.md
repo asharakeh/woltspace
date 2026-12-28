@@ -118,8 +118,8 @@ list, reply with the number. `/new` does not work here, as each chat keeps its o
 
 ## Apps and scheduled jobs
 
-- **Apps** lists the lodge's apps. Tap one to open it. Its ⋯ has Start, Stop, Restart and Logs, and "Who can
-  open it": Just me, Invited people (by email), Public link, This computer only, and Tailscale. What each choice
+- **Apps** lists the lodge's apps. Tap one to open it. Its ⋯ has Start, Stop, Restart and Logs, and
+  "Access": Private, Shared (with people you invite by email), Public, Local only, and Tailscale. What each choice
   means and needs: [the apps skill](../container/skills/apps/SKILL.md#who-can-open-an-app).
 - **Wolves** are scheduled jobs. "Schedule a wolf" asks which wolt, when, and what to do. Each job has Run now, Edit,
   Remove (with Undo) and its recent runs. More: [Scheduling](scheduling.md).

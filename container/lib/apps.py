@@ -621,7 +621,7 @@ def app_cloudflare_enabled(app: WoltspaceApp) -> bool:
     """Whether an app answers on the tunnel domain at all, for its owner included.
 
     The one place the rule lives. An app nobody has set (`cloudflare` null or
-    absent) answers its owner there; only a switch set to off is "this computer only".
+    absent) answers its owner there; only a switch set to off is "Local only".
     """
     return app.cloudflare is not False and not is_restored_copy()
 

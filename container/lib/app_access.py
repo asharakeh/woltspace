@@ -65,18 +65,18 @@ def check_dns(hosts: list[str | None], *, timeout: float | None = None) -> dict[
 def who(app: dict) -> str:
     """Who can open the app now, in the words the Lodge uses too."""
     if app["sharing"]:
-        said = "Public link"
+        said = "Public"
     elif not app["cloudflare_on"]:  # its own switch, or a lodge without a Cloudflare address
-        return "Tailscale" if app["tailnet_on"] else "This computer only"
+        return "Tailscale" if app["tailnet_on"] else "Local only"
     else:
-        said = "Invited people" if app["shares"] else "Just me"
+        said = "Shared" if app["shares"] else "Private"
     return said + " + Tailscale" if app["tailnet_on"] else said
 
 
 def lodge_blockers(lodge: dict) -> list[tuple[str, str]]:
     """(what is wrong, what to do) for every app alike; `lodge` is `GET /tunnel` or an app's entry."""
     if not lodge["tunnel_domain"]:
-        return [("the lodge has no Cloudflare address of its own: apps open on this computer only, or over Tailscale",
+        return [("the lodge has no Cloudflare address of its own: apps open only on this computer, or over Tailscale",
                  "only if the owner wants more: the tailscale skill or the cloudflare skill sets it up")]
     if why := {
         "unset": "the lodge does not check who signs in: apps open from the Lodge only, and nobody can be invited",

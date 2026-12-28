@@ -55,7 +55,7 @@ Opening a session shows its terminal on the left and, on the right, the wolt's s
 
 `/?view=apps` starts, stops and opens apps. Click an app's keeper to start a session about it, with the app beside
 the chat. The ⚙ opens the app's page: its addresses, how it runs, Restart, Logs, and a new keeper. Its
-"Who can open it" has the same choices as [the Lodge app](lodge-app.md#apps-and-scheduled-jobs).
+"Access" has the same choices as [the Lodge app](lodge-app.md#apps-and-scheduled-jobs).
 
 ## Scheduled jobs
 

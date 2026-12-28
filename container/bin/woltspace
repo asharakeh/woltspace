@@ -199,7 +199,7 @@ def cmd_app_access(args):
                               "new_app": app_access.new_app(lodge)}, indent=2))
             return
         for a in apps:
-            guests = f" ({', '.join(a['shares'])})" if a["shares"] and "Invited" in app_access.who(a) else ""
+            guests = f" ({', '.join(a['shares'])})" if a["shares"] and "Shared" in app_access.who(a) else ""
             print(f"{a['name']}: {app_access.who(a)}{guests}")
             _print_blockers(app_access.app_blockers(a, dns_ok=dns.get(app_access.dns_host(a))), "  ")
         print("no apps yet." if not apps else "")
@@ -905,7 +905,7 @@ def main():
     access = app_sub.add_parser("access", help="who can open an app, what stands in the way, and how to change it")
     access.add_argument("name", nargs="?", help="leave out to list every app")
     change = access.add_mutually_exclusive_group()
-    for flag, help_text in (("local", "this computer only: off at Cloudflare and on Tailscale"),
+    for flag, help_text in (("local", "Local only: off at Cloudflare and on Tailscale"),
                             ("cloudflare", "back on at Cloudflare, for the owner and the people invited"),
                             ("tailnet", "on over Tailscale too"), ("no-tailnet", "off over Tailscale"),
                             ("public", "a link anyone can open"), ("private", "end the public link")):

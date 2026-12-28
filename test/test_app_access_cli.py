@@ -108,8 +108,10 @@ PENDING = {**BLOCK, "expires_at": int(access_settings.time.time()) + 500}
     ({"access_pending": PENDING}, "waits for the owner's sign-in", "Your sign-in isn't confirmed yet"),
     ({"access_pending": {**PENDING, "expires_at": 1}}, "in time", "Your sign-in isn't confirmed yet"),
     ({"access": {"lodge_aud": ""}}, "setting is broken", "Your sign-in isn't confirmed yet"),
-    ({"access": {**BLOCK, "apps_aud": ""}}, "does not know the apps' login", "at its Cloudflare address"),
-    ({"access": BLOCK}, "", "at its Cloudflare address"),
+    ({"access": {**BLOCK, "apps_aud": ""}}, "does not know the apps' login",
+     "A new app: Only you will be able to open it, from your Lodge. To open it at its own address or invite people, one "
+     "setup step is left. Shall we do it first?"),
+    ({"access": BLOCK}, "", "A new app: Only you will be able to open it, on this computer and at its Cloudflare address"),
 ])
 def test_where_the_access_setting_stands_is_said_with_and_without_a_name(ask, lodge, blocks, says, before):  # noqa: F811
     _access(lodge, **blocks)

@@ -155,4 +155,7 @@ def new_app(lodge: dict) -> str:
     if lodge["access_status"] != "ok":
         return ("Whoever can open your Lodge will be able to open it, from there. Your sign-in isn't confirmed yet, so "
                 "nobody can be invited. Shall we finish setup first?")
+    if not lodge.get("access_ready"):
+        return ("Only you will be able to open it, from your Lodge. To open it at its own address or invite people, one "
+                "setup step is left. Shall we do it first?")
     return "Only you will be able to open it, on this computer and at its Cloudflare address, until you invite someone."

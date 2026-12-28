@@ -122,11 +122,12 @@ No surprises: the user knows who can open the app before you make it, and gets a
 
 **Before you create it**, run `woltspace app access`. Its last line, "A new app: …", is what to tell the user. It is one of:
 
-- The lodge has a Cloudflare address and the sign-in is confirmed: "Only you will be able to open it, on this computer and at its Cloudflare address, until you invite someone."
+- The lodge has a Cloudflare address, the sign-in is confirmed and setup is complete: "Only you will be able to open it, on this computer and at its Cloudflare address, until you invite someone."
 - No Cloudflare address: "It will open only on this computer. Want it on your phone too?"
 - A Cloudflare address, but the sign-in is not confirmed: "Whoever can open your Lodge will be able to open it, from there. Your sign-in isn't confirmed yet, so nobody can be invited. Shall we finish setup first?"
+- The sign-in is confirmed, but the lodge does not know the apps' login yet: "Only you will be able to open it, from your Lodge. To open it at its own address or invite people, one setup step is left. Shall we do it first?"
 
-**After you start it**, run `woltspace app access {name}`. Fix what it says is in the way, or tell the user. Then give them the first link it prints and say: "Only you can open it. Tell me if you want to invite someone or make a public link." While the sign-in is not confirmed, say "whoever can open your Lodge" instead of "only you".
+**After you start it**, run `woltspace app access {name}`. Fix what it says is in the way, or tell the user. Then give them the first link it prints and say: "Only you can open it. Tell me if you want to invite someone or make a public link." While the sign-in is not confirmed, say "whoever can open your Lodge" instead of "only you". While that one setup step is left, the app opens from the Lodge only: say "Only you can open it, from your Lodge", and offer that step instead of an invite.
 
 What each choice means and needs is one table in the woltspace apps skill, "Who can open an app".
 

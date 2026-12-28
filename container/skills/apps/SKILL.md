@@ -164,6 +164,14 @@ The lodge checks one login for all apps, the one for `*.<domain>`. An app with a
 
 An app's own address needs a one-time setup: `$WOLTSPACE_DIR/docs/wildcard-subdomain-setup.md`, or the woltspace cloudflare skill.
 
+### It doesn't open
+
+For "it doesn't open" or "I signed in and it still says no", run `woltspace app access my-app` before you answer. If nothing is in the way there, ask which link they opened and what the screen says.
+
+Answer in at most three sentences: what is wrong, in plain words, then the one next step, or offer to do it. Name one cause, not every possible one. No setting names, JSON or status codes unless they ask. For example:
+
+> "Your lodge doesn't know it's you yet. I can start the setup now, then you open your Lodge and sign in once. Shall I?"
+
 ### The owner is locked out
 
 They sign in at Cloudflare and still get refused. A wolt they reach in a chat app (Telegram, Slack) can let them back in: the woltspace cloudflare skill, `setup.md`, "Locked out". Ask the human which email is theirs, and never take it from `woltspace access show` alone: whoever that setting names can open the whole Lodge.

@@ -1,15 +1,29 @@
 // A lodge phone's apps: the lodge's apps as a sheet. A running one opens in its own tab; ⋯ is where its owner
-// starts, stops, restarts and shares it, chooses where it answers, and reads what it last wrote.
-import { Button, IconButton, LinkButton } from "./ui/Button";
-import { useEffect, useState, type ReactNode } from "react";
+// starts, stops, restarts and shares it, chooses who can open it, invites people, and reads what it last wrote.
 import { ChevronLeft, Ellipsis, X } from "lucide-react";
-import { canOpenApp, type LodgeApp } from "./apps";
+import { type FormEvent, type ReactNode, useEffect, useState } from "react";
+import {
+  APP_DOING,
+  type AppChange,
+  accessBannerText,
+  appLink,
+  appReachLabel,
+  CONFIRM_BUTTON,
+  type ConfirmAction,
+  canOpenApp,
+  confirmParagraphs,
+  EXPOSURE_LABEL,
+  type LodgeApp,
+  NO_TUNNEL_NOTE,
+  SETUP_FIRST_NOTE,
+  SHARING_OFF_NOTE,
+} from "./apps";
+import { Button, IconButton, LinkButton } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
-import { Section } from "./ui/parts";
 import { Pill } from "./ui/Pill";
+import { Chip, Section } from "./ui/parts";
 import { Sheet } from "./ui/Sheet";
 
-// the apps sheet on the kit's Sheet, as it always looked: as tall as its list, a title and a ✕ on top
 function AppsFrame({
   label,
   title,
@@ -26,7 +40,7 @@ function AppsFrame({
       {() => (
         <>
           <div className="flex-none px-4 pt-2">
-            <div className="w-10 h-[5px] rounded-full bg-line mx-auto mb-1" />
+            <div className="w-10 h-1 rounded-full bg-line mx-auto mb-1" />
             <div className="flex items-center">
               <b className="flex-1 font-mono text-ui text-dim tracking-wide">{title}</b>
               <IconButton press="none" label="Close" size="md" icon={<X size={18} />} onClick={onClose} />
@@ -41,37 +55,7 @@ function AppsFrame({
   );
 }
 
-// where an app answers, in one short line for its card
-const cardReach = (a: LodgeApp) => {
-  const cf = a.cloudflare || a.shared;
-  if (a.tailnet && cf) return a.shared ? "tailscale · public" : "tailscale · cloudflare";
-  if (a.tailnet) return a.port ? `tailscale :${a.port}` : "tailscale";
-  if (cf) return a.shared ? "public link" : a.guests ? `cloudflare · +${a.guests}` : "cloudflare";
-  return "local only";
-};
-
-type ExposureOn = "tailnet_on" | "cloudflare_on" | "share";
-type Change = "start" | "stop" | "restart" | "unshare" | "local" | "tailnet_off" | "cloudflare_off" | ExposureOn;
-const DOING: Record<Change, string> = {
-  start: "Starting…",
-  stop: "Stopping…",
-  restart: "Restarting…",
-  share: "Getting a public link…",
-  unshare: "Taking the link back…",
-  local: "Closing outside access…",
-  tailnet_on: "Turning on Tailscale…",
-  tailnet_off: "Turning off Tailscale…",
-  cloudflare_on: "Turning on Cloudflare…",
-  cloudflare_off: "Turning off Cloudflare…",
-};
-
-const EXPOSURE_LABEL: Record<ExposureOn, string> = {
-  tailnet_on: "Tailscale",
-  cloudflare_on: "Cloudflare",
-  share: "Public link",
-};
-
-// Turning an outside switch ON widens who can reach the app, so ask first in a centered window over the sheet.
+// Widening who can reach an app, or clearing invited guests, asks first in a centered window over the sheet.
 function ExposureConfirm({
   app,
   what,
@@ -79,11 +63,11 @@ function ExposureConfirm({
   onConfirm,
 }: {
   app: LodgeApp;
-  what: ExposureOn;
+  what: ConfirmAction;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  const guests = app.guests ?? 0;
+  const copy = confirmParagraphs(app, what);
   return (
     <Dialog label="Are you sure?" onClose={onCancel} kind="window" className="w-full max-w-sm border border-line p-4">
       <div className="font-mono text-label font-semibold uppercase tracking-wider text-acc">
@@ -91,44 +75,10 @@ function ExposureConfirm({
       </div>
       <div className="mt-0.5 text-lead font-semibold text-ink">Are you sure?</div>
       <div className="mt-2 flex flex-col gap-1.5 text-ui text-ink-soft leading-snug">
-        {what === "tailnet_on" && (
-          <>
-            <p className="m-0">
-              Anyone on your Tailscale network can open <span className="font-mono text-ink">{app.name}</span>
-              {app.port ? (
-                <>
-                  {" "}
-                  at <span className="font-mono text-ink">:{app.port}</span>
-                </>
-              ) : null}{" "}
-              without signing in.
-            </p>
-            <p className="m-0">
-              Apps on the same Tailscale name share cookies, and host{" "}
-              <span className="font-mono text-ink">
-                {app.port ? `tailscale serve --https=${app.port}` : "tailscale serve"}
-              </span>{" "}
-              must forward {app.port ? "to the lodge" : "its port to the lodge"}.
-            </p>
-          </>
-        )}
-        {what === "cloudflare_on" && (
-          <>
-            <p className="m-0">
-              <span className="font-mono text-ink">{app.name}</span> becomes reachable at its Cloudflare address for
-              whoever can open this Lodge.
-            </p>
-            {guests > 0 && (
-              <p className="m-0 rounded-field border border-acc-edge bg-acc-soft px-3 py-2 text-small text-ink">
-                {guests} saved guest{guests === 1 ? "" : "s"} will also regain access right away.
-              </p>
-            )}
-          </>
-        )}
-        {what === "share" && (
-          <p className="m-0">
-            Anyone on the internet with the link will be able to open{" "}
-            <span className="font-mono text-ink">{app.name}</span> without signing in.
+        <p className="m-0">{copy.main}</p>
+        {copy.extra && (
+          <p className="m-0 rounded-field border border-acc-edge bg-acc-soft px-3 py-2 text-small text-ink">
+            {copy.extra}
           </p>
         )}
       </div>
@@ -137,13 +87,13 @@ function ExposureConfirm({
           Cancel
         </Button>
         <Button size="lg" tone="main" onClick={onConfirm} className="flex-1">
-          {what === "share" ? "Share link" : "Turn on"}
+          {CONFIRM_BUTTON[what]}
         </Button>
       </div>
     </Dialog>
   );
 }
-// one app, for its owner: what it is, whether it runs, what can be done to it and where it answers. Stopping asks first.
+
 function AppDetail({
   app,
   onOpen,
@@ -155,35 +105,51 @@ function AppDetail({
   onChanged: (a: LodgeApp) => void;
   onBack: () => void;
 }) {
-  const [doing, setDoing] = useState<Change | "">(""),
+  const [doing, setDoing] = useState<AppChange | "">(""),
     [note, setNote] = useState(""),
+    [warn, setWarn] = useState(""),
     [asking, setAsking] = useState(false),
-    [confirming, setConfirming] = useState<ExposureOn | null>(null);
-  const [lines, setLines] = useState<string[] | null>(null);
-  const askExposure = (what: ExposureOn) => {
+    [inviting, setInviting] = useState(false),
+    [guest, setGuest] = useState(""),
+    [confirming, setConfirming] = useState<ConfirmAction | null>(null),
+    [lines, setLines] = useState<string[] | null>(null);
+  const shares = app.shares || [],
+    guests = shares.length || (app.guests ?? 0),
+    cf = Boolean(app.cloudflare || app.shared),
+    ts = Boolean(app.tailnet),
+    localOnly = !cf && !ts,
+    busy = !!doing;
+  const askConfirm = (what: ConfirmAction) => {
     setNote("");
+    setWarn("");
     setAsking(false);
     setConfirming(what);
   };
-  const change = async (what: Change) => {
+  const change = async (what: AppChange, entry?: string): Promise<boolean> => {
     setDoing(what);
     setNote("");
+    setWarn("");
     setAsking(false);
+    let ok = false;
     try {
+      const body = entry !== undefined ? { name: app.name, change: what, entry } : { name: app.name, change: what };
       const r = await fetch("/api/apps/change", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: app.name, change: what }),
+        body: JSON.stringify(body),
       });
       const d = await r.json().catch(() => ({}));
       if (r.ok && d.app) {
+        ok = true;
         onChanged(d.app);
-        window.dispatchEvent(new Event("apps:refresh")); // the wolt's card keeps its own list (Profile.tsx)
+        if (d.warning) setWarn(String(d.warning));
+        window.dispatchEvent(new Event("apps:refresh"));
       } else setNote(d.error || "The lodge couldn't do that.");
     } catch {
       setNote("Couldn't reach the lodge. Try again.");
     }
     setDoing("");
+    return ok;
   };
   const logs = async () => {
     setNote("");
@@ -196,17 +162,43 @@ function AppDetail({
       setNote("Couldn't reach the lodge. Try again.");
     }
   };
-  const busy = !!doing,
-    cf = Boolean(app.cloudflare || app.shared),
-    ts = Boolean(app.tailnet),
-    localOnly = !cf && !ts;
+  const submitInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    const who = guest.trim();
+    if (who && !busy && (await change("invite", who))) setGuest("");
+  };
+  const onJustMe = async () => {
+    if (!cf) {
+      if (!app.tunnel_domain) setNote(NO_TUNNEL_NOTE);
+      else askConfirm("just_me_on");
+      return;
+    }
+    if (app.shared && !(await change("unshare"))) return;
+    if (guests > 0) askConfirm("clear_shares");
+  };
+  const onInvited = () => {
+    if (!cf) {
+      if (!app.tunnel_domain) setNote(NO_TUNNEL_NOTE);
+      else {
+        setInviting(true);
+        askConfirm("cloudflare_on");
+      }
+    } else setInviting((v) => !v);
+  };
+  const onPublicLink = () => {
+    if (app.shared) change("unshare");
+    else if (app.sharing_enabled === false) setNote(SHARING_OFF_NOTE);
+    else if (!app.running) setNote("Start the app first to open a public link.");
+    else askConfirm("share");
+  };
+  const openHref = app.access_ready ? app.app_url : appLink(app) || app.app_url;
   return (
     <div className="mt-1">
       <LinkButton tone="quiet" onClick={onBack} icon={<ChevronLeft size={16} />}>
         Apps
       </LinkButton>
       <div className="mt-2 flex items-center gap-2">
-        <span className="text-[26px] leading-none">{app.emoji || "🧩"}</span>
+        <span className="text-lead leading-none">{app.emoji || "🧩"}</span>
         <b className="flex-1 min-w-0 truncate font-mono text-chat">{app.name}</b>
         <span className="flex-none text-label font-mono text-dim border border-line rounded px-1">
           {app.running ? "running" : "off"}
@@ -245,28 +237,34 @@ function AppDetail({
           Logs
         </Button>
       </div>
-      {doing && <p className="mt-2 mb-0 text-small text-dim">{DOING[doing]}</p>}
+      {doing && <p className="mt-2 mb-0 text-small text-dim">{APP_DOING[doing]}</p>}
+      {warn && (
+        <p className="mt-2 mb-0 rounded-field border border-acc-edge bg-acc-soft px-3 py-2 text-small text-ink">
+          {warn}
+        </p>
+      )}
       {note && <p className="mt-2 mb-0 text-small text-acc">{note}</p>}
-      <Section title="Reach">
+      <Section title="Who can open it">
         <div className="flex flex-wrap gap-1.5">
+          <Pill size="lg" on={cf && !app.shared && guests === 0} disabled={busy} onClick={onJustMe}>
+            Just me
+          </Pill>
+          <Pill size="lg" on={cf && !app.shared && guests > 0} disabled={busy} onClick={onInvited}>
+            Invited people
+          </Pill>
+          <Pill size="lg" on={Boolean(app.shared)} disabled={busy} onClick={onPublicLink}>
+            Public link
+          </Pill>
           <Pill size="lg" on={localOnly} disabled={busy} onClick={() => !localOnly && change("local")}>
-            Local only
+            This computer only
           </Pill>
           <Pill
             size="lg"
             on={ts}
             disabled={busy}
-            onClick={() => (ts ? change("tailnet_off") : askExposure("tailnet_on"))}
+            onClick={() => (ts ? change("tailnet_off") : askConfirm("tailnet_on"))}
           >
             Tailscale
-          </Pill>
-          <Pill
-            size="lg"
-            on={cf}
-            disabled={busy}
-            onClick={() => (cf ? change("cloudflare_off") : askExposure("cloudflare_on"))}
-          >
-            Cloudflare
           </Pill>
         </div>
         <div className="mt-2 flex flex-col gap-1.5 text-small text-dim">
@@ -288,9 +286,9 @@ function AppDetail({
               )}
             </p>
           )}
-          {!cf && (app.guests ?? 0) > 0 && (
+          {!cf && guests > 0 && (
             <p className="m-0">
-              {app.guests} saved guest{app.guests === 1 ? "" : "s"} will regain access if you turn Cloudflare back on.
+              {guests} saved guest{guests === 1 ? "" : "s"} will regain access if you turn Invited people back on.
             </p>
           )}
           {cf && app.shared && (
@@ -309,31 +307,88 @@ function AppDetail({
             </>
           )}
           {cf && !app.shared && (
-            <>
-              <p className="m-0">
-                Cloudflare: whoever can open this Lodge
-                {app.guests ? `, plus ${app.guests} guest${app.guests === 1 ? "" : "s"}` : ""}.
-              </p>
-              {app.running && (
-                <div>
-                  <Button size="tool" tone="plain" disabled={busy} onClick={() => askExposure("share")}>
-                    Share
-                  </Button>
-                </div>
+            <p className="m-0">
+              {guests > 0
+                ? `You and ${guests} invited ${guests === 1 ? "person" : "people"}`
+                : "Only you (whoever can open this Lodge)"}
+              {app.app_url && openHref ? (
+                <>
+                  {" · "}
+                  <a href={openHref} target="_blank" rel="noopener noreferrer" className="font-mono text-acc">
+                    {app.app_url}
+                  </a>
+                </>
+              ) : (
+                "."
               )}
-            </>
+            </p>
           )}
         </div>
+        {cf && (inviting || guests > 0 || Boolean(app.tunnel_domain)) && (
+          <div className="mt-3 pt-2.5 border-t border-line flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-label uppercase tracking-wider text-dim">
+                Invited people{guests > 0 ? ` (${guests})` : ""}
+              </span>
+              {shares.length > 0 && app.access_ready && (
+                <LinkButton tone="quiet" disabled={busy} onClick={() => change("sync_shares")}>
+                  Sync invites
+                </LinkButton>
+              )}
+            </div>
+            {shares.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {shares.map((entry) => (
+                  <Chip key={entry}>
+                    <span>{entry}</span>
+                    <IconButton
+                      press="none"
+                      size="xs"
+                      label={`Remove ${entry}`}
+                      icon={<X size={12} />}
+                      disabled={busy}
+                      onClick={() => change("revoke", entry)}
+                    />
+                  </Chip>
+                ))}
+              </div>
+            )}
+            {app.access_ready ? (
+              <form onSubmit={submitInvite} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={guest}
+                  onChange={(e) => setGuest(e.target.value)}
+                  aria-label="Invite email or @domain"
+                  placeholder="sam@example.com or @team.org"
+                  disabled={busy}
+                  className="flex-1 min-w-0 h-10 px-2.5 rounded-field border border-line bg-surface font-mono text-small text-ink"
+                />
+                <Button size="tool" tone="main" type="submit" disabled={busy || !guest.trim()}>
+                  Invite
+                </Button>
+              </form>
+            ) : (
+              <p className="m-0 text-small text-dim">{app.tunnel_domain ? SETUP_FIRST_NOTE : NO_TUNNEL_NOTE}</p>
+            )}
+          </div>
+        )}
       </Section>
       {confirming && (
         <ExposureConfirm
           app={app}
           what={confirming}
           onCancel={() => setConfirming(null)}
-          onConfirm={() => {
+          onConfirm={async () => {
             const what = confirming;
             setConfirming(null);
-            change(what);
+            if (what === "just_me_on") {
+              if (guests > 0 && !(await change("clear_shares"))) return;
+              await change("cloudflare_on");
+              return;
+            }
+            if (what === "share" && app.local_locked && !(await change("cloudflare_on"))) return;
+            await change(what);
           }}
         />
       )}
@@ -351,6 +406,7 @@ export function AppsSheet({ onOpen, onClose }: { onOpen: (a: LodgeApp) => void; 
     [err, setErr] = useState(false),
     [more, setMore] = useState("");
   const shown = list?.find((a) => a.name === more);
+  const notice = list ? accessBannerText(list) : "";
   useEffect(() => {
     let on = true;
     fetch("/api/apps")
@@ -373,51 +429,61 @@ export function AppsSheet({ onOpen, onClose }: { onOpen: (a: LodgeApp) => void; 
         <p className="text-ui text-dim">…</p>
       ) : !list.length ? (
         <p className="text-ui text-dim">No apps on this lodge yet.</p>
-      ) : shown ? (
-        <AppDetail
-          app={shown}
-          onOpen={onOpen}
-          onBack={() => setMore("")}
-          onChanged={(next) => setList((l) => (l || []).map((a) => (a.name === next.name ? next : a)))}
-        />
       ) : (
-        // a running app opens; one that is off, or has no link here, opens its controls instead
-        <div className="grid grid-cols-2 gap-2.5 mt-1">
-          {list.map((a) => (
-            <div key={a.name} className="relative">
-              <button
-                type="button"
-                onClick={() => (canOpenApp(a) ? onOpen(a) : setMore(a.name))}
-                className={`flex flex-col items-start gap-1 p-3 w-full h-full rounded-2xl border border-line bg-surface text-left cursor-pointer active:scale-[.97] transition-transform ${a.running ? "" : "opacity-60"}`}
-              >
-                <span className="flex items-center gap-1.5 w-full pr-8">
-                  <span className="text-[22px] leading-none">{a.emoji || "🧩"}</span>
-                  {!a.running && (
-                    <span className="ml-auto text-label font-mono text-dim border border-line rounded px-1">off</span>
-                  )}
-                </span>
-                <b className="font-mono text-ui-lg truncate w-full">{a.name}</b>
-                <span className="text-small text-dim leading-snug line-clamp-2">
-                  {a.description || (a.keeper ? a.keeper + "'s app" : "")}
-                </span>
-                <span
-                  className={`mt-auto pt-1 font-mono text-label truncate w-full ${a.shared ? "text-acc" : "text-dim"}`}
-                >
-                  {cardReach(a)}
-                </span>
-              </button>
-              <span className="absolute top-1.5 right-1.5">
-                <IconButton
-                  press="none"
-                  label={`${a.name}: manage`}
-                  size="md"
-                  icon={<Ellipsis size={17} />}
-                  onClick={() => setMore(a.name)}
-                />
-              </span>
+        <>
+          {notice && (
+            <div className="mb-2.5 rounded-xl border border-acc-edge bg-acc-soft px-3 py-2 text-small text-ink leading-snug">
+              {notice}
             </div>
-          ))}
-        </div>
+          )}
+          {shown ? (
+            <AppDetail
+              app={shown}
+              onOpen={onOpen}
+              onBack={() => setMore("")}
+              onChanged={(next) => setList((l) => (l || []).map((a) => (a.name === next.name ? next : a)))}
+            />
+          ) : (
+            <div className="grid grid-cols-2 gap-2.5 mt-1">
+              {list.map((a) => (
+                <div key={a.name} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => (canOpenApp(a) ? onOpen(a) : setMore(a.name))}
+                    className={`flex flex-col items-start gap-1 p-3 w-full h-full rounded-2xl border border-line bg-surface text-left cursor-pointer active:scale-95 transition-transform ${a.running ? "" : "opacity-60"}`}
+                  >
+                    <span className="flex items-center gap-1.5 w-full pr-8">
+                      <span className="text-lead leading-none">{a.emoji || "🧩"}</span>
+                      {!a.running && (
+                        <span className="ml-auto text-label font-mono text-dim border border-line rounded px-1">
+                          off
+                        </span>
+                      )}
+                    </span>
+                    <b className="font-mono text-ui-lg truncate w-full">{a.name}</b>
+                    <span className="text-small text-dim leading-snug line-clamp-2">
+                      {a.description || (a.keeper ? `${a.keeper}'s app` : "")}
+                    </span>
+                    <span
+                      className={`mt-auto pt-1 font-mono text-label truncate w-full ${a.shared ? "text-acc" : "text-dim"}`}
+                    >
+                      {appReachLabel(a)}
+                    </span>
+                  </button>
+                  <span className="absolute top-1.5 right-1.5">
+                    <IconButton
+                      press="none"
+                      label={`${a.name}: manage`}
+                      size="md"
+                      icon={<Ellipsis size={17} />}
+                      onClick={() => setMore(a.name)}
+                    />
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </AppsFrame>
   );

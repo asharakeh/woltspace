@@ -1,6 +1,8 @@
 """`woltspace app access`: who can open an app, what stands in the way, and the command that puts it right."""
 
 import json
+import socket
+import time
 
 import pytest
 from starlette.testclient import TestClient
@@ -8,6 +10,7 @@ from test_app_email_sharing import _ctl
 from test_cloudflare_access import APPS_AUD, BLOCK, _env, cloudflare, lodge  # noqa: F401 (fixtures)
 
 import access_settings
+import app_access
 import server.app as server_app
 
 
@@ -23,6 +26,7 @@ def ask(lodge, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setattr(server_app, "running_apps", lambda: [s for s in [apps._read_state("notes")] if s])
     monkeypatch.setattr(server_app, "_tailnet_apps_kept", None)
     monkeypatch.delenv("WOLTSPACE_ALLOWED_HOSTS", raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *a, **kw: [()])
     apps._write_state("notes", {"name": "notes", "keeper": "wolt-a", "port": 4010, "pid": 1})
     ctl = _ctl(TestClient(server_app.app, base_url="http://localhost:7777"), monkeypatch)
 
@@ -148,3 +152,65 @@ def test_json_and_what_is_refused(ask, lodge, monkeypatch, capsys):  # noqa: F81
     path.write_text(json.dumps({**_manifest(lodge), "public": True}))
     assert "ask the owner first" in ask("notes") and APPS_AUD not in ask("notes")
     assert ask("notes", "--private").startswith("notes: Just me") and _manifest(lodge)["public"] is False
+
+
+def test_missing_dns_warns_and_omits_dead_cloudflare_link(ask, lodge, monkeypatch):  # noqa: F811
+    def fake_dns(host, port, *a, **kw):
+        if host == "notes.example.org":
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return [()]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_dns)
+    one = ask("notes")
+    assert "no web address yet (notes.example.org is not in DNS)" in one
+    assert "Fix: the cloudflare skill, setup, step 6" in one
+    assert "Opens at: https://notes.example.org" not in one
+    assert "Opens at: http://notes.localhost:7777/" in one
+    every = ask()
+    assert "notes.example.org is not in DNS" in every and "maps.example.org" not in every
+    said = json.loads(ask("notes", "--json"))
+    assert any("no web address yet" in b["problem"] for b in said["blockers"])
+    assert said["links"] == ["http://notes.localhost:7777/ (this computer)"]
+    _access(lodge, access={**BLOCK, "apps_aud": ""})
+    assert "Opens at: https://lodge.example.org/app/notes/" not in ask("notes")
+
+
+def test_cloudflare_off_skips_dns_and_never_warns(ask, monkeypatch):
+    seen = []
+
+    def fake_dns(host, port, *a, **kw):
+        seen.append(host)
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    ask("notes", "--local")
+    monkeypatch.setattr(socket, "getaddrinfo", fake_dns)
+    one = ask("notes")
+    assert "no web address yet" not in one and seen == []
+    every = ask()
+    assert "notes.example.org" not in every and "notes.example.org" not in seen
+    assert "maps.example.org is not in DNS" in every
+
+
+def test_non_nxdomain_errors_and_slow_dns_never_warn_or_stall(ask, monkeypatch):
+    def transient_err(host, port, *a, **kw):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", transient_err)
+    one = ask("notes")
+    assert "no web address yet" not in one and "Opens at: https://notes.example.org" in one
+
+    monkeypatch.setattr(app_access, "DNS_TIMEOUT", 0.08)
+
+    def mixed_slow(host, port, *a, **kw):
+        if host == "maps.example.org":
+            time.sleep(2.0)
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", mixed_slow)
+    t0 = time.monotonic()
+    every = ask()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.6
+    assert "notes.example.org is not in DNS" in every
+    assert "maps.example.org" not in every

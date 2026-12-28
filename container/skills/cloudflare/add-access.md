@@ -2,6 +2,8 @@
 
 Grant a specific email address access to one app (e.g. `blog.example.com`), the lodge, or all apps (`*.example.com`) via Cloudflare email OTP.
 
+**To invite someone to one app, use `woltspace app share <app> --to <email>` instead.** It lets them in at Cloudflare and in the lodge, for that app only. A person added below to the wildcard is still refused by the lodge until an app is shared with them, and the Lodge itself lets in only its owner.
+
 Users added here can visit the URL, enter their email, receive a one-time code, and get in. No password required.
 
 This is idempotent — re-running with the same email just creates another allow-policy. Cloudflare ORs allow-policies, so duplicates don't break anything, but they clutter the dashboard. Check existing policies first if in doubt.
@@ -97,7 +99,7 @@ else:
 "
 ```
 
-Per-email policies (instead of mutating one shared `allow-owner` include list) are intentional — they're easier to revoke later and easier to audit in the dashboard.
+Per-email policies (instead of mutating one shared `allow-owner` include list) are intentional — they're easier to revoke later and easier to audit in the dashboard. Leave the policy named `woltspace-guests` alone: `woltspace app share` rewrites it.
 
 ## Step 5: Confirm
 

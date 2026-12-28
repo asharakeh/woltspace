@@ -18,6 +18,7 @@ from transcription_settings import read_env_key
 
 API = "https://api.cloudflare.com/client/v4"
 POLICIES = "Access: Apps and Policies"
+GUEST_POLICY = "woltspace-guests"  # the only policy the lodge ever writes
 ORGANIZATION = "Access: Organizations, Identity Providers, and Groups"
 
 
@@ -99,7 +100,32 @@ class CloudflareAccess:
         return found[0] if found else None
 
     def policies(self, app: dict) -> list[dict]:
-        return self._list(f"/apps/{quote(str(app.get('id')), safe='')}/policies")
+        return self._list(self._policies_path(app))
+
+    @staticmethod
+    def _policies_path(app: dict) -> str:
+        return f"/apps/{quote(str(app.get('id')), safe='')}/policies"
+
+    def sync_guests(self, apps_aud: str, guests: list[str]) -> None:
+        """Make GUEST_POLICY on the apps' login let in exactly `guests`, and be gone when there are none.
+        The login must be the one this lodge checks: another lodge on the domain has guests of its own."""
+        login = self.app_for(f"*.{self.domain}")
+        if login is None or login.get("aud") != apps_aud:
+            raise NotReady(f"the Access login for *.{self.domain} is not the one in this lodge's access setting. "
+                           "Run: woltspace access setup")
+        ours = [p for p in self.policies(login) if p.get("name") == GUEST_POLICY and not p.get("reusable")]
+        path = self._policies_path(login)
+        if guests:
+            rules = [{"email_domain": {"domain": g[1:]}} if g.startswith("@") else {"email": {"email": g}}
+                     for g in sorted(guests)]
+            policy = {"name": GUEST_POLICY, "decision": "allow", "include": rules}
+            if not ours:
+                self._call("POST", path, json=policy)
+            elif not _lets_in_exactly(ours[0], guests):
+                kept = {"precedence": ours[0]["precedence"]} if ours[0].get("precedence") else {}
+                self._call("PUT", f"{path}/{quote(str(ours[0]['id']), safe='')}", json=policy | kept)
+        for policy in ours[1 if guests else 0:]:
+            self._call("DELETE", f"{path}/{quote(str(policy['id']), safe='')}")
 
 
 def rule_entry(rule: object) -> str | None:
@@ -110,6 +136,21 @@ def rule_entry(rule: object) -> str | None:
         case {"email_domain": {"domain": str(domain)}} if len(rule) == 1:
             return "@" + domain
     return None
+
+
+def _lets_in_exactly(policy: dict, guests: list[str]) -> bool:
+    let_in = [rule_entry(rule) or "" for rule in policy.get("include") or []]
+    return (policy.get("decision") == "allow" and not policy.get("require") and not policy.get("exclude")
+            and {entry.lower() for entry in let_in} == set(guests))
+
+
+def not_let_in(policies: list[dict], guests: list[str]) -> list[str]:
+    """The guests on the lodge's lists that no allow policy names: they are stopped at Cloudflare."""
+    rules = [rule for policy in policies if policy.get("decision") == "allow" for rule in policy.get("include") or []]
+    if {"everyone": {}} in rules:
+        return []
+    let_in = {(rule_entry(rule) or "").lower() for rule in rules}
+    return [g for g in guests if g not in let_in and "@" + g.rpartition("@")[2] not in let_in]
 
 
 def sole_email(policies: list[dict]) -> str:

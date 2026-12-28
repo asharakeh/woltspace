@@ -1,4 +1,5 @@
-"""`woltspace access setup` reads the login from Cloudflare. Cloudflare is a fake here: no call leaves the test."""
+"""`woltspace access setup` reads the login from Cloudflare, and sharing an app writes one policy there.
+Cloudflare is a fake here: no call leaves the test."""
 
 import json
 import re
@@ -55,7 +56,24 @@ class FakeCloudflare:
         if path == "/apps":  # two to a page, so the last one is only found by turning it
             page = int(request.url.params["page"])
             return self.ok(self.apps[2 * page - 2:2 * page], total_pages=-(-len(self.apps) // 2))
-        return self.ok(self.policies[path.split("/")[2]])
+        policies = self.policies[path.split("/")[2]]
+        if request.method == "GET":
+            return self.ok(policies)
+        found = next((p for p in policies if p["id"] == path.split("/")[-1]), None)
+        body = json.loads(request.content or b"{}")
+        if request.method == "POST":
+            policies.append(body | {"id": f"new{len(self.calls)}", "precedence": 9})
+        elif request.method == "PUT":
+            policies[policies.index(found)] = body | {"id": found["id"]}
+        else:
+            policies.remove(found)
+        return self.ok(body)
+
+    def guests(self):
+        """What the lodge's own policy lets in; None when there is no such policy."""
+        found = [p for p in self.policies["W"] if p["name"] == "woltspace-guests"]
+        assert len(found) < 2 and all(p["decision"] == "allow" for p in found)
+        return [cloudflare_access.rule_entry(rule) for rule in found[0]["include"]] if found else None
 
     @staticmethod
     def ok(result, **info):
@@ -209,3 +227,210 @@ def test_the_apps_list_and_doctor_say_where_access_stands(tmp_path, monkeypatch)
         assert (entry["access_status"], entry["access_ready"]) == (status, ready)
         assert (entry["tunnel_domain"], entry["app_url"]) == ("example.org", "https://notes.example.org")
         assert doctor_says in doctor.remote_access_check(SimpleNamespace(wolts_dir=tmp_path, isolation="host")).detail
+
+
+# --- Sharing an app with named people ---
+
+BLOCK = {"team_domain": TEAM, "lodge_aud": LODGE_AUD, "owner_email": "alice@example.com", "apps_aud": APPS_AUD}
+
+
+@pytest.fixture
+def lodge(tmp_path, monkeypatch, cloudflare):
+    """A lodge with two apps, access in force, and its own Cloudflare domain."""
+    import apps
+    import server.app as server_app
+
+    monkeypatch.setattr(server_app, "WOLTS_DIR", tmp_path)
+    monkeypatch.setattr(apps, "WOLTS_DIR", tmp_path)
+    monkeypatch.setattr(apps, "APPS_DIR", tmp_path / "apps")
+    monkeypatch.setattr(server_app.tunnel_mgr, "get_tunnel_domain", lambda: "example.org")
+    for name in ("notes", "maps"):
+        (tmp_path / "apps" / name).mkdir(parents=True)
+        (tmp_path / "apps" / name / "woltspace.json").write_text(json.dumps(
+            {"name": name, "keeper": "wolt-a", "port": 4010}))
+    _env(tmp_path)
+    access_settings.config_path(tmp_path).write_text(json.dumps({"access": BLOCK}))
+    return tmp_path
+
+
+def _put(name="notes", **body):
+    from starlette.testclient import TestClient
+
+    import server.app as server_app
+
+    answer = TestClient(server_app.app, base_url="http://localhost:7777").put(f"/apps/{name}/shares", json=body)
+    assert TOKEN not in answer.text
+    return answer.status_code, answer.json()
+
+
+def _lists(wolts_dir):
+    from server import app_sharing
+
+    try:
+        return json.loads(app_sharing.path(wolts_dir).read_text())["apps"]
+    except FileNotFoundError:
+        return {}
+
+
+def test_sharing_keeps_one_policy_with_the_guests_of_every_app(lodge, cloudflare):
+    by_hand = [*cloudflare.policies["W"], {"id": "p3", "name": "allow-dana", "decision": "allow",
+                                           "include": [{"email": {"email": "dana@example.org"}}]}]
+    cloudflare.policies["W"] = list(by_hand)
+    assert _put(add=" Sam@Example.com ") == (200, {
+        "ok": True, "app": "notes", "shares": ["sam@example.com"], "guests": 1,
+        "url": "https://notes.example.org", "warning": ""})
+    assert _put(add="@partner.org")[0] == 200 and _put("maps", add="sam@example.com")[0] == 200
+    assert _put("maps", add="dana@example.org")[0] == 200
+    assert cloudflare.guests() == ["@partner.org", "dana@example.org", "sam@example.com"]
+    before = len(cloudflare.writes)
+    assert _put("maps", remove="sam@example.com")[1]["shares"] == ["dana@example.org"]
+    assert "sam@example.com" in cloudflare.guests() and len(cloudflare.writes) == before  # notes still has them
+    assert _put(shares=["@partner.org", "eve@example.com"])[1]["guests"] == 2  # a whole list: one on, one off
+    assert cloudflare.guests() == ["@partner.org", "dana@example.org", "eve@example.com"]
+    for name, entry in (("notes", "@partner.org"), ("notes", "eve@example.com"), ("maps", "dana@example.org")):
+        assert _put(name, remove=entry)[1]["warning"] == ""
+    assert cloudflare.guests() is None and _lists(lodge) == {}
+    assert cloudflare.policies["W"] == by_hand and all(path.startswith("/apps/W/") for _, path in cloudflare.writes)
+
+
+@pytest.mark.parametrize("config", [
+    {}, {"access": {**BLOCK, "apps_aud": ""}}, {"access": {"lodge_aud": ""}},
+    {"access_pending": {**BLOCK, "expires_at": 9999999999}}, "pending",
+])
+def test_no_guest_reaches_cloudflare_before_the_owners_sign_in_is_confirmed(lodge, cloudflare, config):
+    """Without `access` in force the lodge lets in whoever Cloudflare lets through: a guest would get the Lodge."""
+    if config == "pending":
+        config = {"access_pending": {**BLOCK, "expires_at": int(access_settings.time.time()) + 300}}
+    access_settings.config_path(lodge).write_text(json.dumps(config))
+    for body in ({"add": "sam@example.com"}, {"shares": ["sam@example.com"]}, {"sync": True}):
+        status, said = _put(**body)
+        assert status == 409 and "woltspace access setup" in said["error"]
+    assert cloudflare.calls == [] and _lists(lodge) == {}
+    _put(add="sam@example.com", lodge_only=True)
+    warning = _put(remove="sam@example.com")[1]["warning"]
+    assert "woltspace access setup" in warning and "inviting" not in warning
+
+
+def test_another_lodges_login_is_left_alone(lodge, cloudflare):
+    cloudflare.apps[2]["aud"] = "another-lodge-aud-01"
+    assert _put(add="sam@example.com")[0] == 409
+    assert cloudflare.writes == [] and _lists(lodge) == {}
+
+
+@pytest.mark.parametrize("refuse,status,says", [
+    ({"POST .*": (403, 10000, "Authentication error")}, 409, 'Access: Apps and Policies: Edit"'),
+    ({"GET .*/policies": (403, 10000, "Authentication error")}, 409, 'Access: Apps and Policies: Read"'),
+    ({"POST .*": (500, 7, "oops")}, 502, "7 oops"),
+    ({"POST .*": httpx.ReadTimeout("slow")}, 502, "could not be reached"),
+    ("no token", 409, "CLOUDFLARE_API_TOKEN not set"),
+])
+def test_a_share_cloudflare_refuses_writes_nothing_and_a_revoke_still_closes(lodge, cloudflare, refuse, status, says):
+    assert _put(add="dana@example.org", lodge_only=True)[0] == 200 and cloudflare.calls == []
+    if refuse == "no token":
+        _env(lodge, CLOUDFLARE_API_TOKEN="")
+    else:
+        cloudflare.refuse = refuse
+    got, said = _put(add="sam@example.com")
+    assert got == status and said["error"].startswith("Nothing was shared") and says in said["error"]
+    assert _lists(lodge) == {"notes": ["dana@example.org"]}
+    assert _put("maps", add="old@example.com", lodge_only=True)[0] == 200
+    got, said = _put("maps", shares=["sam@example.com"])  # one off, one on
+    assert got == status and said["error"].startswith("old@example.com taken off, but nobody was added: ")
+    assert says in said["error"] and _lists(lodge) == {"notes": ["dana@example.org"]}
+    cloudflare.refuse = refuse if isinstance(refuse, str) else {"GET .*": next(iter(refuse.values()))}
+    got, said = _put(remove="Dana@example.org")
+    assert got == 200 and said["shares"] == [] and "left at Cloudflare" in said["warning"]
+    assert _lists(lodge) == {}
+
+
+@pytest.mark.parametrize("broken", ["{not json", '{"apps": null}', '{"apps": {"maps": "x"}}', '{"apps": {"maps": [5]}}',
+                                    "restored"])
+def test_a_list_that_cannot_be_read_is_not_an_empty_one(lodge, cloudflare, broken):
+    from server import app_sharing
+
+    assert _put("maps", add="dana@example.org")[0] == 200
+    cloudflare.calls.clear()
+    if broken == "restored":
+        (lodge / ".space" / "platform" / "restored.json").write_text("{}")
+    else:
+        app_sharing.path(lodge).write_text(broken)
+    kept = app_sharing.path(lodge).read_text()
+    for body in ({"add": "sam@example.com"}, {"sync": True}):
+        assert _put(**body)[0] == 422
+    assert app_sharing.path(lodge).read_text() == kept
+    _put(remove="sam@example.com")
+    assert cloudflare.writes == [] and cloudflare.guests() == ["dana@example.org"]
+
+
+def test_a_changed_or_doubled_guest_policy_is_put_right_and_drift_is_named(lodge, cloudflare):
+    assert _put(add="sam@example.com")[0] == 200
+    ours = cloudflare.policies["W"][-1]
+    ours.update(include=[{"everyone": {}}], precedence=4)
+    cloudflare.policies["W"].append({**ours, "id": "twin"})
+    assert _put(sync=True)[0] == 200
+    assert cloudflare.guests() == ["sam@example.com"] and cloudflare.policies["W"][-1]["precedence"] == 4
+    drift = cloudflare_access.not_let_in
+    guests = ["sam@example.com", "alice.b@example.com", "eve@example.net", "@partner.org"]
+    assert drift(cloudflare.policies["W"], guests) == ["eve@example.net", "@partner.org"]
+    assert drift([{"decision": "deny", "include": [{"everyone": {}}]}], ["eve@example.net"]) == ["eve@example.net"]
+    assert drift([{"decision": "allow", "include": [{"email_domain": {"domain": "example.net"}}]}], guests[2:3]) == []
+    assert drift([{"decision": "allow", "include": [{"everyone": {}}]}], guests) == []
+
+
+def test_requests_that_make_no_sense_are_refused_before_cloudflare(lodge, cloudflare):
+    (lodge / "apps" / "maps" / "woltspace.json").write_text(json.dumps(
+        {"name": "maps", "keeper": "wolt-a", "port": 4010, "cloudflare": False}))
+    for body, status in (({}, 422), ({"add": "a@example.com", "remove": "b@example.com"}, 422), ({"add": ["x"]}, 422),
+                         ({"sync": False}, 422), ({"add": "sam"}, 422), ({"shares": "x"}, 422)):
+        assert _put(**body)[0] == status
+    assert _put("missing", add="sam@example.com")[0] == 404
+    status, said = _put("maps", add="sam@example.com")
+    assert status == 409 and "This computer only" in said["error"]
+    assert cloudflare.calls == [] and _lists(lodge) == {}
+
+
+def test_the_command_prints_the_link_and_fails_when_half_is_left(lodge, cloudflare, monkeypatch, capsys):
+    from starlette.testclient import TestClient
+    from test_app_email_sharing import _ctl
+
+    import server.app as server_app
+
+    ctl = _ctl(TestClient(server_app.app, base_url="http://localhost:7777"), monkeypatch)
+    ctl(["app", "share", "notes", "--to", "Sam@example.com"])
+    assert "Send this link: https://notes.example.org" in capsys.readouterr().out
+    assert cloudflare.guests() == ["sam@example.com"]
+    cloudflare.policies["W"].pop()
+    ctl(["app", "share", "notes", "--sync"])
+    assert cloudflare.guests() == ["sam@example.com"]
+    ctl(["app", "share", "maps", "--to", "dana@example.org", "--lodge-only"])
+    assert "by hand" in capsys.readouterr().out and cloudflare.guests() == ["sam@example.com"]
+    cloudflare.refuse = {"(PUT|DELETE) .*": (500, 7, "oops")}
+    with pytest.raises(SystemExit) as failed:
+        ctl(["app", "share", "notes", "--revoke", "sam@example.com"])
+    assert failed.value.code == 1 and "left at Cloudflare" in capsys.readouterr().err
+    assert _lists(lodge) == {"maps": ["dana@example.org"]}
+
+
+def test_two_shares_at_once_both_count(lodge, cloudflare, monkeypatch):
+    """Each tells Cloudflare the whole list, so the second must see what the first wrote."""
+    from threading import Barrier, BrokenBarrierError, Thread
+
+    from server import app_sharing
+
+    both, real = Barrier(2), cloudflare_access.CloudflareAccess.sync_guests
+
+    def slow(self, *args):  # without a lock both get here before either has written its list
+        try:
+            both.wait(timeout=0.5)
+        except BrokenBarrierError:
+            pass
+        real(self, *args)
+
+    monkeypatch.setattr(cloudflare_access.CloudflareAccess, "sync_guests", slow)
+    threads = [Thread(target=app_sharing.change, args=(lodge, app), kwargs={
+        "add": {f"{app}@example.com"}, "remove": set(), "lodge_only": False}) for app in ("notes", "maps")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert cloudflare.guests() == ["maps@example.com", "notes@example.com"]

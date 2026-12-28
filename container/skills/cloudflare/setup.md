@@ -199,7 +199,7 @@ woltspace access setup --now
 woltspace access show   # the block as saved; on the host, `woltspace doctor` also reports remote-access
 ```
 
-From then on a remote request without the owner's Access token gets 403 (websockets close 1008); `localhost` keeps working. `woltspace access clear` undoes it.
+From then on a remote request without the owner's Access token gets 403 (websockets close 1008); `localhost` keeps working. `woltspace access clear` undoes it; it refuses while an app has guests, because without the setting they could reach the whole Lodge.
 
 **On a lodge that is already open**, run `woltspace access setup` without `--now`. The setting is then on trial for 10 minutes beside the old one: the human opens the Lodge and signs in, and that sign-in puts it in force. Until then nothing changes, so a wrong value locks nobody out. If the login lets in several emails or a whole domain, the command changes nothing and asks for `--owner-email`: ask the human which email they sign in with. `woltspace access set` takes the values by hand.
 
@@ -273,12 +273,14 @@ curl -s -X POST \
 
 The auth cookie is scoped to `.{domain}`, so logging in once (at the lodge or any app) covers all subdomains. After this, any app with `"public": true` in `woltspace.json` is automatically accessible at `{app-name}.{domain}`.
 
-To share one private app with a person or a whole domain (no `"public": true`), let the lodge check the apps login too, then name the guests. The guest also needs to be allowed by the wildcard policy above (add their email or domain to it):
+To share one private app with a person or a whole domain (no `"public": true`), let the lodge check the apps login too, then name the guests:
 
 ```bash
 woltspace access setup --now   # again: now it finds the apps login too. Is the Lodge already open? Leave --now out.
 woltspace app share <app> --to friend@example.com   # or --to @example.org, --revoke <entry>, --list
 ```
+
+`app share` lets the guest in at Cloudflare as well, then prints the link to send. It keeps one policy of its own on the apps login, `woltspace-guests`, with the guests of all apps, and touches no other. It needs the access setting in force and a token with **Access: Apps and Policies: Edit**; without them it shares nothing and says what is missing. `--revoke` closes the lodge first, so the guest is out even if Cloudflare fails. An owner who keeps Cloudflare's rules by hand adds `--lodge-only`.
 
 The app receives the verified login as an `X-Woltspace-Verified-Email` header only when the lodge let the request in by its Access token (not for public apps, local hosts, or the owner's cookie handoff); a header of that name sent by the browser is always removed.
 

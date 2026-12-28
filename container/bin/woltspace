@@ -190,16 +190,18 @@ def cmd_app_access(args):
             print("name the app to change", file=sys.stderr)
             raise SystemExit(2)
         apps = _app_api("GET", "/apps")
+        dns = app_access.check_dns([app_access.dns_host(a) for a in apps])
         if args.json:
             print(json.dumps({"apps": [{"name": a["name"], "who": app_access.who(a), "guests": a["shares"],
-                                        "blockers": _named(app_access.app_blockers(a))} for a in apps],
+                                        "blockers": _named(app_access.app_blockers(
+                                            a, dns_ok=dns.get(app_access.dns_host(a))))} for a in apps],
                               "blockers": _named(app_access.lodge_blockers(lodge)),
                               "new_app": app_access.new_app(lodge)}, indent=2))
             return
         for a in apps:
             guests = f" ({', '.join(a['shares'])})" if a["shares"] and "Invited" in app_access.who(a) else ""
             print(f"{a['name']}: {app_access.who(a)}{guests}")
-            _print_blockers(app_access.app_blockers(a), "  ")
+            _print_blockers(app_access.app_blockers(a, dns_ok=dns.get(app_access.dns_host(a))), "  ")
         print("no apps yet." if not apps else "")
         _print_blockers(app_access.lodge_blockers(lodge))
         print(f"A new app: {app_access.new_app(lodge)}")
@@ -213,10 +215,12 @@ def cmd_app_access(args):
     app = _app_api("GET", path)
     asks = bool(app["tunnel_domain"]) and app["cloudflare"] is not False
     cloudflare = _app_api("GET", f"{path}/shares?cloudflare=1", timeout=90)["cloudflare"] if asks else None
-    blockers = app_access.app_blockers(app, cloudflare)
+    host = app_access.dns_host(app)
+    dns_ok = app_access.check_dns([host]).get(host) if host else None
+    blockers = app_access.app_blockers(app, cloudflare, dns_ok=dns_ok)
     if app["cloudflare"] is not False and not app["sharing"]:
         blockers += app_access.lodge_blockers(app)
-    links = app_access.links(app, lodge, urlsplit(API).port or 80)
+    links = app_access.links(app, lodge, urlsplit(API).port or 80, dns_ok=dns_ok)
     if args.json:
         print(json.dumps({"name": app["name"], "who": app_access.who(app), "guests": app["shares"], "links": links,
                           "blockers": _named(blockers), "cloudflare": cloudflare}, indent=2))

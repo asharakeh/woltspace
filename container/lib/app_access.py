@@ -3,7 +3,63 @@
 
 from __future__ import annotations
 
+import socket
+import threading
+import time
+
 SETUP = "woltspace access setup"
+DNS_TIMEOUT = 1.5  # one overall limit across all lookups so a slow resolver never stalls the CLI
+
+
+def dns_host(app: dict) -> str | None:
+    """The named-tunnel hostname to check in DNS, or None when Cloudflare is off or there is no named tunnel."""
+    if app["cloudflare"] is False or not app["cloudflare_on"] or not app["tunnel_domain"]:
+        return None
+    return f"{app['name']}.{app['tunnel_domain']}"
+
+
+def _lookup_host(host: str) -> bool | None:
+    """False only when DNS says the name does not exist (EAI_NONAME); True if it resolves; None otherwise."""
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except socket.gaierror as exc:
+        return False if exc.errno == socket.EAI_NONAME else None
+    except OSError:
+        return None
+
+
+def check_dns(hosts: list[str | None], *, timeout: float | None = None) -> dict[str, bool | None]:
+    """Check hostnames in parallel under one overall time limit; slow or failed lookups return None."""
+    unique = list(dict.fromkeys(h for h in hosts if h))
+    if not unique:
+        return {}
+    budget = DNS_TIMEOUT if timeout is None else timeout
+    results: dict[str, bool | None] = {}
+    lock, done, sem = threading.Lock(), threading.Event(), threading.Semaphore(8)
+    remaining = len(unique)
+    deadline = time.monotonic() + budget
+
+    def worker(host: str) -> None:
+        nonlocal remaining
+        res: bool | None = None
+        if sem.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            try:
+                if time.monotonic() < deadline:
+                    res = _lookup_host(host)
+            finally:
+                sem.release()
+        with lock:
+            results[host] = res
+            remaining -= 1
+            if remaining == 0:
+                done.set()
+
+    for host in unique:
+        threading.Thread(target=worker, args=(host,), daemon=True).start()
+    done.wait(budget)
+    with lock:
+        return {h: results.get(h) for h in unique}
 
 
 def who(app: dict) -> str:
@@ -37,7 +93,7 @@ def lodge_blockers(lodge: dict) -> list[tuple[str, str]]:
     return []
 
 
-def app_blockers(app: dict, cloudflare: dict | None = None) -> list[tuple[str, str]]:
+def app_blockers(app: dict, cloudflare: dict | None = None, *, dns_ok: bool | None = None) -> list[tuple[str, str]]:
     """The same for one app. `cloudflare` is what Cloudflare itself says, when it was asked."""
     name, found = app["name"], []
     if not app["running"]:
@@ -46,6 +102,9 @@ def app_blockers(app: dict, cloudflare: dict | None = None) -> list[tuple[str, s
         found.append(("the app is off at Cloudflare, by its own switch", f"woltspace app access {name} --cloudflare"))
     elif app["tunnel_domain"] and not app["cloudflare_on"]:
         found.append(("this lodge is a restored copy, which shares no app", "make it the machine's lodge first"))
+    host = dns_host(app)
+    if host and dns_ok is False:
+        found.append((f"no web address yet ({host} is not in DNS)", "the cloudflare skill, setup, step 6"))
     if app["public"] and not app["sharing_enabled"]:
         found.append(("the app is marked public, but public links are off in this lodge",
                       "ask the owner first; then WOLTSPACE_SHARING_ENABLED=true in the lodge's .env and a restart"))
@@ -73,15 +132,16 @@ def app_blockers(app: dict, cloudflare: dict | None = None) -> list[tuple[str, s
     return found
 
 
-def links(app: dict, lodge: dict, port: int) -> list[str]:
+def links(app: dict, lodge: dict, port: int, *, dns_ok: bool | None = None) -> list[str]:
     """The addresses that work for whoever may open the app, best first."""
     name, found = app["name"], []
-    if app["sharing"]:
-        found.append(app["tunnel_url"])
-    elif app["cloudflare_on"] and app["access_ready"]:
-        found.append(app["app_url"])
-    elif app["cloudflare_on"] and app["access_status"] != "invalid":
-        found.append(f"{lodge['url'].rstrip('/')}/app/{name}/ (the owner, signed in to the Lodge)")
+    if not (dns_host(app) and dns_ok is False):
+        if app["sharing"]:
+            found.append(app["tunnel_url"])
+        elif app["cloudflare_on"] and app["access_ready"]:
+            found.append(app["app_url"])
+        elif app["cloudflare_on"] and app["access_status"] != "invalid":
+            found.append(f"{lodge['url'].rstrip('/')}/app/{name}/ (the owner, signed in to the Lodge)")
     if app["tailnet_on"]:
         found += [f"https://{host}:{app['configured_port']}/ (Tailscale, once `tailscale serve` has that port)"
                   for host in lodge["private_names"]]

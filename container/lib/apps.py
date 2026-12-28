@@ -806,11 +806,14 @@ def unshare_app(name: str) -> bool:
     """Stop the cloudflared tunnel for an app.
 
     Sets public=false in woltspace.json.
-    Returns True if a tunnel was running and stopped.
+    Returns True if a tunnel was running and stopped, or the app was still marked public.
     """
+    was_public = bool((app := get_app(name)) and app.public)
     state = _read_state(name)
     if not state:
-        return False
+        if was_public:  # it would be shared again at its next start
+            _set_public(name, False)
+        return was_public
 
     tunnel_pid = state.get("tunnel_pid")
     had_tunnel_url = bool(state.get("tunnel_url"))
@@ -823,7 +826,7 @@ def unshare_app(name: str) -> bool:
     # Persist public=false in woltspace.json
     _set_public(name, False)
 
-    return bool(stopped or tunnel_pid is not None or had_tunnel_url)
+    return bool(stopped or tunnel_pid is not None or had_tunnel_url or was_public)
 
 
 def unshare_all_apps() -> list[str]:

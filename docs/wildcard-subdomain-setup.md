@@ -62,7 +62,7 @@ curl -X PUT \
 
 ### 3. Cloudflare Access policy (recommended)
 
-Without this step, any app subdomain is publicly accessible to anyone who knows the URL. Add an Access application to require authentication:
+Without this step nobody can be invited to an app by email, and a public link is open to anyone who knows the URL. With it, visitors of a public link have to sign in too. Add an Access application:
 
 ```bash
 # Create Access application
@@ -95,6 +95,8 @@ curl -X POST \
 ```
 
 The auth cookie is scoped to `.yourdomain.com`, so logging in once (at the lodge or any app) grants access to all subdomains for the session duration.
+
+Then run `woltspace access setup`, so that the lodge checks this login itself. Who can open an app, and what each choice needs: [the apps skill](../container/skills/apps/SKILL.md#who-can-open-an-app).
 
 ## How it works
 
@@ -129,7 +131,7 @@ curl -sL https://corework.yourdomain.com/ | grep -i "cloudflare"
 
 ## Troubleshooting
 
-- **App not found (503):** The app isn't running. Start it via the lodge or API.
+- **"Open this app from your Lodge" (403):** the app is private, stopped or missing. `woltspace app access <app>` says which, and the fix.
 - **DNS not resolving:** Wildcard CNAME may need a few minutes to propagate. Check with `dig *.yourdomain.com @1.1.1.1`.
 - **No Access challenge:** The Access application may not be created, or the domain pattern doesn't match. Check Access apps in the Cloudflare Zero Trust dashboard.
 - **Tunnel not routing:** Verify the wildcard ingress rule exists. The tunnel config is a full replacement — make sure you included ALL rules when updating.

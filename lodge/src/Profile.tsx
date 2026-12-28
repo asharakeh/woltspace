@@ -747,7 +747,7 @@ function WoltAbout({ w, onWolves }: { w: Wolt; onWolves?: (wolt: string) => void
                   {a.name}
                 </>
               }
-              aside={`${a.running ? "up" : "down"} · ${appReachLabel(a, true)}`}
+              aside={`${a.running ? "up" : "down"} · ${appReachLabel(a)}`}
               onClick={canOpenApp(a) ? () => window.open(appLink(a), "_blank", "noopener") : undefined}
             />
           ))}

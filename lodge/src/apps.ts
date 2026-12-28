@@ -1,7 +1,7 @@
 // The lodge's apps as the page knows them: what /api/apps says of one, and when it can be opened from here.
 export type AccessStatus = "ok" | "pending" | "expired" | "unset" | "invalid";
 export type ExposureOn = "tailnet_on" | "cloudflare_on" | "share";
-export type ConfirmAction = ExposureOn | "just_me_on" | "clear_shares";
+export type ConfirmAction = ExposureOn | "private_on" | "clear_shares";
 export type AppChange =
   | "start"
   | "stop"
@@ -16,46 +16,60 @@ export type AppChange =
   | "clear_shares"
   | ExposureOn;
 
+export type TagTone = "ok" | "warn" | "public" | "local" | "off";
+export type CardTag = { text: string; tone: Exclude<TagTone, "off"> };
+export type AccessIssue = { label: string; cardTag: string; fix: string };
+
+export const TAG_STYLE: Record<TagTone, string> = {
+  ok: "border-working bg-panel text-working-ink",
+  warn: "border-dashed border-waiting bg-waiting-line text-ink",
+  public: "border-acc bg-acc text-white",
+  local: "border-line-deep bg-highlight text-ink",
+  off: "border-line bg-surface text-dim hover:border-line-deep hover:text-ink",
+};
+export const TAG_BTN_CLS =
+  "inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border font-mono text-small font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50";
+export const TAG_CHIP_CLS =
+  "inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-mono text-tag font-semibold whitespace-nowrap";
+export const FIX_BOX_CLS =
+  "mt-1.5 mb-2 rounded-field border border-dashed border-waiting bg-waiting-line px-2.5 py-2 text-small text-ink leading-snug";
+
 export const APP_DOING: Record<AppChange, string> = {
   start: "Starting…",
   stop: "Stopping…",
   restart: "Restarting…",
-  share: "Getting a public link…",
-  unshare: "Taking the link back…",
-  local: "Locking to this computer…",
+  share: "Opening public access…",
+  unshare: "Ending public access…",
+  local: "Switching to Local only…",
   tailnet_on: "Turning on Tailscale…",
   tailnet_off: "Turning off Tailscale…",
-  cloudflare_on: "Turning on phone and internet access…",
-  cloudflare_off: "Turning off outside access…",
+  cloudflare_on: "Turning on Cloudflare…",
+  cloudflare_off: "Turning off Cloudflare…",
   invite: "Inviting…",
   revoke: "Removing guest…",
-  sync_shares: "Syncing invites…",
-  clear_shares: "Removing invited people…",
+  sync_shares: "Syncing guests…",
+  clear_shares: "Clearing guests…",
 };
 
 export const EXPOSURE_LABEL: Record<ConfirmAction, string> = {
   tailnet_on: "Tailscale",
-  cloudflare_on: "Invited people",
-  just_me_on: "Just me",
-  share: "Public link",
-  clear_shares: "Just me",
+  cloudflare_on: "Cloudflare",
+  private_on: "Private",
+  share: "Public",
+  clear_shares: "Private",
 };
 
 export const CONFIRM_BUTTON: Record<ConfirmAction, string> = {
   tailnet_on: "Turn on",
   cloudflare_on: "Turn on",
-  just_me_on: "Turn on",
-  share: "Share link",
+  private_on: "Turn on",
+  share: "Make public",
   clear_shares: "Remove guests",
 };
 
-export const SHARING_OFF_NOTE = "Public links are switched off on this lodge. Ask a wolt: turn on public app links.";
+export const SHARING_OFF_NOTE = "Public access is switched off on this lodge. Ask a wolt: turn on public app links.";
 
-export const NO_TUNNEL_NOTE =
-  "Phone and internet access isn't set up yet. Ask a wolt: set up phone access for my lodge.";
-
-export const SETUP_FIRST_NOTE =
-  "Finish sign-in setup once before inviting people. Ask a wolt: finish my app sign-in setup.";
+export const NO_TUNNEL_NOTE = "Cloudflare access isn't set up yet. Ask a wolt: set up phone access for my lodge.";
 
 export type LodgeApp = {
   name: string;
@@ -76,6 +90,7 @@ export type LodgeApp = {
   app_url?: string;
   access_status?: AccessStatus;
   access_ready?: boolean;
+  dns_ok?: boolean | null;
   sharing_enabled?: boolean;
 };
 
@@ -95,7 +110,7 @@ export const guestNames = (a: LodgeApp): string => {
   const shares = a.shares || [];
   if (shares.length > 0) return shares.join(", ");
   const count = a.guests ?? 0;
-  return `${count} invited ${count === 1 ? "person" : "people"}`;
+  return `${count} saved ${count === 1 ? "guest" : "guests"}`;
 };
 
 export const confirmParagraphs = (app: LodgeApp, what: ConfirmAction): { main: string; extra?: string } => {
@@ -110,7 +125,7 @@ export const confirmParagraphs = (app: LodgeApp, what: ConfirmAction): { main: s
       extra: `Apps on the same Tailscale name share cookies, and host ${cmd} must forward ${app.port ? "to the lodge" : "its port to the lodge"}.`,
     };
   }
-  if (what === "just_me_on") {
+  if (what === "private_on") {
     return {
       main: `${app.name} becomes reachable at its Cloudflare address for whoever can open this Lodge.`,
       extra: guests > 0 ? `This also removes ${names} so only you can open it.` : undefined,
@@ -129,40 +144,90 @@ export const confirmParagraphs = (app: LodgeApp, what: ConfirmAction): { main: s
       main: `Remove ${names} so only you can open ${app.name}?`,
     };
   }
+  const cf = Boolean(app.cloudflare || app.shared);
+  const who = shares.length ? ` (${names})` : "";
+  const guestNote =
+    !cf && guests > 0
+      ? `Turning Cloudflare back on also lets ${guests} saved guest${guests === 1 ? "" : "s"}${who} back in, even after public access ends.`
+      : "";
+  const domainNote = app.tunnel_domain
+    ? `If your domain asks everyone to sign in at Cloudflare, visitors will still see that sign-in.`
+    : "";
   return {
     main: `Anyone on the internet with the link will be able to open ${app.name} without signing in.`,
-    extra: app.tunnel_domain
-      ? `If your domain asks everyone to sign in at Cloudflare, visitors will still see that sign-in.`
-      : undefined,
+    extra: [guestNote, domainNote].filter(Boolean).join(" ") || undefined,
   };
 };
 
-// One five-term vocabulary everywhere: Just me, Invited people, Public link, This computer only, Tailscale.
-export const appReachLabel = (a: LodgeApp, short = false): string => {
-  const cf = Boolean(a.cloudflare || a.shared);
-  const guests = a.shares?.length ?? a.guests ?? 0;
-  const tsLabel = !short && a.port ? `Tailscale :${a.port}` : "Tailscale";
-  if (a.shared) return a.tailnet ? "Public link · Tailscale" : "Public link";
-  if (cf && guests > 0) {
-    const inv = short ? "Invited people" : `Invited people · ${guests}`;
-    return a.tailnet ? `${inv} · Tailscale` : inv;
-  }
-  if (cf) return a.tailnet ? "Just me · Tailscale" : "Just me";
-  if (a.tailnet) return tsLabel;
-  return "This computer only";
+const signInIssue = (status: AccessStatus | undefined, ready: boolean | undefined): AccessIssue | null => {
+  const st = status || "unset";
+  if (st === "invalid")
+    return {
+      label: "Sign-in damaged",
+      cardTag: "Sign-in damaged",
+      fix: "Your sign-in setting is damaged; on this computer, ask a wolt to repair it.",
+    };
+  if (st === "pending")
+    return {
+      label: "Confirm sign-in",
+      cardTag: "Cloudflare · 1 step",
+      fix: "Open your Lodge at its Cloudflare address and sign in within 10 minutes to confirm it's you.",
+    };
+  if (st === "expired")
+    return {
+      label: "1 step left",
+      cardTag: "Cloudflare · 1 step",
+      fix: "Sign-in wasn't confirmed in time — ask a wolt: finish my app sign-in setup.",
+    };
+  if (st === "unset" || !ready)
+    return {
+      label: "1 step left",
+      cardTag: "Cloudflare · 1 step",
+      fix: "To open apps from bookmarks or share them, ask a wolt: finish my app sign-in setup.",
+    };
+  return null;
 };
 
-// Plain-language notice for a lodge on Cloudflare whose sign-in check is unset, pending, expired or damaged.
-export const accessBannerText = (list: LodgeApp[]): string => {
-  const named = list.find((a) => Boolean(a.tunnel_domain));
-  if (!named) return "";
-  const status = named.access_status || "unset";
-  if (status === "invalid")
-    return "Your sign-in setting is damaged, so nobody can open the Lodge from outside. On this computer, ask a wolt to repair it.";
-  if (status === "pending")
-    return "Confirm it's you: open your Lodge at its Cloudflare address and sign in, within 10 minutes.";
-  if (status === "expired") return "The sign-in wasn't confirmed in time. Ask a wolt: finish my app sign-in setup.";
-  if (status === "unset" || !named.access_ready)
-    return "One step left: confirm it's you. Then your apps open from bookmarks and you can invite people. Ask a wolt: finish my app sign-in setup.";
-  return "";
+// Per-app readiness check when Cloudflare is switched on: missing DNS address or unfinished sign-in setup.
+export const appAccessIssue = (a: LodgeApp): AccessIssue | null => {
+  if (!a.tunnel_domain || !(a.cloudflare || a.shared)) return null;
+  if (a.access_status === "invalid") return signInIssue(a.access_status, a.access_ready);
+  if (a.dns_ok === false)
+    return {
+      label: "No address yet",
+      cardTag: "No address yet",
+      fix: "This app has no Cloudflare web address yet — ask a wolt to set up app web addresses.",
+    };
+  return signInIssue(a.access_status, a.access_ready);
 };
+
+// Lodge-wide sign-in readiness issue for the Apps list header (one tappable tag, one plain sentence on tap).
+export const lodgeAccessIssue = (list: LodgeApp[]): AccessIssue | null => {
+  const named = list.find((a) => Boolean(a.tunnel_domain) && Boolean(a.cloudflare || a.shared));
+  if (!named) return null;
+  return signInIssue(named.access_status, named.access_ready);
+};
+
+// Read-only tags for an app card: Private / Shared · N / Public + Cloudflare (or readiness) + Tailscale, or Local only.
+export const appCardTags = (a: LodgeApp): CardTag[] => {
+  const cf = Boolean(a.cloudflare || a.shared);
+  const ts = Boolean(a.tailnet);
+  if (!cf && !ts) return [{ text: "Local only", tone: "local" }];
+  const guests = a.shares?.length ?? a.guests ?? 0;
+  const out: CardTag[] = [];
+  if (cf) {
+    if (a.shared) out.push({ text: "Public", tone: "public" });
+    else if (guests > 0) out.push({ text: `Shared · ${guests}`, tone: "ok" });
+    else out.push({ text: "Private", tone: "ok" });
+    const issue = appAccessIssue(a);
+    out.push(issue ? { text: issue.cardTag, tone: "warn" } : { text: "Cloudflare", tone: "ok" });
+  }
+  if (ts) out.push({ text: "Tailscale", tone: "ok" });
+  return out;
+};
+
+// Short tag summary for compact text rows (Profile.tsx).
+export const appReachLabel = (a: LodgeApp): string =>
+  appCardTags(a)
+    .map((t) => t.text)
+    .join(" · ");

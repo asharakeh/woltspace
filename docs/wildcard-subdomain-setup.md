@@ -15,54 +15,11 @@ Apps can be served at `{app-name}.{your-domain}` (e.g. `corework.woltspace.com`)
 
 ## Setup steps
 
-### 1. Wildcard DNS record
+> **One lodge per domain for `*`:** a `*` wildcard DNS record can point to only one tunnel, so it can serve only one lodge per domain. A second lodge on the same domain needs individual per-app DNS + tunnel ingress rules instead of `*` (or its own domain), and should **reuse the existing `*.yourdomain.com` Access login** — creating a second `*.yourdomain.com` Access application causes sharing to refuse.
 
-Add a `*.yourdomain.com` CNAME pointing to your tunnel:
+### 1. Cloudflare Access policy (do this first)
 
-```bash
-curl -X POST \
-  "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/dns_records" \
-  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
-  -H "Content-Type: application/json" \
-  --data '{
-    "type": "CNAME",
-    "name": "*",
-    "content": "YOUR_TUNNEL_ID.cfargotunnel.com",
-    "proxied": true
-  }'
-```
-
-Replace `YOUR_TUNNEL_ID` with your tunnel UUID. Find it with:
-```bash
-curl "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/cfd_tunnel?is_deleted=false" \
-  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") | python3 -m json.tool
-```
-
-### 2. Tunnel ingress rule
-
-Add a wildcard ingress rule that routes `*.yourdomain.com` to the FastAPI server. This must include all existing rules (the API replaces the entire config):
-
-```bash
-curl -X PUT \
-  "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/cfd_tunnel/${TUNNEL_ID}/configurations" \
-  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
-  -H "Content-Type: application/json" \
-  --data '{
-    "config": {
-      "ingress": [
-        {"hostname": "your-lodge.yourdomain.com", "service": "http://localhost:7777"},
-        {"hostname": "*.yourdomain.com", "service": "http://localhost:7777"},
-        {"service": "http_status:404"}
-      ]
-    }
-  }'
-```
-
-**Important:** The wildcard rule must come AFTER any specific hostname rules (like the lodge or apps with dedicated ports like `deck`). Cloudflare matches rules top-to-bottom, first match wins. The catch-all `http_status:404` must always be last.
-
-### 3. Cloudflare Access policy (recommended)
-
-Without this step nobody can be invited to an app by email, and a public link is open to anyone who knows the URL. With it, visitors of a public link have to sign in too. Add an Access application:
+Create the Access application and policy **before** opening any route. Without this step nobody can be invited to an app by email, and a public link is open to anyone who knows the URL as soon as DNS and ingress are live. With it, visitors of a public link have to sign in too:
 
 ```bash
 # Create Access application
@@ -96,7 +53,62 @@ curl -X POST \
 
 The auth cookie is scoped to `.yourdomain.com`, so logging in once (at the lodge or any app) grants access to all subdomains for the session duration.
 
-Then run `woltspace access setup`, so that the lodge checks this login itself. Who can open an app, and what each choice needs: [the apps skill](../container/skills/apps/SKILL.md#who-can-open-an-app).
+### 2. Tunnel ingress rule
+
+Add a wildcard ingress rule that routes `*.yourdomain.com` to the FastAPI server. This must include all existing rules (the API replaces the entire config):
+
+```bash
+curl -X PUT \
+  "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/cfd_tunnel/${TUNNEL_ID}/configurations" \
+  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
+  -H "Content-Type: application/json" \
+  --data '{
+    "config": {
+      "ingress": [
+        {"hostname": "your-lodge.yourdomain.com", "service": "http://localhost:7777"},
+        {"hostname": "*.yourdomain.com", "service": "http://localhost:7777"},
+        {"service": "http_status:404"}
+      ]
+    }
+  }'
+```
+
+**Important:** The wildcard rule must come AFTER any specific hostname rules (like the lodge or apps with dedicated ports like `deck`). Cloudflare matches rules top-to-bottom, first match wins. The catch-all `http_status:404` must always be last.
+
+Find your `TUNNEL_ID` with:
+```bash
+curl "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/cfd_tunnel?is_deleted=false" \
+  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") | python3 -m json.tool
+```
+
+### 3. Wildcard DNS record
+
+Add a `*.yourdomain.com` CNAME pointing to your tunnel:
+
+```bash
+curl -X POST \
+  "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/dns_records" \
+  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
+  -H "Content-Type: application/json" \
+  --data '{
+    "type": "CNAME",
+    "name": "*",
+    "content": "YOUR_TUNNEL_ID.cfargotunnel.com",
+    "proxied": true
+  }'
+```
+
+Replace `YOUR_TUNNEL_ID` with your tunnel UUID.
+
+### 4. Register the apps login with the lodge
+
+Run `woltspace access setup`, so that the lodge checks this login itself:
+
+```bash
+woltspace access setup
+```
+
+Who can open an app, and what each choice needs: [the apps skill](../container/skills/apps/SKILL.md#who-can-open-an-app).
 
 ## How it works
 

@@ -69,9 +69,9 @@ class FakeCloudflare:
             policies.remove(found)
         return self.ok(body)
 
-    def guests(self):
+    def guests(self, host="lodge.example.org"):
         """What the lodge's own policy lets in; None when there is no such policy."""
-        found = [p for p in self.policies["W"] if p["name"] == "woltspace-guests"]
+        found = [p for p in self.policies["W"] if p["name"] == f"woltspace-guests {host}"]
         assert len(found) < 2 and all(p["decision"] == "allow" for p in found)
         return [cloudflare_access.rule_entry(rule) for rule in found[0]["include"]] if found else None
 
@@ -434,3 +434,43 @@ def test_two_shares_at_once_both_count(lodge, cloudflare, monkeypatch):
     for thread in threads:
         thread.join(10)
     assert cloudflare.guests() == ["maps@example.com", "notes@example.com"]
+
+
+def _make_lodge_dir(root: Path, host: str) -> Path:
+    d = root / host
+    d.mkdir(parents=True)
+    _env(d, CLOUDFLARE_TUNNEL_URL=f"https://{host}")
+    access_settings.config_path(d).write_text(json.dumps({"access": BLOCK}))
+    return d
+
+
+def test_two_lodges_on_one_domain_keep_their_own_guest_policies(tmp_path, cloudflare):
+    from server import app_sharing
+
+    home = _make_lodge_dir(tmp_path, "home.example.org")
+    box = _make_lodge_dir(tmp_path, "box.example.org")
+    app_sharing.change(home, "notes", add={"alice@example.org"}, remove=set(), lodge_only=False)
+    app_sharing.change(box, "notes", add={"alice@example.org", "bob@example.org"}, remove=set(), lodge_only=False)
+    assert cloudflare.guests("home.example.org") == ["alice@example.org"]
+    assert cloudflare.guests("box.example.org") == ["alice@example.org", "bob@example.org"]
+    app_sharing.change(home, "notes", add=set(), remove={"alice@example.org"}, lodge_only=False)
+    assert cloudflare.guests("home.example.org") is None
+    assert cloudflare.guests("box.example.org") == ["alice@example.org", "bob@example.org"]
+    app_sharing.change(box, "notes", add=set(), remove={"alice@example.org", "bob@example.org"}, lodge_only=False)
+    assert cloudflare.guests("box.example.org") is None
+    assert [p["name"] for p in cloudflare.policies["W"]] == ["allow-owner"]
+
+
+def test_bare_woltspace_guests_policy_is_left_untouched(tmp_path, cloudflare):
+    from server import app_sharing
+
+    home = _make_lodge_dir(tmp_path, "home.example.org")
+    bare = {"id": "leg1", "name": "woltspace-guests", "decision": "allow",
+            "include": [{"email": {"email": "alice@example.org"}}]}
+    cloudflare.policies["W"].append(dict(bare))
+    app_sharing.change(home, "notes", add={"alice@example.org"}, remove=set(), lodge_only=False)
+    assert cloudflare.guests("home.example.org") == ["alice@example.org"]
+    assert bare in cloudflare.policies["W"]
+    app_sharing.change(home, "notes", add=set(), remove={"alice@example.org"}, lodge_only=False)
+    assert cloudflare.guests("home.example.org") is None
+    assert bare in cloudflare.policies["W"]

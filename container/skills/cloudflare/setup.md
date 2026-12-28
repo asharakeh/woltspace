@@ -211,40 +211,9 @@ To add more users later, see `add-access.md` (or load the woltspace cloudflare s
 
 If the user wants public apps to be served at `{app-name}.{domain}` (e.g. `corework.woltspace.com`), set up wildcard subdomain routing. This is a one-time addition to the named tunnel.
 
-**Add wildcard DNS:**
+> **One lodge per domain for `*`:** a `*` wildcard DNS record can point to only one tunnel, so it can serve only one lodge per domain. A second lodge on the same domain needs individual per-app DNS + tunnel ingress rules instead of `*` (or its own domain), and should **reuse the existing `*.<domain>` Access login** — creating a second `*.<domain>` Access application causes sharing to refuse.
 
-```bash
-curl -s -X POST \
-  "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/dns_records" \
-  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
-  -H "Content-Type: application/json" \
-  --data "{
-    \"type\": \"CNAME\",
-    \"name\": \"*\",
-    \"content\": \"$TUNNEL_ID.cfargotunnel.com\",
-    \"proxied\": true
-  }"
-```
-
-**Add wildcard ingress rule.** This replaces the full tunnel config — include ALL existing rules plus the wildcard. The wildcard must come AFTER specific hostnames (first match wins):
-
-```bash
-curl -s -X PUT \
-  "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" \
-  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
-  -H "Content-Type: application/json" \
-  --data "{
-    \"config\": {
-      \"ingress\": [
-        {\"hostname\": \"<subdomain>.<domain>\", \"service\": \"http://localhost:7777\"},
-        {\"hostname\": \"*.<domain>\", \"service\": \"http://localhost:7777\"},
-        {\"service\": \"http_status:404\"}
-      ]
-    }
-  }"
-```
-
-**Add wildcard Access policy** (recommended — without this, app subdomains are open to anyone):
+**1. Add wildcard Access policy first** (before opening any route — without this, app subdomains are open to anyone as soon as DNS and ingress are live):
 
 ```bash
 APP_RESULT=$(curl -s -X POST \
@@ -271,6 +240,39 @@ curl -s -X POST \
   }"
 ```
 
+**2. Add wildcard ingress rule.** This replaces the full tunnel config — include ALL existing rules plus the wildcard. The wildcard must come AFTER specific hostnames (first match wins):
+
+```bash
+curl -s -X PUT \
+  "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" \
+  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
+  -H "Content-Type: application/json" \
+  --data "{
+    \"config\": {
+      \"ingress\": [
+        {\"hostname\": \"<subdomain>.<domain>\", \"service\": \"http://localhost:7777\"},
+        {\"hostname\": \"*.<domain>\", \"service\": \"http://localhost:7777\"},
+        {\"service\": \"http_status:404\"}
+      ]
+    }
+  }"
+```
+
+**3. Add wildcard DNS:**
+
+```bash
+curl -s -X POST \
+  "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/dns_records" \
+  -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
+  -H "Content-Type: application/json" \
+  --data "{
+    \"type\": \"CNAME\",
+    \"name\": \"*\",
+    \"content\": \"$TUNNEL_ID.cfargotunnel.com\",
+    \"proxied\": true
+  }"
+```
+
 The auth cookie is scoped to `.{domain}`, so logging in once (at the lodge or any app) covers all subdomains. After this, every app has its own address, `{app-name}.{domain}`, and `woltspace app access <app>` says who can open it there. This login also stands in front of an app with a public link: visitors have to sign in.
 
 To share one private app with a person or a whole domain (no `"public": true`), let the lodge check the apps login too, then name the guests:
@@ -280,7 +282,7 @@ woltspace access setup --now   # again: now it finds the apps login too. Is the 
 woltspace app share <app> --to friend@example.com   # or --to @example.org, --revoke <entry>, --list
 ```
 
-`app share` lets the guest in at Cloudflare as well, then prints the link to send. It keeps one policy of its own on the apps login, `woltspace-guests`, with the guests of all apps, and touches no other. It needs the access setting in force and a token with **Access: Apps and Policies: Edit**; without them it shares nothing and says what is missing. `--revoke` closes the lodge first, so the guest is out even if Cloudflare fails. An owner who keeps Cloudflare's rules by hand adds `--lodge-only`.
+`app share` lets the guest in at Cloudflare as well, then prints the link to send. It keeps one policy of its own on the apps login, `woltspace-guests <lodge-host>` (e.g. `woltspace-guests your-lodge.example.com`), with the guests of all apps on that lodge, and touches no other. It needs the access setting in force and a token with **Access: Apps and Policies: Edit**; without them it shares nothing and says what is missing. `--revoke` closes the lodge first, so the guest is out even if Cloudflare fails. An owner who keeps Cloudflare's rules by hand adds `--lodge-only`.
 
 The app receives the verified login as an `X-Woltspace-Verified-Email` header only when the lodge let the request in by its Access token (not for public apps, local hosts, or the owner's cookie handoff); a header of that name sent by the browser is always removed.
 

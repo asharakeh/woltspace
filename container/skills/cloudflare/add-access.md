@@ -99,7 +99,7 @@ else:
 "
 ```
 
-Per-email policies (instead of mutating one shared `allow-owner` include list) are intentional — they're easier to revoke later and easier to audit in the dashboard. Leave the policy named `woltspace-guests` alone: `woltspace app share` rewrites it.
+Per-email policies (instead of mutating one shared `allow-owner` include list) are intentional — they're easier to revoke later and easier to audit in the dashboard. Leave any policy named `woltspace-guests <lodge-host>` (e.g. `woltspace-guests your-lodge.example.com`) alone: `woltspace app share` rewrites it.
 
 ## Step 5: Confirm
 

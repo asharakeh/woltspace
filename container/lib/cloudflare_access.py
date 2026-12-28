@@ -107,18 +107,19 @@ class CloudflareAccess:
         return f"/apps/{quote(str(app.get('id')), safe='')}/policies"
 
     def sync_guests(self, apps_aud: str, guests: list[str]) -> None:
-        """Make GUEST_POLICY on the apps' login let in exactly `guests`, and be gone when there are none.
-        The login must be the one this lodge checks: another lodge on the domain has guests of its own."""
+        """Make `woltspace-guests <hostname>` on the apps' login let in exactly `guests`, and be gone when
+        there are none. Scoped to this lodge's hostname so two lodges on one domain keep their own guests."""
         login = self.app_for(f"*.{self.domain}")
         if login is None or login.get("aud") != apps_aud:
             raise NotReady(f"the Access login for *.{self.domain} is not the one in this lodge's access setting. "
                            "Run: woltspace access setup")
-        ours = [p for p in self.policies(login) if p.get("name") == GUEST_POLICY and not p.get("reusable")]
+        policy_name = f"{GUEST_POLICY} {self.hostname}"
+        ours = [p for p in self.policies(login) if p.get("name") == policy_name and not p.get("reusable")]
         path = self._policies_path(login)
         if guests:
             rules = [{"email_domain": {"domain": g[1:]}} if g.startswith("@") else {"email": {"email": g}}
                      for g in sorted(guests)]
-            policy = {"name": GUEST_POLICY, "decision": "allow", "include": rules}
+            policy = {"name": policy_name, "decision": "allow", "include": rules}
             if not ours:
                 self._call("POST", path, json=policy)
             elif not _lets_in_exactly(ours[0], guests):

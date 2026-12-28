@@ -1673,6 +1673,10 @@ def change_app(name, change, entry=None):
         done = [lodge_change(f"{app}/{change}", wait, f"the lodge could not {change} it")]
     for code, said in done:
         if code != 200:
+            if any(c == 200 for c, _ in done) and isinstance(said, dict):
+                fresh = next((a for a in lodge_apps() or [] if a["name"] == name), None)
+                if fresh is not None:
+                    return code, {**said, "app": fresh}
             return code, said
     out = {"ok": True, "app": next((a for a in lodge_apps() or [] if a["name"] == name), None)}
     warning = str(done[-1][1].get("warning") or "")[:300] if done and isinstance(done[-1][1], dict) else ""
@@ -1727,6 +1731,7 @@ def lodge_apps():
                     "app_url": app_url if app_url.startswith("https://") else "",
                     "access_status": status if status in _ACCESS_STATES else "unset",
                     "access_ready": bool(x.get("access_ready")),
+                    "dns_ok": x["dns_ok"] if isinstance(x.get("dns_ok"), bool) else None,
                     "sharing_enabled": x.get("sharing_enabled") is not False})
     return sorted(out, key=lambda a: (not a["running"], a["name"]))
 

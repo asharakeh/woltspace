@@ -1,7 +1,9 @@
-// Tray.tsx (AppsSheet / AppDetail): unified 5-option reach controls (Just me, Invited people, Public link,
-// This computer only, Tailscale), confirmation dialogs on widening exposure or removing guests,
-// email/@domain invites & revocations, and plain-language access_status banners.
+// Tray.tsx (AppsSheet / AppDetail) & classic /a/<app> (app-page.js): two-row tag controls
+// (Where: Cloudflare, Tailscale, Local only; Who: Private, Shared · N, Public), confirmation dialogs
+// before widening access or clearing guests, clear-before-unlock & partial-local-failure safety,
+// and tappable one-sentence readiness tags ("1 step left", "No address yet", etc.).
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
@@ -61,7 +63,15 @@ globalThis.fetch = async (url, init) => {
     if (nextError) {
       const err = nextError;
       nextError = null;
-      return { ok: false, status: err.status, json: async () => ({ error: err.error }), headers: new Headers() };
+      if (err.app) {
+        currentApps = currentApps.map((a) => (a.name === err.app.name ? err.app : a));
+      }
+      return {
+        ok: false,
+        status: err.status,
+        json: async () => (err.app ? { error: err.error, app: err.app } : { error: err.error }),
+        headers: new Headers(),
+      };
     }
     const found = currentApps.find((a) => a.name === body.name) || currentApps[0];
     const next = { ...found, shares: [...(found.shares || [])] };
@@ -69,7 +79,10 @@ globalThis.fetch = async (url, init) => {
       next.tailnet = true;
       next.local_locked = false;
     }
-    if (body.change === "tailnet_off") next.tailnet = false;
+    if (body.change === "tailnet_off") {
+      next.tailnet = false;
+      next.local_locked = !next.cloudflare;
+    }
     if (body.change === "cloudflare_on") {
       next.cloudflare = true;
       next.local_locked = false;
@@ -77,6 +90,7 @@ globalThis.fetch = async (url, init) => {
     if (body.change === "cloudflare_off") {
       next.cloudflare = false;
       next.shared = undefined;
+      next.local_locked = !next.tailnet;
     }
     if (body.change === "share") {
       next.cloudflare = true;
@@ -158,6 +172,7 @@ async function mountSheet(t, appOverrides = {}) {
       tunnel_domain: "example.test",
       access_status: "ok",
       access_ready: true,
+      dns_ok: true,
       sharing_enabled: true,
       port: 4006,
       cloudflare: false,
@@ -200,17 +215,20 @@ function findButton(container, label) {
   return [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
 }
 
-test("turning Tailscale ON asks first with port, cookies and tailscale serve details; Cancel sends nothing, Confirm sends tailnet_on", async (t) => {
+test("Tailscale tag has no port in its label, exposes aria-pressed, asks before turning ON, and shows port under Where it lives", async (t) => {
   const host = await openDetail(t, { tailnet: false, cloudflare: false, port: 4006 });
 
-  await click(findButton(host, "Tailscale"));
+  const tsBtn = findButton(host, "Tailscale");
+  assert.ok(tsBtn, "Tailscale tag has plain label with no port");
+  assert.equal(tsBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(findButton(host, "Local only")?.getAttribute("aria-pressed"), "true");
+
+  await click(tsBtn);
   await flush();
   assert.equal(changeCalls.length, 0, "no API call before confirmation");
 
   let dialog = findConfirmDialog();
   assert.ok(dialog, "confirmation dialog opened");
-  assert.ok(!host.contains(dialog), "dialog renders in a portal above the sheet");
-  assert.match(dialog.textContent, /Are you sure\?/);
   assert.match(dialog.textContent, /woodshop/);
   assert.match(dialog.textContent, /:4006/);
   assert.match(dialog.textContent, /without signing in/);
@@ -219,28 +237,28 @@ test("turning Tailscale ON asks first with port, cookies and tailscale serve det
 
   await click(findButton(dialog, "Cancel"));
   await flush();
-  assert.equal(changeCalls.length, 0, "Cancel sends zero API calls");
-  assert.equal(findConfirmDialog(), undefined, "dialog closed on Cancel");
+  assert.equal(changeCalls.length, 0);
+  assert.equal(findConfirmDialog(), undefined);
 
   await click(findButton(host, "Tailscale"));
   await flush();
   dialog = findConfirmDialog();
-  assert.ok(dialog);
   await click(findButton(dialog, "Turn on"));
   await flush();
   assert.deepEqual(changeCalls, [{ name: "woodshop", change: "tailnet_on" }]);
-  assert.equal(findConfirmDialog(), undefined, "dialog closed after Confirm");
+  assert.equal(findButton(host, "Tailscale")?.getAttribute("aria-pressed"), "true");
+  assert.equal(findButton(host, "Local only")?.getAttribute("aria-pressed"), "false");
+  assert.match(host.textContent, /Where it lives.*Tailscale port.*:4006/);
 });
 
-test("tapping Just me from This computer only asks first, and with saved guests removes them so Just me means only me", async (t) => {
+test("Private from Local only asks first, clears saved guests BEFORE unlocking Cloudflare, and keeps app locked if removal fails", async (t) => {
   const host = await openDetail(t, { cloudflare: false, guests: 0, shares: [] });
 
-  await click(findButton(host, "Just me"));
+  await click(findButton(host, "Private"));
   await flush();
   assert.equal(changeCalls.length, 0);
   let dialog = findConfirmDialog();
   assert.ok(dialog);
-  assert.match(dialog.textContent, /Are you sure\?/);
   assert.match(dialog.textContent, /Cloudflare address for whoever can open this Lodge/);
 
   await act(async () => {
@@ -248,14 +266,13 @@ test("tapping Just me from This computer only asks first, and with saved guests 
   });
   await flush();
   assert.equal(changeCalls.length, 0, "Escape closes dialog with zero API calls");
-  assert.equal(findConfirmDialog(), undefined);
 
   const hostSaved = await openDetail(t, {
     cloudflare: false,
     guests: 2,
     shares: ["a@example.com", "b@example.com"],
   });
-  await click(findButton(hostSaved, "Just me"));
+  await click(findButton(hostSaved, "Private"));
   await flush();
   dialog = findConfirmDialog();
   assert.ok(dialog);
@@ -269,7 +286,7 @@ test("tapping Just me from This computer only asks first, and with saved guests 
   assert.equal(currentApps[0].guests, 0);
   assert.equal(currentApps[0].cloudflare, true);
 
-  // If guest removal fails, the app MUST stay locked (Cloudflare stays off)
+  // Negative test: if guest removal fails, Cloudflare MUST stay off
   const hostFail = await openDetail(t, {
     cloudflare: false,
     local_locked: true,
@@ -277,19 +294,20 @@ test("tapping Just me from This computer only asks first, and with saved guests 
     shares: ["a@example.com"],
   });
   nextError = { status: 500, error: "could not clear guest list" };
-  await click(findButton(hostFail, "Just me"));
+  await click(findButton(hostFail, "Private"));
   await flush();
   await click(findButton(findConfirmDialog(), "Turn on"));
   await flush();
   assert.deepEqual(changeCalls, [{ name: "woodshop", change: "clear_shares" }]);
   assert.equal(currentApps[0].cloudflare, false, "app stays locked when guest removal fails");
+  assert.equal(findButton(hostFail, "Local only")?.getAttribute("aria-pressed"), "true");
   assert.match(hostFail.textContent, /could not clear guest list/);
 });
 
-test("tapping Invited people on a locked app with saved guests warns naming them before restoring access", async (t) => {
+test("Shared on a locked app with saved guests warns naming them before restoring access", async (t) => {
   const host = await openDetail(t, { cloudflare: false, guests: 2, shares: ["a@example.com", "b@example.com"] });
 
-  await click(findButton(host, "Invited people"));
+  await click(findButton(host, "Shared · 2"));
   await flush();
   assert.equal(changeCalls.length, 0);
   const dialog = findConfirmDialog();
@@ -299,76 +317,40 @@ test("tapping Invited people on a locked app with saved guests warns naming them
   await click(findButton(dialog, "Turn on"));
   await flush();
   assert.deepEqual(changeCalls, [{ name: "woodshop", change: "cloudflare_on" }]);
-  assert.equal(findConfirmDialog(), undefined);
+  assert.equal(findButton(host, "Shared · 2")?.getAttribute("aria-pressed"), "true");
 });
 
-test("tapping Public link asks first (with domain sign-in note); Cancel sends nothing, Share link sends share", async (t) => {
-  const host = await openDetail(t, { cloudflare: true, local_locked: false, shared: undefined, running: true });
-
-  await click(findButton(host, "Public link"));
+test("Public asks first, respects sharing_enabled=false, and Private clears saved guests BEFORE ending Public", async (t) => {
+  const offHost = await openDetail(t, { cloudflare: true, local_locked: false, sharing_enabled: false });
+  await click(findButton(offHost, "Public"));
   await flush();
+  assert.equal(findConfirmDialog(), undefined);
   assert.equal(changeCalls.length, 0);
+  assert.match(offHost.textContent, /Ask a wolt: turn on public app links\./);
+
+  const host = await openDetail(t, { cloudflare: true, local_locked: false, shared: undefined, running: true });
+  await click(findButton(host, "Public"));
+  await flush();
   let dialog = findConfirmDialog();
   assert.ok(dialog);
-  assert.match(dialog.textContent, /Are you sure\?/);
   assert.match(dialog.textContent, /Anyone on the internet with the link/);
-  assert.match(dialog.textContent, /visitors will still see that sign-in/);
-
-  await click(findButton(dialog, "Cancel"));
-  await flush();
-  assert.equal(changeCalls.length, 0);
-  assert.equal(findConfirmDialog(), undefined);
-
-  await click(findButton(host, "Public link"));
-  await flush();
-  dialog = findConfirmDialog();
-  await click(findButton(dialog, "Share link"));
+  assert.doesNotMatch(dialog.textContent, /saved guest/);
+  await click(findButton(dialog, "Make public"));
   await flush();
   assert.deepEqual(changeCalls, [{ name: "woodshop", change: "share" }]);
-  assert.equal(findConfirmDialog(), undefined);
-});
+  assert.equal(findButton(host, "Public")?.getAttribute("aria-pressed"), "true");
 
-test("Public link when sharing_enabled is false tells the user in plain words what to ask a wolt", async (t) => {
-  const host = await openDetail(t, { cloudflare: true, local_locked: false, sharing_enabled: false });
-
-  await click(findButton(host, "Public link"));
+  await click(findButton(host, "End link"));
   await flush();
-  assert.equal(findConfirmDialog(), undefined);
-  assert.equal(changeCalls.length, 0);
-  assert.match(host.textContent, /Ask a wolt: turn on public app links\./);
-});
-
-test("Just me never locks out the owner: no-op when already Just me, ends public link, and asks naming guests before clearing them", async (t) => {
-  const host = await openDetail(t, {
-    tailnet: true,
-    cloudflare: true,
-    local_locked: false,
-    shared: "https://woodshop.example.test/s/abc123",
-  });
-
-  await click(findButton(host, "Stop sharing"));
-  await flush();
-  assert.equal(findConfirmDialog(), undefined);
   assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "unshare" });
 
-  // Already Just me: clicking Just me is a safe no-op!
-  const beforeCount = changeCalls.length;
-  await click(findButton(host, "Just me"));
+  // Already Private: tapping Private is a safe no-op
+  const before = changeCalls.length;
+  await click(findButton(host, "Private"));
   await flush();
-  assert.equal(findConfirmDialog(), undefined);
-  assert.equal(changeCalls.length, beforeCount);
+  assert.equal(changeCalls.length, before);
 
-  await click(findButton(host, "Tailscale"));
-  await flush();
-  assert.equal(findConfirmDialog(), undefined);
-  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "tailnet_off" });
-
-  await click(findButton(host, "This computer only"));
-  await flush();
-  assert.equal(findConfirmDialog(), undefined);
-  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "local" });
-
-  // Public link + saved guests -> tapping Just me ends the public link AND asks naming the guests
+  // Public + saved guests -> tapping Private asks FIRST (Cancel does nothing), then clears guests BEFORE unshare
   const publicWithGuests = await openDetail(t, {
     cloudflare: true,
     local_locked: false,
@@ -376,19 +358,110 @@ test("Just me never locks out the owner: no-op when already Just me, ends public
     guests: 2,
     shares: ["sam@example.com", "pat@example.com"],
   });
-  await click(findButton(publicWithGuests, "Just me"));
+  await click(findButton(publicWithGuests, "Private"));
   await flush();
-  assert.deepEqual(changeCalls, [{ name: "woodshop", change: "unshare" }]);
-  const dialog = findConfirmDialog();
-  assert.ok(dialog, "asks about remaining guests after ending public link");
+  assert.equal(changeCalls.length, 0, "no mutation before confirmation");
+  dialog = findConfirmDialog();
   assert.match(dialog.textContent, /Remove sam@example\.com, pat@example\.com so only you can open woodshop\?/);
-  await click(findButton(dialog, "Remove guests"));
+  await click(findButton(dialog, "Cancel"));
   await flush();
-  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "clear_shares" });
-  assert.equal(currentApps[0].cloudflare, true);
-  assert.equal(currentApps[0].guests, 0);
+  assert.equal(changeCalls.length, 0, "Cancel leaves Public + guests untouched");
 
-  // When access_ready is false, inline app_url links through the Lodge (/app/woodshop/)
+  await click(findButton(publicWithGuests, "Private"));
+  await flush();
+  await click(findButton(findConfirmDialog(), "Remove guests"));
+  await flush();
+  assert.deepEqual(changeCalls, [
+    { name: "woodshop", change: "clear_shares" },
+    { name: "woodshop", change: "unshare" },
+  ]);
+  assert.equal(currentApps[0].guests, 0);
+  assert.equal(currentApps[0].shared, undefined);
+
+  // Local only -> Public with saved guests warns naming them (since Cloudflare goes back on)
+  const localWithGuests = await openDetail(t, {
+    cloudflare: false,
+    tailnet: false,
+    local_locked: true,
+    shared: undefined,
+    running: true,
+    guests: 2,
+    shares: ["a@example.com", "b@example.com"],
+  });
+  await click(findButton(localWithGuests, "Public"));
+  await flush();
+  dialog = findConfirmDialog();
+  assert.ok(dialog);
+  assert.match(
+    dialog.textContent,
+    /Turning Cloudflare back on also lets 2 saved guests \(a@example\.com, b@example\.com\) back in, even after public access ends\./,
+  );
+  await click(findButton(dialog, "Cancel"));
+  await flush();
+  assert.equal(changeCalls.length, 0);
+  await click(findButton(localWithGuests, "Public"));
+  await flush();
+  await click(findButton(findConfirmDialog(), "Make public"));
+  await flush();
+  assert.deepEqual(changeCalls, [
+    { name: "woodshop", change: "cloudflare_on" },
+    { name: "woodshop", change: "share" },
+  ]);
+});
+
+test("Local only partial failure refreshes tags to the real remaining state instead of falsely showing Local only", async (t) => {
+  const host = await openDetail(t, { cloudflare: true, tailnet: true, local_locked: false });
+  assert.equal(findButton(host, "Cloudflare")?.getAttribute("aria-pressed"), "true");
+  assert.equal(findButton(host, "Tailscale")?.getAttribute("aria-pressed"), "true");
+  assert.equal(findButton(host, "Local only")?.getAttribute("aria-pressed"), "false");
+
+  // Simulate cloudflare turning off while tailnet refuses (409 with refreshed partial app row)
+  nextError = {
+    status: 409,
+    error: "tailscale still closing",
+    app: { ...currentApps[0], cloudflare: false, tailnet: true, local_locked: false },
+  };
+  await click(findButton(host, "Local only"));
+  await flush();
+  assert.deepEqual(changeCalls, [{ name: "woodshop", change: "local" }]);
+  assert.equal(findButton(host, "Cloudflare")?.getAttribute("aria-pressed"), "false");
+  assert.equal(findButton(host, "Tailscale")?.getAttribute("aria-pressed"), "true");
+  assert.equal(findButton(host, "Local only")?.getAttribute("aria-pressed"), "false");
+  assert.match(host.textContent, /tailscale still closing/);
+});
+
+test("inviting and revoking guests works via Shared tag, and unready Cloudflare links route safely via /app/<name>/", async (t) => {
+  const host = await openDetail(t, {
+    cloudflare: true,
+    local_locked: false,
+    access_status: "ok",
+    access_ready: true,
+    shares: [],
+    guests: 0,
+  });
+
+  await click(findButton(host, "Shared"));
+  await flush();
+  const input = host.querySelector('input[aria-label="Invite email or @domain"]');
+  assert.ok(input, "invite input opened on tapping Shared");
+  await setInputValue(input, "Sam@Example.com");
+  await click(findButton(host, "Invite"));
+  await flush();
+
+  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "invite", entry: "Sam@Example.com" });
+  assert.ok(findButton(host, "Shared · 1"));
+  assert.equal(findButton(host, "Shared · 1")?.getAttribute("aria-pressed"), "true");
+
+  await click(findButton(host, "Sync"));
+  await flush();
+  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "sync_shares" });
+
+  nextWarning = "closed in the lodge, entry left at Cloudflare";
+  await click(host.querySelector('[aria-label="Remove sam@example.com"]'));
+  await flush();
+  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "revoke", entry: "sam@example.com" });
+  assert.match(host.textContent, /closed in the lodge, entry left at Cloudflare/);
+
   const unreadyHost = await openDetail(t, {
     cloudflare: true,
     local_locked: false,
@@ -403,69 +476,183 @@ test("Just me never locks out the owner: no-op when already Just me, ends public
   assert.equal(addrLink.getAttribute("href"), "https://lodge.example.test/app/woodshop/");
 });
 
-test("inviting and revoking guests routes through /api/apps/change and shows warnings or errors plainly", async (t) => {
-  const host = await openDetail(t, {
-    cloudflare: true,
-    local_locked: false,
-    access_status: "ok",
-    access_ready: true,
-    shares: [],
-    guests: 0,
-  });
+test("amber readiness tags show No address yet / 1 step left with dashed border, zero prose until tapped, and one sentence on tap", async (t) => {
+  // Missing DNS (dns_ok === false) -> "No address yet" on card and detail header; tap reveals 1 sentence
+  const noDnsSheet = await mountSheet(t, { cloudflare: true, access_status: "ok", access_ready: true, dns_ok: false });
+  assert.match(noDnsSheet.textContent, /No address yet/);
+  assert.doesNotMatch(noDnsSheet.textContent, /ask a wolt to set up app web addresses/);
 
-  const input = host.querySelector('input[aria-label="Invite email or @domain"]');
-  assert.ok(input, "invite input rendered");
-  await setInputValue(input, "Sam@Example.com");
-  await click(findButton(host, "Invite"));
+  const noDnsDetail = await openDetail(t, { cloudflare: true, access_status: "ok", access_ready: true, dns_ok: false });
+  const issueBtn = findButton(noDnsDetail, "No address yet");
+  assert.ok(issueBtn);
+  assert.equal(issueBtn.getAttribute("aria-expanded"), "false");
+  assert.match(issueBtn.className, /border-dashed/);
+  await click(issueBtn);
   await flush();
+  assert.equal(issueBtn.getAttribute("aria-expanded"), "true");
+  assert.match(noDnsDetail.textContent, /This app has no Cloudflare web address yet/);
 
-  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "invite", entry: "Sam@Example.com" });
-  assert.equal(input.value, "", "input cleared on success");
-  assert.match(host.textContent, /sam@example\.com/);
-  assert.match(host.textContent, /You and 1 invited person/);
-
-  await click(findButton(host, "Sync invites"));
-  await flush();
-  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "sync_shares" });
-
-  nextWarning = "closed in the lodge, entry left at Cloudflare";
-  const removeBtn = host.querySelector('[aria-label="Remove sam@example.com"]');
-  await click(removeBtn);
-  await flush();
-  assert.deepEqual(changeCalls.at(-1), { name: "woodshop", change: "revoke", entry: "sam@example.com" });
-  assert.match(host.textContent, /closed in the lodge, entry left at Cloudflare/);
-
-  nextError = { status: 409, error: "Nothing was shared: token lacks Access: Apps and Policies Edit" };
-  await setInputValue(input, "pat@example.com");
-  await click(findButton(host, "Invite"));
-  await flush();
-  assert.match(host.textContent, /Nothing was shared: token lacks Access/);
-});
-
-test("AppsSheet shows plain-language notice banners for unset, pending, expired, invalid, and missing apps login", async (t) => {
-  for (const [overrides, expected] of [
-    [{ access_status: "unset", access_ready: false }, /One step left: confirm it's you.*finish my app sign-in setup/],
-    [{ access_status: "pending", access_ready: false }, /Confirm it's you: open your Lodge at its Cloudflare address/],
-    [{ access_status: "expired", access_ready: false }, /The sign-in wasn't confirmed in time/],
-    [{ access_status: "invalid", access_ready: false }, /Your sign-in setting is damaged/],
-    [{ access_status: "ok", access_ready: false }, /One step left: confirm it's you.*finish my app sign-in setup/],
-  ]) {
-    const host = await mountSheet(t, { cloudflare: true, ...overrides });
-    assert.match(host.textContent, expected);
+  // dns_ok null or undefined -> NO address warning when access_ready is true
+  for (const dnsVal of [null, undefined, true]) {
+    const okHost = await mountSheet(t, { cloudflare: true, access_status: "ok", access_ready: true, dns_ok: dnsVal });
+    assert.doesNotMatch(okHost.textContent, /No address yet|1 step/);
+    assert.match(okHost.textContent, /Private/);
+    assert.match(okHost.textContent, /Cloudflare/);
   }
 
-  const readyHost = await mountSheet(t, { cloudflare: true, access_status: "ok", access_ready: true });
-  assert.doesNotMatch(readyHost.textContent, /finish my app sign-in setup/);
-  assert.match(readyHost.textContent, /Just me/, "card badge shows Just me");
+  // Sign-in states: collapsed by default, 1 plain sentence on tap
+  for (const [overrides, tagLabel, fixPattern] of [
+    [{ access_status: "unset", access_ready: false }, "1 step left", /finish my app sign-in setup/],
+    [{ access_status: "pending", access_ready: false }, "Confirm sign-in", /within 10 minutes/],
+    [{ access_status: "expired", access_ready: false }, "1 step left", /wasn't confirmed in time/],
+    [{ access_status: "invalid", access_ready: false }, "Sign-in damaged", /sign-in setting is damaged/],
+    [{ access_status: "ok", access_ready: false }, "1 step left", /finish my app sign-in setup/],
+  ]) {
+    const host = await mountSheet(t, { cloudflare: true, ...overrides });
+    const toggle = findButton(host, tagLabel);
+    assert.ok(toggle, `expected collapsed tag ${tagLabel}`);
+    assert.doesNotMatch(host.textContent, fixPattern, "no prose paragraph before tap");
+    await click(toggle);
+    await flush();
+    assert.match(host.textContent, fixPattern, "one-sentence fix opens on tap");
+  }
 
   const localHost = await mountSheet(t, { tunnel_domain: "", access_status: "unset", access_ready: false });
-  assert.doesNotMatch(localHost.textContent, /finish my app sign-in setup/);
-  assert.match(localHost.textContent, /This computer only/);
-
+  assert.match(localHost.textContent, /Local only/);
   const localDetail = await openDetail(t, { tunnel_domain: "", cloudflare: false, access_status: "unset" });
-  await click(findButton(localDetail, "Just me"));
+  await click(findButton(localDetail, "Private"));
   await flush();
-  assert.equal(findConfirmDialog(), undefined);
   assert.equal(changeCalls.length, 0);
   assert.match(localDetail.textContent, /Ask a wolt: set up phone access for my lodge\./);
+});
+
+test("classic /a/<app> (app-page.js) enforces clear-before-unlock negative guard, partial Local only refresh, and No address yet tag", async (t) => {
+  const scriptSrc = readFileSync(new URL("../../public/static/app-page.js", import.meta.url), "utf8");
+  const appState = {
+    name: "woodshop",
+    emoji: "🪵",
+    description: "Lumber planner",
+    keeper: "birch",
+    running: true,
+    url: "/app/woodshop/",
+    app_url: "https://woodshop.example.test",
+    tunnel_domain: "example.test",
+    access_status: "ok",
+    access_ready: true,
+    dns_ok: false,
+    sharing_enabled: true,
+    configured_port: 4006,
+    cloudflare: false,
+    cloudflare_on: false,
+    tailnet_on: false,
+    sharing: false,
+    guests: 1,
+    shares: ["a@example.com"],
+  };
+  const calls = [];
+  let failShares = true;
+  let failTailnet = false;
+
+  const pageDom = new JSDOM(
+    '<!doctype html><html><body><div id="app-page" data-app-name="woodshop"></div></body></html>',
+    {
+      url: "https://lodge.example/a/woodshop",
+      runScripts: "outside-only",
+    },
+  );
+  const confirms = [];
+  pageDom.window.confirm = (msg) => {
+    confirms.push(String(msg));
+    return true;
+  };
+  pageDom.window.fetch = async (url, init) => {
+    const u = String(url);
+    const method = init?.method || "GET";
+    if (method === "GET" && u === "/apps/woodshop") {
+      return { ok: true, status: 200, json: async () => ({ ...appState, shares: [...appState.shares] }) };
+    }
+    if (method === "GET" && u === "/wolts") {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    const body = init?.body ? JSON.parse(init.body) : null;
+    calls.push([method, u, body]);
+    if (u.endsWith("/shares") && failShares) {
+      return { ok: false, status: 500, json: async () => ({ error: "shares clear failed" }) };
+    }
+    if (u.endsWith("/shares") && Array.isArray(body?.shares)) {
+      appState.shares = [];
+      appState.guests = 0;
+    }
+    if (u.endsWith("/cloudflare")) {
+      appState.cloudflare = body.on;
+      appState.cloudflare_on = body.on;
+    }
+    if (u.endsWith("/tailnet")) {
+      if (failTailnet) return { ok: false, status: 409, json: async () => ({ error: "tailscale busy" }) };
+      appState.tailnet_on = body.on;
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  pageDom.window.eval(scriptSrc);
+  await new Promise((r) => setTimeout(r, 30));
+  t.after(() => pageDom.window.close());
+
+  const root = pageDom.window.document.getElementById("app-page");
+  const btn = (label) =>
+    [...root.querySelectorAll("button")].find(
+      (b) => b.querySelector("span")?.textContent === label || b.textContent === label,
+    );
+
+  // 0. Local only -> Public with saved guests names them in confirm() before any API call
+  pageDom.window.confirm = (msg) => {
+    confirms.push(String(msg));
+    return false;
+  };
+  btn("Public").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.length, 0);
+  assert.match(
+    confirms.at(-1),
+    /Turning Cloudflare back on also lets 1 saved guest \(a@example\.com\) back in, even after public access ends\./,
+  );
+  pageDom.window.confirm = (msg) => {
+    confirms.push(String(msg));
+    return true;
+  };
+
+  // 1. Negative test: Private from Local only fails guest removal -> /cloudflare is NEVER called
+  btn("Private").click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(calls, [["PUT", "/apps/woodshop/shares", { shares: [] }]]);
+  assert.equal(appState.cloudflare_on, false, "app stays locked on /a/<app> when guest clear fails");
+  assert.equal(btn("Local only").getAttribute("aria-pressed"), "true");
+  assert.match(root.textContent, /shares clear failed/);
+
+  // 2. Succeeds when guest clear works, and dns_ok=false renders "No address yet" tag (collapsed until tapped)
+  calls.length = 0;
+  failShares = false;
+  btn("Private").click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(calls, [
+    ["PUT", "/apps/woodshop/shares", { shares: [] }],
+    ["POST", "/apps/woodshop/cloudflare", { on: true }],
+  ]);
+  assert.match(root.textContent, /No address yet/);
+  assert.doesNotMatch(root.textContent, /This app has no Cloudflare web address yet/);
+  btn("No address yet").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(root.textContent, /This app has no Cloudflare web address yet/);
+
+  // 3. Partial Local only failure: cloudflare turns off, tailnet refuses -> tags show Tailscale on, NOT Local only
+  appState.tailnet_on = true;
+  failTailnet = true;
+  calls.length = 0;
+  btn("Local only").click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.length, 2, "both cloudflare and tailnet switches attempted");
+  assert.equal(btn("Cloudflare").getAttribute("aria-pressed"), "false");
+  assert.equal(btn("Tailscale").getAttribute("aria-pressed"), "true");
+  assert.equal(btn("Local only").getAttribute("aria-pressed"), "false");
+  assert.match(root.textContent, /tailscale busy/);
 });

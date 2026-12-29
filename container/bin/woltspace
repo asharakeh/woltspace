@@ -149,6 +149,10 @@ def cmd_app_share(args):
         print(f"Send this link: {result['url']} (they sign in with that email)")
     if args.to and args.lodge_only:
         print("Only the lodge's list was changed: let them in at Cloudflare by hand.")
+    if args.to and not args.lodge_only and result.get("login_check") == "skipped":
+        domain = result.get("url", "").partition(".")[2] or "<domain>"
+        print(f"Cloudflare's login methods could not be checked with this token: make sure One-time PIN "
+              f"(or another login guests can use) is enabled for *.{domain}.")
     if result.get("warning"):
         print(result["warning"], file=sys.stderr)
         raise SystemExit(1)
@@ -207,6 +211,7 @@ def cmd_app_access(args):
         print(f"A new app: {app_access.new_app(lodge)}")
         return
     path = f"/apps/{quote(args.name, safe='')}"
+    ended_link = args.change == "private"
     before = _app_api("GET", path)
     if args.change == "private" and not before["sharing"] and not before["public"]:
         args.change = None  # nothing to end
@@ -221,12 +226,19 @@ def cmd_app_access(args):
     if app["cloudflare"] is not False and not app["sharing"]:
         blockers += app_access.lodge_blockers(app)
     links = app_access.links(app, lodge, urlsplit(API).port or 80, dns_ok=dns_ok)
+    still = ""
+    if ended_link and app["shares"] and "Shared" in app_access.who(app):
+        still = (f"Still shared with: {', '.join(app['shares'])}. --private ends only the public link. "
+                 f"To take someone off: woltspace app share {app['name']} --revoke <email>")
     if args.json:
         print(json.dumps({"name": app["name"], "who": app_access.who(app), "guests": app["shares"], "links": links,
-                          "blockers": _named(blockers), "cloudflare": cloudflare}, indent=2))
+                          "blockers": _named(blockers), "cloudflare": cloudflare,
+                          **({"note": still} if still else {})}, indent=2))
         return
     print(f"{app['name']}: {app_access.who(app)}")
-    if app["shares"]:
+    if still:
+        print(still)
+    elif app["shares"]:
         print(f"Invited: {', '.join(app['shares'])}")
     for link in links:
         print(f"Opens at: {link}")
@@ -908,7 +920,7 @@ def main():
     for flag, help_text in (("local", "Local only: off at Cloudflare and on Tailscale"),
                             ("cloudflare", "back on at Cloudflare, for the owner and the people invited"),
                             ("tailnet", "on over Tailscale too"), ("no-tailnet", "off over Tailscale"),
-                            ("public", "a link anyone can open"), ("private", "end the public link")):
+                            ("public", "a link anyone can open"), ("private", "end the public link; invited guests stay")):
         change.add_argument(f"--{flag}", dest="change", action="store_const", const=flag.replace("-", "_"), help=help_text)
     access.add_argument("--json", action="store_true")
     access.set_defaults(func=cmd_app_access)

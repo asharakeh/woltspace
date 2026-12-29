@@ -182,17 +182,17 @@ function AppDetail({
     else if (app.shared) change("unshare");
   };
   const onShared = async () => {
+    if (!app.tunnel_domain) return setNote(NO_TUNNEL_NOTE);
     if (!cf) {
-      if (!app.tunnel_domain) setNote(NO_TUNNEL_NOTE);
-      else {
-        setInviting(true);
-        askConfirm("cloudflare_on");
-      }
+      setInviting(true);
+      return askConfirm("cloudflare_on");
+    }
+    if (!app.access_ready) return setShowFix(true);
+    if (app.shared) {
+      if (await change("unshare")) setInviting(true);
       return;
     }
-    if (app.shared && !(await change("unshare"))) return;
-    if (!app.access_ready) setShowFix(true);
-    else setInviting((v) => !v);
+    setInviting((v) => !v);
   };
   const onPublic = () => {
     if (app.shared) change("unshare");
@@ -390,8 +390,8 @@ function AppDetail({
               return;
             }
             if (what === "clear_shares") {
-              if (!(await change("clear_shares"))) return;
-              if (app.shared) await change("unshare");
+              if (app.shared && !(await change("unshare"))) return;
+              await change("clear_shares");
               return;
             }
             if (what === "share" && !cf && !(await change("cloudflare_on"))) return;

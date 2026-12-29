@@ -65,10 +65,10 @@ class CloudflareAccess:
                            f"\"{needs}: {'Read' if method == 'GET' else 'Edit'}\"")
         raise CloudflareError(f"Cloudflare answered: {said}")
 
-    def _list(self, path: str) -> list[dict]:
+    def _list(self, path: str, needs: str = POLICIES) -> list[dict]:
         found, page, pages = [], 1, 1
         while page <= pages:
-            body = self._call("GET", path, params={"page": page, "per_page": 50})
+            body = self._call("GET", path, needs, params={"page": page, "per_page": 50})
             found += [item for item in body.get("result") or [] if isinstance(item, dict)]
             pages, page = min((body.get("result_info") or {}).get("total_pages") or 1, 40), page + 1
         return found
@@ -99,6 +99,13 @@ class CloudflareAccess:
             raise CloudflareError(f"more than one Access application covers {host}; keep one")
         return found[0] if found else None
 
+    def identity_providers(self) -> list[dict] | None:
+        """The account's login methods, or None when they cannot be read (a token without that permission)."""
+        try:
+            return self._list("/identity_providers", ORGANIZATION)
+        except CloudflareError:
+            return None
+
     def policies(self, app: dict) -> list[dict]:
         return self._list(self._policies_path(app))
 
@@ -106,13 +113,22 @@ class CloudflareAccess:
     def _policies_path(app: dict) -> str:
         return f"/apps/{quote(str(app.get('id')), safe='')}/policies"
 
-    def sync_guests(self, apps_aud: str, guests: list[str]) -> None:
+    def sync_guests(self, apps_aud: str, guests: list[str], *, check_login: bool = False) -> bool | None:
         """Make `woltspace-guests <hostname>` on the apps' login let in exactly `guests`, and be gone when
-        there are none. Scoped to this lodge's hostname so two lodges on one domain keep their own guests."""
+        there are none. Scoped to this lodge's hostname so two lodges on one domain keep their own guests.
+
+        `check_login` first refuses a login no guest can get through. Answers True when that was checked,
+        None when it was not asked or the login methods cannot be read."""
         login = self.app_for(f"*.{self.domain}")
         if login is None or login.get("aud") != apps_aud:
             raise NotReady(f"the Access login for *.{self.domain} is not the one in this lodge's access setting. "
                            "Run: woltspace access setup")
+        checked = None
+        if check_login and guests:
+            idps = self.identity_providers()
+            if guest_login_blocked(login, idps):
+                raise NotReady(_members_only(self.domain, bool(login.get("allowed_idps"))))
+            checked = True if idps is not None else None
         policy_name = f"{GUEST_POLICY} {self.hostname}"
         ours = [p for p in self.policies(login) if p.get("name") == policy_name and not p.get("reusable")]
         path = self._policies_path(login)
@@ -127,6 +143,27 @@ class CloudflareAccess:
                 self._call("PUT", f"{path}/{quote(str(ours[0]['id']), safe='')}", json=policy | kept)
         for policy in ours[1 if guests else 0:]:
             self._call("DELETE", f"{path}/{quote(str(policy['id']), safe='')}")
+        return checked
+
+
+def guest_login_blocked(app: dict, idps: list[dict] | None) -> bool:
+    """Whether every login method `app` offers takes only members of the Cloudflare account, as in a new
+    Zero Trust organization. False whenever that is not certain."""
+    allowed = app.get("allowed_idps")
+    offered = [p for p in idps or [] if not (isinstance(allowed, list) and allowed) or p.get("id") in allowed]
+    return bool(offered) and all(
+        p.get("type") == "cloudflare" and isinstance(p.get("config"), dict)
+        and p["config"].get("restrict_to_account_members") is True for p in offered)
+
+
+def _members_only(domain: str, own_methods: bool) -> str:
+    also = f"Then allow it in the login methods of the *.{domain} application too. " if own_methods else ""
+    return (f"Cloudflare lets only members of its own account sign in to *.{domain}, so a guest cannot get in. "
+            "Enable One-time PIN (emailed codes) in the Cloudflare dashboard, which the lodge's token cannot do: "
+            "Zero Trust → Integrations → Identity providers (older dashboards: Settings → Authentication → "
+            "Login methods). It turns on for every Access application that does not limit its login methods, so "
+            f"limit the others first if you want emailed codes on *.{domain} only. {also}Then share again. "
+            "Teammates who are members wait for this too. Step by step: docs/share-an-app.md")
 
 
 def rule_entry(rule: object) -> str | None:

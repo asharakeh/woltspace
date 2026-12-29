@@ -261,8 +261,8 @@
           if (guests > 0) {
             if (confirm(`Remove ${names} so only you can open ${app.name}?`)) {
               run(async () => {
-                await putShares({ shares: [] });
-                if (app.sharing) return postJson(`${base}/unshare`);
+                if (app.sharing) await postJson(`${base}/unshare`);
+                return putShares({ shares: [] });
               });
             }
             return;
@@ -272,8 +272,8 @@
           }
         }),
         tagToggle(guests > 0 ? `Shared · ${guests}` : 'Shared', isShared, isShared ? 'ok' : 'off', () => {
+          if (!app.tunnel_domain) { statusNote = NO_TUNNEL_NOTE; load(); return; }
           if (!cf) {
-            if (!app.tunnel_domain) { statusNote = NO_TUNNEL_NOTE; load(); return; }
             const msg = guests > 0
               ? `Turn on Cloudflare access for ${app.name}? (${guests} saved guest${guests === 1 ? '' : 's'}${shares.length ? ': ' + names : ''} will regain access right away.)`
               : `Turn on Cloudflare access for ${app.name} so you can share it?`;
@@ -283,14 +283,14 @@
             }
             return;
           }
-          if (app.sharing) {
-            showInvite = true;
-            run(() => postJson(`${base}/unshare`));
-            return;
-          }
           if (!app.access_ready) {
             showFix = true;
             load();
+            return;
+          }
+          if (app.sharing) {
+            showInvite = true;
+            run(() => postJson(`${base}/unshare`));
             return;
           }
           showInvite = !showInvite;

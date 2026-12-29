@@ -820,7 +820,6 @@ def test_a_stranger_gets_one_answer_whatever_the_app_is(lodge, manifest):
     assert len(seen) == 1 and pages["private"].status_code == 403
     page = pages["missing"]
     assert page.text.count("<a ") == 1 and f'href="https://{LODGE}/app/missing/"' in page.text  # app root only
-    assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
     assert page.headers["cache-control"] == "no-store"
     for name in ("private", "missing", "other"):
         assert _ws(f"wss://{name}.{TD}/hmr", origin=f"https://{name}.{TD}") == 1008
@@ -829,6 +828,29 @@ def test_a_stranger_gets_one_answer_whatever_the_app_is(lodge, manifest):
     assert _get(f"https://other.{TD}/?_woltspace_open={ticket}").status_code == 302
     stopped = _get(f"https://other.{TD}/", _pass("other"))
     assert stopped.status_code == 503 and "not running" in stopped.text
+
+
+def _framing(page):
+    return page.headers.get("x-frame-options"), page.headers["content-security-policy"].partition("frame-ancestors ")[2]
+
+
+def test_a_refusal_shows_in_the_lodges_preview_pane_and_nowhere_else(lodge, manifest, monkeypatch):
+    """/tui frames /app/<name>/ and the app's own host. The card that hands out a pass is never framed:
+    see test_only_the_owners_own_step_gets_a_pass."""
+    stranger = _get(f"https://private.{TD}/")
+    assert _framing(stranger) == (None, f"'self' https://{LODGE}")
+    assert 'target="_top"' in stranger.text  # the Lodge refuses to open inside its own pane
+    for host in ("", "evil.example; script-src *", "a.example\nX-Evil: 1", "a.example https://b.example"):
+        monkeypatch.setattr(server_app.tunnel_mgr, "get_tunnel_hostname", lambda host=host: host)
+        page = server_app._app_host_refused("private")
+        assert _framing(page) == ("DENY", "'none'") and b"<a " not in page.body
+    monkeypatch.undo()
+
+
+def test_a_refusal_in_the_lodge_may_be_framed_by_the_lodge(lodge, manifest):
+    manifest("private", cloudflare=False)
+    page = _get(f"https://{LODGE}/app/private/")
+    assert page.status_code == 403 and _framing(page) == ("SAMEORIGIN", "'self'")
 
 
 def test_a_refusal_says_why_in_the_lodges_log_only(lodge, manifest, monkeypatch, caplog):

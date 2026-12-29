@@ -122,7 +122,7 @@ These five are all there is, in the words the Lodge uses. Change one only when t
 |---|---|---|---|---|
 | **Private** (default) | the owner: on this computer, and at the lodge's Cloudflare address after signing in | `woltspace app access my-app --cloudflare`, if it was turned off | nothing on this computer; elsewhere a named tunnel and the access setting | No access setting: it opens from the Lodge only, not from its own address. Fix: `woltspace access setup` |
 | **Shared** | the owner and the emails or `@domain`s on the app's list. They see this app, never the Lodge | `woltspace app share my-app --to sam@example.com` | a named tunnel, the access setting in force with the apps' login, an API token that may edit Access policies | The command names what is missing and shares nothing. Someone on the list whom Cloudflare still stops: `woltspace app share my-app --sync` |
-| **Public** | everyone who has the link | `woltspace app access my-app --public`; end it with `--private` | the app running, and public links allowed in this lodge | Off on fresh installs: see "Making an app public" |
+| **Public** | everyone who has the link | `woltspace app access my-app --public`; `--private` ends the link and nothing else: invited guests stay | the app running, and public links allowed in this lodge | Off on fresh installs: see "Making an app public" |
 | **Local only** | whoever uses this computer. Off at Cloudflare and on Tailscale, for the owner too. Every app of a lodge without a Cloudflare address is like this until Tailscale is on | `woltspace app access my-app --local` | nothing | It also ends a public link. The guest list is kept, but opens nothing |
 | **Tailscale** (beside any of the others) | everyone on the owner's tailnet, with no sign-in | `woltspace app access my-app --tailnet`; off with `--no-tailnet` | the lodge on the tailnet, and `tailscale serve` for the app's port | The woltspace tailscale skill has the steps |
 
@@ -150,6 +150,10 @@ woltspace app share my-app --sync                     # tell Cloudflare the list
 ```
 
 `--to` lets the guest in at Cloudflare and in the lodge, and prints the link to send. They sign in with that email. A `@domain` invites everyone with an address there, so use it only for a domain the owner's own people have, never `@gmail.com` or another public mail provider.
+
+The guide for people, from turning on emailed codes to what a guest sees: `$WOLTSPACE_DIR/docs/share-an-app.md`.
+
+**"Make it private" on a shared app** means taking the guests off: `--revoke` each one. `woltspace app access my-app --private` ends only a public link, leaves the guests in, and names them.
 
 `--revoke` closes the lodge first, so the guest is out even when Cloudflare fails; it then says so. After such a failure run `--sync` until it works, and always before `woltspace access clear`: that command reads only the lodge's list and does not see a guest left at Cloudflare. `--lodge-only` changes only the lodge's list, for an owner who keeps Cloudflare's rules by hand.
 

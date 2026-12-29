@@ -320,7 +320,7 @@ test("Shared on a locked app with saved guests warns naming them before restorin
   assert.equal(findButton(host, "Shared · 2")?.getAttribute("aria-pressed"), "true");
 });
 
-test("Public asks first, respects sharing_enabled=false, and Private clears saved guests BEFORE ending Public", async (t) => {
+test("Public asks first, respects sharing_enabled=false, and Public -> Private unshares BEFORE clearing saved guests (fail-closed)", async (t) => {
   const offHost = await openDetail(t, { cloudflare: true, local_locked: false, sharing_enabled: false });
   await click(findButton(offHost, "Public"));
   await flush();
@@ -350,7 +350,7 @@ test("Public asks first, respects sharing_enabled=false, and Private clears save
   await flush();
   assert.equal(changeCalls.length, before);
 
-  // Public + saved guests -> tapping Private asks FIRST (Cancel does nothing), then clears guests BEFORE unshare
+  // Public + saved guests -> tapping Private asks FIRST (Cancel does nothing), then unshares FIRST before clearing guests
   const publicWithGuests = await openDetail(t, {
     cloudflare: true,
     local_locked: false,
@@ -372,11 +372,76 @@ test("Public asks first, respects sharing_enabled=false, and Private clears save
   await click(findButton(findConfirmDialog(), "Remove guests"));
   await flush();
   assert.deepEqual(changeCalls, [
-    { name: "woodshop", change: "clear_shares" },
     { name: "woodshop", change: "unshare" },
+    { name: "woodshop", change: "clear_shares" },
   ]);
   assert.equal(currentApps[0].guests, 0);
   assert.equal(currentApps[0].shared, undefined);
+
+  // Negative test on Public -> Private: if clear_shares fails after unshare, public link is ALREADY closed (fails closed to Shared · 2)
+  let callNum = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === "/api/apps/change") {
+      callNum += 1;
+      if (callNum === 2) nextError = { status: 500, error: "could not clear guest list" };
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const publicClearFail = await openDetail(t, {
+      cloudflare: true,
+      local_locked: false,
+      shared: "https://woodshop.example.test/s/abc123",
+      guests: 2,
+      shares: ["sam@example.com", "pat@example.com"],
+    });
+    callNum = 0;
+    await click(findButton(publicClearFail, "Private"));
+    await flush();
+    await click(findButton(findConfirmDialog(), "Remove guests"));
+    await flush();
+    assert.deepEqual(changeCalls, [
+      { name: "woodshop", change: "unshare" },
+      { name: "woodshop", change: "clear_shares" },
+    ]);
+    assert.equal(currentApps[0].shared, undefined, "public link closed even when guest clear fails");
+    assert.equal(findButton(publicClearFail, "Public")?.getAttribute("aria-pressed"), "false");
+    assert.equal(findButton(publicClearFail, "Shared · 2")?.getAttribute("aria-pressed"), "true");
+    assert.match(publicClearFail.textContent, /could not clear guest list/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Public -> Shared checks readiness BEFORE unsharing (both unready named tunnel and quick tunnel with no tunnel_domain)
+  const publicUnready = await openDetail(t, {
+    cloudflare: true,
+    local_locked: false,
+    access_ready: false,
+    shared: "https://woodshop.example.test/s/abc123",
+    guests: 0,
+    shares: [],
+  });
+  await click(findButton(publicUnready, "Shared"));
+  await flush();
+  assert.equal(changeCalls.length, 0, "does NOT call unshare when access_ready is false");
+  assert.equal(findButton(publicUnready, "Public")?.getAttribute("aria-pressed"), "true");
+  assert.match(publicUnready.textContent, /finish my app sign-in setup/);
+
+  const publicQuickTunnel = await openDetail(t, {
+    tunnel_domain: "",
+    cloudflare: false,
+    local_locked: false,
+    access_ready: false,
+    shared: "https://random.trycloudflare.com",
+    guests: 0,
+    shares: [],
+  });
+  await click(findButton(publicQuickTunnel, "Shared"));
+  await flush();
+  assert.equal(changeCalls.length, 0, "does NOT call unshare when tunnel_domain is empty");
+  assert.equal(findButton(publicQuickTunnel, "Public")?.getAttribute("aria-pressed"), "true");
+  assert.match(publicQuickTunnel.textContent, /Ask a wolt: set up phone access for my lodge\./);
 
   // Local only -> Public with saved guests warns naming them (since Cloudflare goes back on)
   const localWithGuests = await openDetail(t, {
@@ -591,6 +656,10 @@ test("classic /a/<app> (app-page.js) enforces clear-before-unlock negative guard
       if (failTailnet) return { ok: false, status: 409, json: async () => ({ error: "tailscale busy" }) };
       appState.tailnet_on = body.on;
     }
+    if (u.endsWith("/unshare")) {
+      appState.sharing = false;
+      appState.tunnel_url = null;
+    }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   };
 
@@ -655,4 +724,40 @@ test("classic /a/<app> (app-page.js) enforces clear-before-unlock negative guard
   assert.equal(btn("Tailscale").getAttribute("aria-pressed"), "true");
   assert.equal(btn("Local only").getAttribute("aria-pressed"), "false");
   assert.match(root.textContent, /tailscale busy/);
+
+  // 4. Public -> Shared on /a/<app> when !access_ready does NOT call /unshare and reveals readiness fix
+  appState.cloudflare_on = true;
+  appState.sharing = true;
+  appState.tunnel_url = "https://woodshop.example.test";
+  appState.access_ready = false;
+  appState.dns_ok = true;
+  appState.shares = ["a@example.com"];
+  appState.guests = 1;
+  calls.length = 0;
+  btn("Tailscale").click(); // trigger reload of updated appState (turns off tailscale cleanly once failTailnet=false)
+  failTailnet = false;
+  calls.length = 0;
+  btn("Tailscale").click();
+  await new Promise((r) => setTimeout(r, 25));
+  calls.length = 0;
+
+  btn("Shared · 1").click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(calls.length, 0, "/a/<app> does not unshare when !access_ready");
+  assert.equal(btn("Public").getAttribute("aria-pressed"), "true");
+  assert.match(root.textContent, /finish my app sign-in setup/);
+
+  // 5. Public -> Private on /a/<app> with saved guests calls /unshare FIRST, so failed guest clear still closes Public
+  failShares = true;
+  calls.length = 0;
+  btn("Private").click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(calls, [
+    ["POST", "/apps/woodshop/unshare", null],
+    ["PUT", "/apps/woodshop/shares", { shares: [] }],
+  ]);
+  assert.equal(appState.sharing, false, "/a/<app> closed public link before attempting guest clear");
+  assert.equal(btn("Public").getAttribute("aria-pressed"), "false");
+  assert.equal(btn("Shared · 1").getAttribute("aria-pressed"), "true");
+  assert.match(root.textContent, /shares clear failed/);
 });

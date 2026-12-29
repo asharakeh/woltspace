@@ -72,9 +72,10 @@ def every_guest(wolts_dir: Path) -> set[str]:
     return set().union(*every_list(wolts_dir).values())
 
 
-def sync(wolts_dir: Path, more: set[str] = frozenset()) -> None:
+def sync(wolts_dir: Path, more: set[str] = frozenset(), *, check_login: bool = False) -> bool | None:
     """Tell Cloudflare every guest there is, plus `more`. Raises before any write without an access
-    setting in force that covers the apps: a guest let in there could otherwise reach the Lodge itself."""
+    setting in force that covers the apps: a guest let in there could otherwise reach the Lodge itself.
+    `check_login` and the answer are those of `CloudflareAccess.sync_guests`."""
     guests = every_guest(wolts_dir) | more
     try:
         setting = access_settings.load(access_settings.config_path(wolts_dir))
@@ -83,11 +84,13 @@ def sync(wolts_dir: Path, more: set[str] = frozenset()) -> None:
     if setting is None or not setting.apps_aud:
         raise NotReady("Finish Cloudflare sign-in setup first (ask a wolt to run: woltspace access setup)"
                        + (" before inviting people." if more else "."))
-    CloudflareAccess(wolts_dir).sync_guests(setting.apps_aud, sorted(guests))
+    return CloudflareAccess(wolts_dir).sync_guests(setting.apps_aud, sorted(guests), check_login=check_login)
 
 
-def change(wolts_dir: Path, app: str, *, add: set[str], remove: set[str], lodge_only: bool) -> tuple[list[str], str]:
-    """Let guests in or take them off, here and at Cloudflare. Answers the app's list and a warning.
+def change(wolts_dir: Path, app: str, *, add: set[str], remove: set[str],
+           lodge_only: bool) -> tuple[list[str], str, str]:
+    """Let guests in or take them off, here and at Cloudflare. Answers the app's list, a warning, and whether
+    Cloudflare's login methods let guests in: "ok", "skipped" (they cannot be read) or "" (not asked).
 
     Adding: Cloudflare first, so a failure there writes nothing here. Taking off: the lodge first and
     for good, so the guest is out even when Cloudflare fails, which is then the warning."""
@@ -95,14 +98,14 @@ def change(wolts_dir: Path, app: str, *, add: set[str], remove: set[str], lodge_
         add = {normalize(entry) for entry in add}
         if add:
             every_guest(wolts_dir)
-        listed, warning = set(shares(wolts_dir, app)), ""
+        listed, warning, login_check = set(shares(wolts_dir, app)), "", ""
         off = listed & {entry.strip().casefold() for entry in remove}
         if remove or not add:
             listed = set(set_shares(wolts_dir, app, sorted(listed - off)))
         if add:
             try:
                 if not lodge_only:
-                    sync(wolts_dir, add)
+                    login_check = "ok" if sync(wolts_dir, add, check_login=True) else "skipped"
             except CloudflareError as exc:
                 said = f"{', '.join(sorted(off))} taken off, but nobody was added" if off else "Nothing was shared"
                 raise type(exc)(f"{said}: {exc}") from None
@@ -112,7 +115,7 @@ def change(wolts_dir: Path, app: str, *, add: set[str], remove: set[str], lodge_
                 sync(wolts_dir)
             except (CloudflareError, ValueError) as exc:
                 warning = f"Closed in the lodge, but the entry is left at Cloudflare: {exc}"
-        return sorted(listed), warning
+        return sorted(listed), warning, login_check
 
 
 def at_cloudflare(wolts_dir: Path, app: str) -> dict:

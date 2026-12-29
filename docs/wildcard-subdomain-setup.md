@@ -37,7 +37,7 @@ APP_RESULT=$(curl -X POST \
 # Extract app ID
 APP_ID=$(echo "$APP_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['result']['id'])")
 
-# Create allow policy (email OTP)
+# Create allow policy
 curl -X POST \
   "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/access/apps/${APP_ID}/policies" \
   -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
@@ -52,6 +52,12 @@ curl -X POST \
 ```
 
 The auth cookie is scoped to `.yourdomain.com`, so logging in once (at the lodge or any app) grants access to all subdomains for the session duration.
+
+**Guests need a login method they can use.** A new Zero Trust organization offers only the "Cloudflare" login, for members of the Cloudflare account. To invite anyone else, turn on **One-time PIN** (emailed codes) yourself in the Cloudflare dashboard: **Zero Trust → Integrations → Identity providers → Add new identity provider → One-time PIN** (older dashboards: **Settings → Authentication → Login methods**). The lodge's API token cannot: Cloudflare answers 403.
+
+One-time PIN turns on for every Access application whose login methods are not limited. To have emailed codes on `*.yourdomain.com` only, first limit the other applications (such as the Lodge itself) to their chosen login method.
+
+`woltspace app share` checks this and invites nobody while guests could not sign in. A token without **Access: Organizations, Identity Providers, and Groups: Read** still shares, but cannot check it. Step by step: [Let someone open your app](share-an-app.md).
 
 ### 2. Tunnel ingress rule
 

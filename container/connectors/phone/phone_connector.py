@@ -29,6 +29,7 @@ import hashlib
 import base64
 import html.parser
 import http.client
+import select
 import socket
 import http.server
 import json
@@ -51,7 +52,11 @@ _LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
+import chat_mirror
 import page_origin
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mirror import Mirror
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 log = logging.getLogger("phone_connector")
@@ -1204,7 +1209,7 @@ def set_look(wolt, look):
 _PICKER_TIERS = ("raccoon", "beaver", "otter")
 
 
-def harnesses_for_picker():
+def harnesses_for_picker(lodge_wide=False):
     """A lodge phone: the engines a wolt can run on, for the card's Settings. Only what a picker draws: id, label,
     emoji, icon, whether its model is free text, its catalog of model id+label, and the model each of the three
     sizes gets when nothing is pinned (the lodge's own per-tier default, so the card can say what is in force)."""
@@ -1228,8 +1233,104 @@ def harnesses_for_picker():
                     "catalog": catalog[:300],
                     "models": {tier: str(models[tier])[:160] for tier in _PICKER_TIERS
                                if isinstance(models.get(tier), str) and models[tier]}})
+        if lodge_wide:  # the lodge's Settings also says which engines take a model for each size
+            out[-1]["tier_picker"] = bool(h.get("tier_model_picker"))
     default = d.get("default")
     return {"default": default[:40] if isinstance(default, str) else "", "harnesses": out}
+
+
+_IDLE_MAX = 8760 * 3600
+
+
+def lodge_settings():
+    """A lodge phone: what the lodge's Settings screen draws. The engines and the default one, the model each size
+    of wolt starts on, how long an idle session stays up (None: for ever), and the lodge's flags, to read. The
+    flags are left out (None) when the lodge cannot report them; the rest still shows."""
+    picked = harnesses_for_picker(lodge_wide=True)
+    if picked is None:
+        return 502, {"error": "the lodge isn't answering"}
+    try:
+        with urllib.request.urlopen(LODGE_API + "/settings/session-expiry", timeout=5) as r:
+            idle = json.load(r).get("idle_timeout_seconds")
+    except Exception:
+        return 502, {"error": "the lodge isn't answering"}
+    if not (idle is None or (isinstance(idle, int) and not isinstance(idle, bool))):
+        return 502, {"error": "the lodge isn't answering"}
+    try:
+        with urllib.request.urlopen(f"{LODGE_API}/api/flags", timeout=5) as r:
+            report = json.load(r)
+        flags = [{k: str(row.get(k) or "")[:300] for k in ("title", "flag", "state", "source", "note")}
+                 for row in report["rows"][:200] if isinstance(row, dict)]
+    except Exception:
+        flags = None
+    return 200, {**picked, "idle_timeout_seconds": idle, "flags": flags}
+
+
+_CONNECTOR_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_NOT_CHAT_APPS = ("wolf", "vulture")  # the lodge's own helpers: scheduled jobs and its watcher, not ways to reach it
+
+
+def lodge_connectors():
+    """A lodge phone: what the Connectors part of the lodge's Settings draws. The lodge's address (off, a temporary
+    one or a permanent one), and each connector the lodge runs: its name, whether it is switched on, its state and
+    its last error. Never a command, a path, a process id or a log."""
+    try:
+        with urllib.request.urlopen(LODGE_API + "/tunnel", timeout=5) as r:
+            tunnel = json.load(r)
+        with urllib.request.urlopen(LODGE_API + "/health", timeout=5) as r:
+            health = json.load(r)
+    except Exception:
+        return 502, {"error": "the lodge isn't answering"}
+    if not isinstance(tunnel, dict) or not isinstance(health, dict):
+        return 502, {"error": "the lodge isn't answering"}
+    rows = health.get("connectors") if isinstance(health.get("connectors"), list) else []
+    return 200, {
+        "address": {"mode": str(tunnel.get("mode") or "off")[:20], "url": str(tunnel.get("url") or "")[:300]},
+        "connectors": [{"name": c["name"][:64], "enabled": bool(c.get("enabled")),
+                        "state": str(c.get("state") or "")[:40], "error": str(c.get("error") or "")[:300]}
+                       for c in rows[:50] if isinstance(c, dict) and isinstance(c.get("name"), str)
+                       and c["name"] not in _NOT_CHAT_APPS]}
+
+
+def restart_lodge_connector(name):
+    """A lodge phone: its owner restarts one connector, as the lodge's own Connectors page does. It then runs the
+    code and settings on disk; the lodge stays up. Restarting this very connector cuts the answer short."""
+    if not (isinstance(name, str) and _CONNECTOR_NAME.fullmatch(name)) or name in _NOT_CHAT_APPS:
+        return 400, {"error": "that connector name doesn't look right"}
+    code, said = lodge_change(f"/connectors/{urllib.parse.quote(name, safe='')}/restart", 30, "the lodge could not restart it")
+    return code, ({"ok": True} if code == 200 else said)
+
+
+def set_lodge_settings(patch):
+    """A lodge phone: its owner changes one lodge-wide setting, as the lodge's own Settings page does: the default
+    engine, the model one size of wolt starts on with one engine, or how long an idle session stays up. The lodge
+    checks the value and keeps it in woltspace.json; this only bounds and hands the one change over."""
+    if not isinstance(patch, dict) or len(patch) != 1:
+        return 400, {"error": "one setting at a time: an engine, a model for a size, or the idle time"}
+    failed = "the lodge would not take that setting"
+    if "harness" in patch:
+        harness = patch["harness"]
+        if not (isinstance(harness, str) and _HARNESS_ID.fullmatch(harness)):
+            return 400, {"error": "that engine id doesn't look right"}
+        return lodge_change("/harness/default", 10, failed, {"harness": harness})
+    if "tier" in patch:
+        tier = patch["tier"]
+        if not isinstance(tier, dict) or set(tier) != {"harness", "size", "model"}:
+            return 400, {"error": "a model for a size is an engine, a size and a model"}
+        if not (isinstance(tier["harness"], str) and _HARNESS_ID.fullmatch(tier["harness"])):
+            return 400, {"error": "that engine id doesn't look right"}
+        if tier["size"] not in _PICKER_TIERS:
+            return 400, {"error": "a size is raccoon, beaver or otter"}
+        if not (isinstance(tier["model"], str) and _MODEL_ID.fullmatch(tier["model"])):
+            return 400, {"error": "that model id doesn't look right"}
+        return lodge_change("/harness/tiers", 10, failed, {"harness": tier["harness"], "tiers": {tier["size"]: tier["model"]}})
+    if "idle_timeout_seconds" in patch:
+        idle = patch["idle_timeout_seconds"]
+        if idle is not None and not (isinstance(idle, int) and not isinstance(idle, bool)
+                                     and 3600 <= idle <= _IDLE_MAX and idle % 3600 == 0):
+            return 400, {"error": "the idle time is a whole number of hours, from 1 hour to 365 days, or never"}
+        return lodge_change("/settings/session-expiry", 10, failed, {"idle_timeout_seconds": idle})
+    return 400, {"error": "one setting at a time: an engine, a model for a size, or the idle time"}
 
 
 def wolt_memory(wolt):
@@ -2747,12 +2848,26 @@ async def watch_opener(thread: str, event: str) -> None:
     expire_opener(thread, event)
 
 
+def lodge_root() -> Path:
+    return DATA.resolve().parents[1]  # <wolts>/.space/phone
+
+
+def mirror() -> Mirror | None:
+    """The terminal's side of the chats, when the lodge has it switched on."""
+    return Mirror(sys.modules[__name__], lodge_root()) if chat_mirror.active(lodge_root()) else None
+
+
 async def hand_in(c: dict, m: dict) -> None:
     if c.get("members"):
         await group_delivery(c, m, m.get("wolt", "") if m.get("kind") == "wolt" else "")
         return
     if not member_now(c):  # left or removed since this was queued: dropped, not sent
         return
+    session = c.get("session")
+    text = str(m.get("text") or "").strip()
+    if session and text and not c.get("parent") and not m.get("audio") and not m.get("files") and (side := mirror()):
+        if await asyncio.to_thread(side.answer, c, session, text):  # it answered the terminal's permission dialog
+            return
     lock = CHAT_LOCKS.setdefault(c["thread"], asyncio.Lock())
     async with lock:
         now = time.time()
@@ -3709,6 +3824,12 @@ class Page(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/harnesses":
                 picked = harnesses_for_picker()
                 return self.answer(502, {"error": "the lodge isn't answering"}) if picked is None else self.answer(200, picked)
+            if url.path == "/api/lodge/settings":
+                code, response = lodge_settings()
+                return self.answer(code, response)
+            if url.path == "/api/lodge/connectors":
+                code, response = lodge_connectors()
+                return self.answer(code, response)
             if url.path == "/api/wolt/memory":
                 code, response = wolt_memory(q.get("wolt", [""])[0])
                 return self.answer(code, response)
@@ -3763,11 +3884,40 @@ class Page(http.server.BaseHTTPRequestHandler):
                 page = page.replace(locked, b"content=\"frame-src 'self'\"")
         return self.answer(200, page, mimetypes.guess_type(file.name)[0] or "application/octet-stream")
 
+    def hooked(self):
+        """A session's hook (chat_mirror_hook.py). The lodge never forwards this path, so only a program that can
+        open the owner-only socket reaches it; a browser's request is refused all the same."""
+        if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+            return self.answer(403, {"error": "not for a browser"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= 1_000_000:
+                raise ValueError
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict):
+                raise ValueError
+        except ValueError:
+            return self.answer(400, {"error": "invalid event"})
+        decision = side.event(data, self.hung_up) if (side := mirror()) else None
+        try:
+            return self.answer(200, {"ok": True, **({"decision": decision} if decision else {})})
+        except OSError:  # the hook is gone: nobody to tell
+            pass
+
+    def hung_up(self) -> bool:
+        """The caller closed its end: a hook the engine stopped because the terminal said no."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
     def do_POST(self):
         try:
             self.rfile = Unread(self.rfile, max(0, int(self.headers.get("Content-Length") or 0)))
         except ValueError:
             return self.answer(400, {"error": "invalid length"})
+        if urllib.parse.urlsplit(self.path).path == "/hook/mirror":
+            return self.hooked()
         if not (self.known() and self.ours()):
             return self.answer(403, {"error": "only the phone's own page may change things"})
         if self.headers.get("Sec-Fetch-Site") != "same-origin":
@@ -3965,6 +4115,12 @@ class Page(http.server.BaseHTTPRequestHandler):
             return self.answer(code, response)
         if url.path == "/api/look" and isinstance(data, dict):
             code, response = set_look(data.get("wolt"), data.get("look"))
+            return self.answer(code, response)
+        if url.path == "/api/lodge/connectors/restart" and isinstance(data, dict):
+            code, response = restart_lodge_connector(data.get("name"))
+            return self.answer(code, response)
+        if url.path == "/api/lodge/settings" and isinstance(data, dict):
+            code, response = set_lodge_settings(data.get("settings"))
             return self.answer(code, response)
         if url.path == "/api/wolts/settings" and isinstance(data, dict):
             code, response = set_wolt_settings(data.get("wolt"), data.get("settings"))

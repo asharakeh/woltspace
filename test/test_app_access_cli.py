@@ -76,6 +76,21 @@ def test_a_public_link_says_when_cloudflare_still_asks_for_a_sign_in(ask, lodge,
     assert cloudflare.writes == []
 
 
+def test_private_ends_the_link_and_says_who_is_still_invited(ask, lodge):  # noqa: F811
+    from server import app_sharing
+
+    app_sharing.set_shares(lodge, "notes", ["dana@example.org", "sam@example.com"])
+    ask("notes", "--public")
+    for _ in range(2):  # with a link to end, and with none
+        out = ask("notes", "--private")
+        assert out.startswith("notes: Shared\nStill shared with: dana@example.org, sam@example.com. ")
+        assert "woltspace app share notes --revoke <email>" in out and _manifest(lodge)["public"] is False
+    assert "Still shared" in json.loads(ask("notes", "--private", "--json"))["note"]
+    assert "Still shared" not in ask("notes") and "note" not in json.loads(ask("notes", "--json"))
+    ask("notes", "--local")  # the list is kept but opens nothing
+    assert "Still shared" not in ask("notes", "--private")
+
+
 def test_ending_a_public_link_counts_for_an_app_that_is_stopped(ask, lodge):  # noqa: F811
     """`public` left behind would share it again at its next start."""
     path = lodge / "apps" / "maps" / "woltspace.json"

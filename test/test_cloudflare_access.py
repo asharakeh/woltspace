@@ -21,10 +21,11 @@ TOKEN = "dummy-token-not-real"
 TEAM = "example-team.cloudflareaccess.com"
 OWNER = {"email": {"email": "Alice.B@example.com"}}
 LODGE_AUD, APPS_AUD = "lodge-aud-0123456789", "apps-aud-0123456789"
+MEMBERS = {"id": "cf", "type": "cloudflare", "name": "", "config": {"restrict_to_account_members": True}}
 
 
 class FakeCloudflare:
-    """The four Access calls the lodge makes, on state a test can read and break."""
+    """The Access calls the lodge makes, on state a test can read and break."""
 
     def __init__(self):
         self.apps = [{"id": "other", "aud": "other-aud-0123456789", "domain": "lodge.example.org/admin"},
@@ -34,6 +35,7 @@ class FakeCloudflare:
         self.policies = {"L": [{"id": "p1", "name": "allow-owner", "decision": "allow", "include": [OWNER]}],
                          "W": [{"id": "p2", "name": "allow-owner", "decision": "allow", "include": [OWNER]}],
                          "other": []}
+        self.idps = [MEMBERS, {"id": "otp", "type": "onetimepin", "name": "", "config": {}}]
         self.login_page = ""
         self.calls, self.refuse = [], {}  # refuse: "METHOD path-regex" -> (status, code, message) or an exception
 
@@ -53,6 +55,8 @@ class FakeCloudflare:
                 return httpx.Response(status, json={"success": False, "errors": [{"code": code, "message": message}]})
         if path == "/organizations":
             return self.ok({"auth_domain": TEAM})
+        if path == "/identity_providers":
+            return self.ok(self.idps)
         if path == "/apps":  # two to a page, so the last one is only found by turning it
             page = int(request.url.params["page"])
             return self.ok(self.apps[2 * page - 2:2 * page], total_pages=-(-len(self.apps) // 2))
@@ -173,6 +177,22 @@ def test_setup_without_an_apps_login_says_what_will_not_work(setup, tmp_path, cl
     assert any("*.example.org" in notice for notice in said["notices"])
 
 
+@pytest.mark.parametrize("now", [(), ("--now",)])
+def test_setup_warns_before_it_ends_sharing_and_the_way_back_works(setup, tmp_path, cloudflare, now):
+    from woltspace import cli
+
+    path = access_settings.config_path(tmp_path)
+    assert setup("--now")[0] == 0 and "clears" not in setup("--now")[1]
+    apps_login = cloudflare.apps.pop()
+    assert any("sharing apps by email stops" in notice for notice in json.loads(setup("--json")[1])["notices"])
+    code, out, _ = setup(*now)
+    assert code == 0 and "*.example.org any more" in out and "clears" in out and "sharing apps by email stops" in out
+    fix = re.search(r"woltspace (access set --apps-aud .*)", out)[1].split()
+    assert cli.main(fix) == 0
+    kept = access_settings.load(path) if now else access_settings.pending(path).settings
+    assert kept.apps_aud == APPS_AUD == apps_login["aud"]
+
+
 def test_setup_warns_when_no_chat_app_could_let_the_owner_back_in(setup, tmp_path):
     assert "locked out" in setup()[1]
     _env(tmp_path, ENABLE_SLACK_BOT="true", SLACK_BOT_TOKEN="x")
@@ -278,7 +298,7 @@ def test_sharing_keeps_one_policy_with_the_guests_of_every_app(lodge, cloudflare
     cloudflare.policies["W"] = list(by_hand)
     assert _put(add=" Sam@Example.com ") == (200, {
         "ok": True, "app": "notes", "shares": ["sam@example.com"], "guests": 1,
-        "url": "https://notes.example.org", "warning": ""})
+        "url": "https://notes.example.org", "warning": "", "login_check": "ok"})
     assert _put(add="@partner.org")[0] == 200 and _put("maps", add="sam@example.com")[0] == 200
     assert _put("maps", add="dana@example.org")[0] == 200
     assert cloudflare.guests() == ["@partner.org", "dana@example.org", "sam@example.com"]
@@ -385,7 +405,7 @@ def test_requests_that_make_no_sense_are_refused_before_cloudflare(lodge, cloudf
         assert _put(**body)[0] == status
     assert _put("missing", add="sam@example.com")[0] == 404
     status, said = _put("maps", add="sam@example.com")
-    assert status == 409 and "Local only" in said["error"]
+    assert status == 409 and "Local only" in said["error"] and "woltspace app access maps --cloudflare" in said["error"]
     assert cloudflare.calls == [] and _lists(lodge) == {}
 
 
@@ -411,6 +431,66 @@ def test_the_command_prints_the_link_and_fails_when_half_is_left(lodge, cloudfla
     assert _lists(lodge) == {"maps": ["dana@example.org"]}
 
 
+@pytest.mark.parametrize("idps,allowed,says", [
+    ([MEMBERS], [], "Enable One-time PIN"),
+    ([MEMBERS, {"id": "otp", "type": "onetimepin"}], ["cf"], "login methods of the *.example.org application too"),
+])
+def test_nobody_is_invited_to_a_login_only_account_members_pass(lodge, cloudflare, idps, allowed, says):
+    assert _put(add="dana@example.org")[0] == 200
+    cloudflare.idps, cloudflare.apps[2]["allowed_idps"] = idps, allowed
+    cloudflare.calls.clear()
+    for body in ({"add": "sam@example.com"}, {"shares": ["dana@example.org", "sam@example.com"]}):
+        status, said = _put(**body)
+        assert status == 409 and said["error"].startswith("Nothing was shared: ") and says in said["error"]
+        assert "docs/share-an-app.md" in said["error"] and (ROOT / "docs" / "share-an-app.md").is_file()
+    assert cloudflare.writes == [] and _lists(lodge) == {"notes": ["dana@example.org"]}
+    # What adds nobody at Cloudflare is not held up, and does not ask.
+    cloudflare.calls.clear()
+    for body in ({"sync": True}, {"add": "eve@example.com", "lodge_only": True}, {"remove": "dana@example.org"}):
+        status, said = _put(**body)
+        assert status == 200 and said["warning"] == "" and "login_check" not in said
+    assert ("GET", "/identity_providers") not in cloudflare.calls
+    assert cloudflare.guests() == ["eve@example.com"] and _lists(lodge) == {"notes": ["eve@example.com"]}
+
+
+@pytest.mark.parametrize("idps,allowed", [
+    ([MEMBERS, {"id": "otp", "type": "onetimepin"}], []),
+    ([MEMBERS, {"id": "otp", "type": "onetimepin"}], ["cf", "otp"]),
+    ([{**MEMBERS, "config": {"restrict_to_account_members": False}}], []),
+    ([{**MEMBERS, "config": {}}], None),
+    ([{"id": "cf", "type": "cloudflare"}], []),
+    ([MEMBERS, {"id": "g", "type": "google", "config": {}}], ["g"]),
+    ([{"id": "h", "type": "github", "config": {"restrict_to_account_members": True}}], []),
+    ([], []),
+    ([MEMBERS], ["gone"]),
+])
+def test_a_login_guests_may_pass_never_holds_up_a_share(lodge, cloudflare, idps, allowed):
+    cloudflare.idps, cloudflare.apps[2]["allowed_idps"] = idps, allowed
+    status, said = _put(add="sam@example.com")
+    assert (status, said["login_check"]) == (200, "ok") and cloudflare.guests() == ["sam@example.com"]
+
+
+@pytest.mark.parametrize("answer", [(401, 10000, "Authentication error"), (403, 10000, "Authentication error"),
+                                    (500, 7, "oops")])
+def test_login_methods_that_cannot_be_read_are_a_note_not_a_failure(lodge, cloudflare, monkeypatch, capsys, answer):
+    from starlette.testclient import TestClient
+    from test_app_email_sharing import _ctl
+
+    import server.app as server_app
+
+    cloudflare.idps, cloudflare.refuse = [MEMBERS], {"GET /identity_providers": answer}
+    status, said = _put(add="dana@example.org")
+    assert (status, said["login_check"], said["warning"]) == (200, "skipped", "")
+    ctl = _ctl(TestClient(server_app.app, base_url="http://localhost:7777"), monkeypatch)
+    ctl(["app", "share", "notes", "--to", "sam@example.com"])  # no SystemExit: exit code 0
+    out, err = capsys.readouterr()
+    assert "One-time PIN" in out and "*.example.org" in out and err == ""
+    assert cloudflare.guests() == ["dana@example.org", "sam@example.com"]
+    ctl(["app", "share", "notes", "--revoke", "sam@example.com"])
+    ctl(["app", "share", "notes", "--to", "eve@example.com", "--lodge-only"])
+    assert "One-time PIN" not in capsys.readouterr().out
+
+
 def test_two_shares_at_once_both_count(lodge, cloudflare, monkeypatch):
     """Each tells Cloudflare the whole list, so the second must see what the first wrote."""
     from threading import Barrier, BrokenBarrierError, Thread
@@ -419,12 +499,12 @@ def test_two_shares_at_once_both_count(lodge, cloudflare, monkeypatch):
 
     both, real = Barrier(2), cloudflare_access.CloudflareAccess.sync_guests
 
-    def slow(self, *args):  # without a lock both get here before either has written its list
+    def slow(self, *args, **kwargs):  # without a lock both get here before either has written its list
         try:
             both.wait(timeout=0.5)
         except BrokenBarrierError:
             pass
-        real(self, *args)
+        return real(self, *args, **kwargs)
 
     monkeypatch.setattr(cloudflare_access.CloudflareAccess, "sync_guests", slow)
     threads = [Thread(target=app_sharing.change, args=(lodge, app), kwargs={

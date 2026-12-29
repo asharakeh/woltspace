@@ -156,7 +156,11 @@ CLOUDFLARE_TUNNEL_URL=https://<subdomain>.<domain>
 
 Do this before the tunnel runs, in Step 7 or at the lodge's next restart. Without it, anyone with the address can use the lodge and its terminal.
 
-This adds email OTP login at Cloudflare's edge — unauthenticated requests never reach the lodge.
+This adds a login at Cloudflare's edge — unauthenticated requests never reach the lodge.
+
+**How people sign in there.** A new Zero Trust organization offers one login method, "Cloudflare", and only to members of the Cloudflare account. That is enough for an owner who signs in with their Cloudflare account's email. Emailed codes, which guests need, are a second method, **One-time PIN**, and it is off until the human turns it on in the [Cloudflare dashboard](https://dash.cloudflare.com/): **Zero Trust → Integrations → Identity providers → Add new identity provider → One-time PIN** (older dashboards: **Settings → Authentication → Login methods**). You cannot do it for them: the token from Step 2 only reads login methods, and Cloudflare answers 403 when it tries to add one.
+
+> **One-time PIN turns on for every Access application whose login methods are not limited**, the Lodge's own included. The policies still decide who gets in. To have emailed codes on `*.<domain>` only, first limit the other applications to their chosen login method (**Zero Trust → Access → Applications → the application → Login methods**), then turn it on.
 
 Ask the human for their email address, then:
 
@@ -177,7 +181,7 @@ APP_RESULT=$(curl -s -X POST \
 
 APP_ID=$(echo "$APP_RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['id'])")
 
-# Create policy allowing the user's email via OTP
+# Create policy allowing the user's email
 curl -s -X POST \
   "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/access/apps/$APP_ID/policies" \
   -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
@@ -284,6 +288,8 @@ woltspace app share <app> --to friend@example.com   # or --to @example.org, --re
 
 `app share` lets the guest in at Cloudflare as well, then prints the link to send. It keeps one policy of its own on the apps login, `woltspace-guests <lodge-host>` (e.g. `woltspace-guests your-lodge.example.com`), with the guests of all apps on that lodge, and touches no other. It needs the access setting in force and a token with **Access: Apps and Policies: Edit**; without them it shares nothing and says what is missing. `--revoke` closes the lodge first, so the guest is out even if Cloudflare fails. An owner who keeps Cloudflare's rules by hand adds `--lodge-only`.
 
+Guests need a login method they can use, usually One-time PIN (Step 5). While `*.<domain>` offers only the login for members of the Cloudflare account, `app share` invites nobody and says what to turn on. A token without **Access: Organizations, Identity Providers, and Groups: Read** still shares, but cannot check this: the command then says so, and the human has to look in the dashboard. The guide to give your human: `$WOLTSPACE_DIR/docs/share-an-app.md`.
+
 The app receives the verified login as an `X-Woltspace-Verified-Email` header only when the lodge let the request in by its Access token (not for public apps, local hosts, or the owner's cookie handoff); a header of that name sent by the browser is always removed.
 
 See `$WOLTSPACE_DIR/docs/wildcard-subdomain-setup.md` for full details and troubleshooting.
@@ -303,7 +309,7 @@ curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://<subdomain>.<d
 
 Only a `302` to an address on `cloudflareaccess.com` proves the login. A `403` proves nothing: while `WOLTSPACE_PUBLIC_TUNNEL` is `false`, the lodge does not know its public address and gives everyone a `403`, login or not. On any other answer stop the test tunnel at once, redo Step 5, then test again.
 
-Tell the human to visit the URL in their browser. They'll see a login page: enter their email, then the OTP code. After it they get `untrusted request host`. That is right for now: the lodge lets them in after the restart below.
+Tell the human to visit the URL in their browser. They'll see a login page: sign in with Cloudflare, or with an emailed code if One-time PIN is on (Step 5). After it they get `untrusted request host`. That is right for now: the lodge lets them in after the restart below.
 
 Then stop the test tunnel. Only if the test gave that `302`, set `WOLTSPACE_PUBLIC_TUNNEL=true` in `$WOLTSPACE_WOLTS_DIR/.env` (many lodges have `false` there). Until then it stays `false`. The lodge uses the named tunnel from its next restart. A value exported in the shell that starts the lodge wins over the file.
 

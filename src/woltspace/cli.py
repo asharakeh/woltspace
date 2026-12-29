@@ -1073,8 +1073,19 @@ def _access_setup(args, layout, module) -> int:
     except CloudflareError as exc:
         raise module.AccessInvalid(f"nothing was changed: {exc}") from None
     if apps_login is None:
-        notices.append(f"No Access login covers *.{cloudflare.domain}: apps open from the Lodge only, and cannot be "
-                       "shared with people by email (cloudflare skill, setup, step 6).")
+        try:
+            live = module.load(path)
+        except module.AccessInvalid:
+            live = None
+        if live and live.apps_aud:
+            notices.append(f"No Access login covers *.{cloudflare.domain} any more: putting this setting in force clears "
+                           "the apps' login the lodge has now (apps_aud), and sharing apps by email stops. If you did "
+                           f"not mean that, add the *.{cloudflare.domain} login again and rerun this (cloudflare skill, "
+                           "setup, step 6), or keep the old one: woltspace access set --apps-aud "
+                           f"{shlex.quote(live.apps_aud)}{' --now' if args.now else ''}")
+        else:
+            notices.append(f"No Access login covers *.{cloudflare.domain}: apps open from the Lodge only, and cannot be "
+                           "shared with people by email (cloudflare skill, setup, step 6).")
     if not _has_chat_connector(layout):
         notices.append("No chat app (Telegram, Slack, WhatsApp) is connected: if you are ever locked out, only a "
                        "terminal on the lodge's own computer can let you back in.")

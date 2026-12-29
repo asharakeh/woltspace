@@ -841,17 +841,22 @@ async def _verified_app_caller(conn: Request | WebSocket, guests: Sequence[str])
     return None
 
 
-_GATE_HEADERS = {
-    "Cache-Control": "no-store", "X-Frame-Options": "DENY",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-}
+def _gate_headers(frame: str) -> dict[str, str]:
+    """`frame`: "none", "self", or the one other origin that may frame the card. X-Frame-Options cannot name
+    an origin, so it is left out for that one and the CSP decides alone."""
+    ancestors = {"none": "'none'", "self": "'self'"}.get(frame, f"'self' {frame}")
+    legacy = {"none": "DENY", "self": "SAMEORIGIN"}.get(frame)
+    return {"Cache-Control": "no-store", **({"X-Frame-Options": legacy} if legacy else {}),
+            "Content-Security-Policy": f"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors {ancestors}"}
 
 
-def _app_gate_page(title: str, text: str, href: str = "", label: str = "", status: int = 403) -> HTMLResponse:
+def _app_gate_page(title: str, text: str, href: str = "", label: str = "", status: int = 403,
+                   frame: str = "none") -> HTMLResponse:
     """The lodge's own card in front of an app, with at most one button. The step onward is always a
-    person's click, never a script or a refresh, and no other page may frame it."""
+    person's click, never a script or a refresh. A refusal may show in the Lodge's own preview pane
+    (`frame`), where its button leaves the pane; a card whose button hands out a pass is never framed."""
     title, text = escape(title), escape(text)
-    button = f'<a href="{escape(href)}">{escape(label)}</a>' if href else ""
+    button = f'<a href="{escape(href)}" target="_top">{escape(label)}</a>' if href else ""
     return HTMLResponse(f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -872,16 +877,19 @@ def _app_gate_page(title: str, text: str, href: str = "", label: str = "", statu
 </style>
 </head>
 <body><main><small>WOLTSPACE LODGE</small><h1>{title}</h1><p>{text}</p>{button}</main></body>
-</html>""", status_code=status, headers=_GATE_HEADERS)
+</html>""", status_code=status, headers=_gate_headers(frame))
 
 
 def _app_host_refused(app_name: str) -> HTMLResponse:
     """The one answer to a caller with no right to `app_name` on the tunnel domain. It is the same for
     an app that is private, off, stopped or not there, so it tells a stranger nothing."""
     lodge_host = tunnel_mgr.get_tunnel_hostname()
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", lodge_host):  # it goes into a header
+        lodge_host = ""
     return _app_gate_page(
         "Open this app from your Lodge", "Apps here open only for the lodge owner and the people they are shared with.",
-        f"https://{lodge_host}/app/{app_name}/" if lodge_host else "", "Open from my Lodge")
+        f"https://{lodge_host}/app/{app_name}/" if lodge_host else "", "Open from my Lodge",
+        frame=f"https://{lodge_host}" if lodge_host else "none")
 
 
 def _log_app_refused(conn: Request | WebSocket, host: str, target: _AppProxyTarget) -> None:
@@ -3413,7 +3421,7 @@ async def app_set_shares(name: str, payload: dict = Body(...)):
                             status_code=422)
     value, lodge_only = payload[asked[0]], payload.get("lodge_only") is True
 
-    def store() -> tuple[list[str], str]:
+    def store() -> tuple[list[str], str, str]:
         listed, app_obj = set(app_sharing.shares(WOLTS_DIR, name)), get_app(name)
         wanted = {app_sharing.normalize(entry) for entry in value} if asked == ["shares"] else set()
         add = {value} if asked == ["add"] else wanted - listed
@@ -3422,14 +3430,14 @@ async def app_set_shares(name: str, payload: dict = Body(...)):
         if app_obj is None and (add or asked == ["sync"]):
             raise LookupError(f"App {name} not found")
         if add and app_obj.cloudflare is False:
-            raise AppPolicyError(f"{name} is Local only. Switch it to Private first.")
+            raise AppPolicyError(f"{name} is Local only. Turn Cloudflare on first (woltspace app access {name} --cloudflare).")
         if asked == ["sync"]:
             app_sharing.sync(WOLTS_DIR)
-            return sorted(listed), ""
+            return sorted(listed), "", ""
         return app_sharing.change(WOLTS_DIR, name, add=add, remove=remove, lodge_only=lodge_only)
 
     try:
-        stored, warning = await asyncio.to_thread(store)
+        stored, warning, login_check = await asyncio.to_thread(store)
     except LookupError as exc:
         return JSONResponse({"error": str(exc.args[0])}, status_code=404)
     except AppPolicyError as exc:
@@ -3442,7 +3450,8 @@ async def app_set_shares(name: str, payload: dict = Body(...)):
         _evict_app_port(name)
     domain = tunnel_mgr.get_tunnel_domain()
     return {"ok": True, "app": name, "shares": stored, "guests": len(stored),
-            "url": f"https://{name}.{domain}" if domain else "", "warning": warning}
+            "url": f"https://{name}.{domain}" if domain else "", "warning": warning,
+            **({"login_check": login_check} if login_check else {})}
 
 
 @app.post("/apps/{name}/unshare")
@@ -3746,7 +3755,7 @@ async def serve_app(app_name: str, request: Request, path: str = ""):
         return HTMLResponse(_app_not_found(app_name), status_code=404)
 
     def refused(why: str) -> HTMLResponse:  # the caller is already in the Lodge, so it may say why
-        return _app_gate_page(f"{app_name} can't open here", why, "/", "Go to my Lodge")
+        return _app_gate_page(f"{app_name} can't open here", why, "/", "Go to my Lodge", frame="self")
 
     # Checked before anything of the app is served, its files while it is stopped included.
     # An app opens where the Lodge was opened, or not at all: never a redirect to another network.

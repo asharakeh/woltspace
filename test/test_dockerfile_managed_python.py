@@ -42,5 +42,15 @@ def test_the_pin_is_installed_first_into_a_build_arg_dir_under_opt():
     assert not re.search(r"^ENV .*UV_PYTHON_INSTALL_DIR", text, re.M)
 
 
+def test_the_interpreter_wrapper_comes_from_the_build_context():
+    """A PyPI build may install a release from before the wrapper: its bundle has none."""
+    text = _text()
+    source = "/tmp/local-src/container/config/woltspace-python"
+    assert (DOCKERFILE.parents[1] / source.removeprefix("/tmp/local-src/")).is_file()
+    copied = text.index(f"install -m 0755 {source} /usr/local/bin/woltspace-python")
+    assert text.index("COPY . /tmp/local-src/") < copied < text.index("rm -rf /tmp/local-src ")
+    assert "fi;" in text[text.index("uv tool install --managed-python"):copied]  # both kinds of build
+
+
 def test_debian_python3_stays_for_direct_callers():
     assert re.search(r"apt-get install [^;]*\bpython3\b", _text())

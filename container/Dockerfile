@@ -284,12 +284,12 @@ RUN set -eux; \
       uv tool install --managed-python --no-python-downloads --python "$WOLTSPACE_PYTHON_VERSION" "woltspace==${WOLTSPACE_PYPI_VERSION}"; \
       npm install -g "@woltspace/tui@${WOLTSPACE_TUI_VERSION}"; \
     fi; \
+    install -m 0755 /tmp/local-src/container/config/woltspace-python /usr/local/bin/woltspace-python; \
     npm cache clean --force; \
     rm -rf /tmp/local-src /root/.npm; \
     BUNDLE="$(/usr/local/bin/woltspace paths --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["install_root"])')"; \
     test -d "$BUNDLE/container/lib"; \
     ln -s "$BUNDLE" /workspace/woltspace; \
-    install -m 0755 "$BUNDLE/container/config/woltspace-python" /usr/local/bin/woltspace-python; \
     chmod +x "$BUNDLE"/container/bin/*; \
     /usr/local/bin/woltspace --version | awk '{print $2}' > "$BUNDLE/.version"; \
     gosu node /usr/local/bin/woltspace --version; \

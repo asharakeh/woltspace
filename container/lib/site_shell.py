@@ -67,6 +67,8 @@ _SHELL_OFF_RE = re.compile(
     r"""|<meta[^>]+content\s*=\s*["']off["'][^>]+name\s*=\s*["']wolt-shell["']""",
     re.I,
 )
+
+
 _PAGE_CHAT_OFF_RE = re.compile(
     r"""<meta[^>]+name\s*=\s*["']wolt-page-chat["'][^>]+content\s*=\s*["']off["']"""
     r"""|<meta[^>]+content\s*=\s*["']off["'][^>]+name\s*=\s*["']wolt-page-chat["']""",
@@ -367,20 +369,18 @@ def shell_tags(manifest: dict, drawer: bool = True) -> str:
     return tags
 
 
-def _inject_before_body_end(page_html: str, tags: str) -> str:
+def inject_shell(page_html: str, manifest: dict) -> str:
+    """Add the shell before </body> (or at the end when there is none)."""
+    tags = shell_tags(manifest)
     idx = page_html.lower().rfind("</body>")
     if idx == -1:
         return page_html + tags
     return page_html[:idx] + tags + page_html[idx:]
 
 
-def inject_shell(page_html: str, manifest: dict) -> str:
-    """Add the shell before </body> (or at the end when there is none)."""
-    return _inject_before_body_end(page_html, shell_tags(manifest))
-
-
 def inject_lodge_selection(page_html: str, wolt_name: str) -> str:
     """Add lodge-selection.js (its wolt named on the tag) before </body>, or at the end."""
     tag = (f'<script src="{SHELL_ASSET_BASE}/lodge-selection.js?v={_shell_asset_version("lodge-selection.js")}"'
            f' data-wolt="{html.escape(wolt_name, quote=True)}"></script>')
-    return _inject_before_body_end(page_html, tag)
+    idx = page_html.lower().rfind("</body>")
+    return page_html + tag if idx == -1 else page_html[:idx] + tag + page_html[idx:]

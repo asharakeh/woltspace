@@ -139,18 +139,11 @@ from apps import (
 )
 from sites import ensure_site, site_dir
 import inbox
+import team_roster
 import wolfcore
 import wolt_archive
-from site_shell import (
-    inject_lodge_selection,
-    inject_shell,
-    load_site_config,
-    lodge_chat_wanted,
-    memory_payload,
-    shell_manifest,
-    shell_tags,
-    shell_wanted,
-)
+from site_shell import (inject_lodge_selection, inject_shell, load_site_config, lodge_chat_wanted, memory_payload,
+                        shell_manifest, shell_tags, shell_wanted)
 from . import inbox_routes
 from .inbox_routes import TOKEN_HEADER, router as inbox_router
 from . import access, app_sharing, team_message, team_settings, teams_owner
@@ -370,7 +363,13 @@ def _db_health(adoption: dict) -> dict:
 
 TEMPLATES_DIR = WOLTSPACE_DIR / "templates"
 STATIC_DIR = PUBLIC_DIR / "static"
-templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+
+def sidebar_context(_request: Request) -> dict[str, bool]:
+    return {"show_teams_nav": team_roster.discovery_enabled(WOLTS_DIR)}
+
+
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR), context_processors=[sidebar_context])
 
 # Mount static files (CSS/JS shared across pages)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -1083,20 +1082,20 @@ async def request_origin_guard(request: Request, call_next):
     return await call_next(request)
 
 
-# Who may use the microphone and camera, and who may frame a page. The Lodge page,
-# its embedded chat, wolt site pages, and /w/ pages allow microphone and camera
-# for their own origin only. The Lodge page and /w/ frame nothing above them;
-# site pages and the embedded chat only their own origin. Every other page of the
-# lodge gets neither. Apps on their own subdomain own their headers.
+# Who may use the microphone and camera, and who may frame a page. The Lodge page
+# and its embedded chat record voice notes and take photos; a wolt's site page
+# frames that chat in its drawer, so it allows them for its own origin too. The
+# Lodge page frames nothing above it; a site page and the chat only their own
+# origin. Every other page of the lodge gets neither. Apps on their own
+# subdomain own their headers.
 _DEVICES_SELF = "microphone=(self), camera=(self)"
 _DEVICES_NONE = "microphone=(), camera=()"
 _FRAMED_BY_SELF = re.compile(r"/wolt/[^/]+/site(?:/.*)?|/lodge-embed/?")
-_WOLT_PAGE = re.compile(r"/w/[^/]+/?")
 
 
 def device_policy(path: str, csp: str | None) -> dict[str, str]:
     """The Permissions-Policy (and frame-ancestors, added to any CSP the answer has) for one path."""
-    if path == "/" or _WOLT_PAGE.fullmatch(path):
+    if path == "/":
         ancestors = "'none'"
     elif _FRAMED_BY_SELF.fullmatch(path):
         ancestors = "'self'"
@@ -1111,7 +1110,7 @@ def device_policy(path: str, csp: str | None) -> dict[str, str]:
 async def device_policy_headers(request: Request, call_next):
     response = await call_next(request)
     if _extract_app_subdomain(request.headers.get("host") or ""):
-        return response  # an app's own host: its proxied headers stay as the app sent them
+        return response
     for name, value in device_policy(request.url.path, response.headers.get("content-security-policy")).items():
         response.headers[name] = value
     return response
@@ -1887,12 +1886,6 @@ async def wolt_message(name: str, request: Request):
     safe_wolt = "".join(c for c in name if c.isalnum() or c in "-_")
     if inbox.enabled(WOLTS_DIR):
         return await _terminal_mail(request, safe_wolt)
-    try:
-        body = await request.json()
-    except ValueError:
-        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
-    if not isinstance(body, dict):
-        return JSONResponse({"error": "JSON object required"}, status_code=400)
     session_id = await asyncio.to_thread(_wolt_message_target, safe_wolt)
     if not session_id:
         return JSONResponse(
@@ -1900,6 +1893,7 @@ async def wolt_message(name: str, request: Request):
              "error": f"no live session for wolt '{safe_wolt}'"},
             status_code=404,
         )
+    body = await request.json()
     text = body.get("text")
     if not text:
         return JSONResponse({"error": "text required"}, status_code=400)

@@ -1903,8 +1903,7 @@ def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: s
     """Commit a new launch attempt (its inbox mode, and in native mode its locator)
     before the external launch. Call under the agent's lifecycle lock. With the inbox
     off (mode None) nothing is written and the attempt is "": the launch runs as it did
-    before markers. In paste mode there is no locator: the command is the original one. Native
-    mode for an engine that has no native path launches in paste mode."""
+    before markers. In paste mode there is no locator: the command is the original one."""
     if not mode:
         return ""
     attempt = lifecycle.new_attempt()
@@ -1914,8 +1913,6 @@ def mark_launching(registry: "SessionRegistry", name: str, wolt: str, harness: s
         locator = (native.prepare(registry.wolts_dir, name, resolved, attempt, workdir=workdir)
                    if resolved == "antigravity"
                    else native.prepare(registry.wolts_dir, name, resolved, attempt))
-        if locator is None:  # no native path for this engine (no adapter, or none this launch):
-            mode = "paste"   # hinted by paste, never left in native mode with nothing to hint through
     else:
         locator = None
     updates: dict = {

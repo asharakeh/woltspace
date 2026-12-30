@@ -418,7 +418,7 @@ SKEWED = {  # a lodge on another version: that row (or the coverage) shown as fi
     "free note": _tampered(lambda r: r["rows"][0].update(note=SECRET)),
     "unknown flag": _tampered(lambda r: r["rows"][0].update(flag=SECRET)),
     "wrong source": _tampered(lambda r: r["rows"][5].update(source=SECRET)),
-    "toggle claimed": _tampered(lambda r: next(row for row in r["rows"] if row["informational"]).update(informational=False)),
+    "toggle claimed": _tampered(lambda r: r["rows"][5].update(informational=False)),
     "duplicate row": _tampered(lambda r: r["rows"].append(r["rows"][0])),
     "other coverage": _tampered(lambda r: r.update(coverage=SECRET)),
 }

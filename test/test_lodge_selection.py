@@ -21,8 +21,6 @@ SELF, NONE = "microphone=(self), camera=(self)", "microphone=(), camera=()"
 
 @pytest.mark.parametrize("path, policy, ancestors", [
     ("/", SELF, "'none'"),
-    ("/w/alpha", SELF, "'none'"),
-    ("/w/alpha/", SELF, "'none'"),
     ("/lodge-embed", SELF, "'self'"),
     ("/lodge-embed/", SELF, "'self'"),
     ("/wolt/alpha/site", SELF, "'self'"),

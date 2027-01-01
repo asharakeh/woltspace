@@ -993,6 +993,28 @@ def test_an_engine_database_that_cannot_be_read_is_a_warning(wolts, tmp_path, mo
     assert f"{ARCHIVE_ROOT}/beaverwolt/.hermes/state.db" not in _members(result.archive)
 
 
+def test_an_engine_database_with_an_unknown_table_type_still_goes_in(wolts, tmp_path):
+    """Its module is the engine's: this SQLite can copy the table, not count it."""
+    import sqlite3
+
+    conn = _live_engine_db(wolts / "beaverwolt/.hermes/state.db",
+                           ("CREATE TABLE sessions (id TEXT)",), ("INSERT INTO sessions VALUES ('s1')",))
+    conn.execute("PRAGMA writable_schema=ON")
+    conn.execute("INSERT INTO sqlite_master VALUES ('table', 'vectors', 'vectors', 0, "
+                 "'CREATE VIRTUAL TABLE vectors USING vec0(embedding float[4])')")
+    conn.close()
+    result = create_backup(wolts, out_dir=tmp_path / "out")
+    assert result.manifest["unreadable"] == []
+    back = restore_backup(result.archive, to=tmp_path / "back").wolts_dir / "beaverwolt/.hermes/state.db"
+    conn = sqlite3.connect(back)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="no such module"):
+            conn.execute("SELECT count(*) FROM vectors")
+        assert conn.execute("SELECT id FROM sessions").fetchall() == [("s1",)]
+    finally:
+        conn.close()
+
+
 def test_a_backup_leaves_nothing_beside_an_idle_engine_database(wolts, tmp_path):
     for conn in _engine_chats(wolts):
         conn.close()
@@ -2289,10 +2311,10 @@ def test_the_databases_stream_from_a_private_file_beside_the_archive(
 
     @contextmanager
     def spy(db, **kw):
-        with real(db, **kw) as (path, meta):
+        with real(db, **kw) as path:
             seen[kw["label"]] = (path.parent.parent, path.stat().st_size,
                                  path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777)
-            yield path, meta
+            yield path
 
     monkeypatch.setattr(backup_mod, "_snapshot_sqlite_file", spy)
     result = create_backup(wolts, out_dir=out)

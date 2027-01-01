@@ -809,6 +809,8 @@ def test_a_wrong_record_never_stops_a_terminal_that_is_not_its_own(
     elif path in ("stop", "delete"):
         getattr(sessions, f"{path}_session")("pal")
     elif path == "kill":
+        # bot.core took its own reference on first import, maybe while another test's fake was in place.
+        monkeypatch.setattr(core, "_tmux_stop", sessions._tmux_stop)
         assert core.kill_session("pal") is False
     elif path == "restart":
         sessions.SessionRegistry(tmp_path).adopt_runtime_sessions()

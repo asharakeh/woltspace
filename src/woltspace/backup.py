@@ -99,14 +99,20 @@ EXCLUDED_PATH_SUFFIXES = (
 
 #: The lodge's own database goes in as an in-memory snapshot: one member,
 #: consistent even while the lodge writes. Its live `-wal` and `-shm` stay out
-#: (above). Only the lodge's: another SQLite file's `-wal` holds committed rows,
-#: so an app's database is archived as it lies, sidecars and all.
+#: (above). Only the lodge's and ENGINE_DBS: another SQLite file's `-wal` holds
+#: committed rows, so an app's database is archived as it lies, sidecars and all.
 LODGE_DB = ".space/lodge.db"
 #: The Lodge page's chats (the bundled phone connector) go in the same way.
 #: Without encryption the copy leaves out the Web Push key and subscriptions.
 PHONE_DB = ".space/phone/phone.db"
 #: Notices to the owner that wait to be sent again: the same snapshot.
 RETRY_DB = ".space/inbox-outcome-retry.sqlite3"
+#: Engine databases an agent may have open: each goes in as a snapshot, like
+#: lodge.db, and its live `-wal`, `-shm` and `-journal` stay out.
+ENGINE_DBS = (
+    ".gemini/antigravity-cli/conversations/*.db",
+    ".gemini/antigravity-cli/conversation_summaries.db", ".hermes/state.db",
+)
 
 #: `.codex/shell_snapshots` earns its place twice over. Codex snapshots the
 #: shell environment into runnable `.sh` files, so every exported secret — the
@@ -132,23 +138,25 @@ EXCLUDED_FILE_SUFFIXES = (".pyc", ".sock")
 LEFT_OUT_NAME = "backup-left-out.tsv"
 _META_NAMES = frozenset({MANIFEST_NAME, LEFT_OUT_NAME})
 
+#: Session transcripts: reproducibility is the point, so a slim backup keeps
+#: every one, even inside a directory it otherwise drops (a checkout, a cache,
+#: a scratch lodge under `.tmp`). Such a directory is entered for its
+#: transcripts only; the rest of it is listed as left out. This covers every
+#: engine's `session_files` in harnesses.py, and the ENGINE_DBS.
+SLIM_TRANSCRIPT_PREFIXES = (
+    ".claude/projects/", ".claude-state/projects/", ".codex/sessions/",
+    ".codex/archived_sessions/", ".local/share/opencode/",
+    ".gemini/antigravity-cli/brain/", ".gemini/antigravity-cli/conversations/",
+    ".gemini/antigravity-cli/annotations/", ".gemini/antigravity-cli/conversation_summaries.db",
+    ".pi/agent/sessions/", ".hermes/state.db",
+)
 #: Slim: context is kept at any size. A path is context when, from some point
 #: down (so a nested lodge's wolts count too), it starts with one of these.
 SLIM_CONTEXT_PREFIXES = (
     "wolt/memory/", "wolt/wolt.json", "wolt.json", "CLAUDE.md", "AGENTS.md",
-    ".claude/projects/", ".claude-state/projects/", ".claude/skills/",
-    ".agents/skills/", "skills/", ".claude/file-history/", ".claude/todos/",
-    ".claude-state/file-history/", ".claude-state/todos/", ".codex/sessions/",
-    ".codex/archived_sessions/", ".codex/state_", ".codex/memories_", ".codex/goals_",
-    ".codex/queue_", ".local/share/opencode/", ".gemini/antigravity-cli/brain/",
-)
-#: Session transcripts: reproducibility is the point, so a slim backup keeps
-#: every one, even inside a directory it otherwise drops (a checkout, a cache,
-#: a scratch lodge under `.tmp`). Such a directory is entered for its
-#: transcripts only; the rest of it is listed as left out.
-SLIM_TRANSCRIPT_PREFIXES = (
-    ".claude/projects/", ".claude-state/projects/", ".codex/sessions/",
-    ".codex/archived_sessions/", ".local/share/opencode/", ".gemini/antigravity-cli/brain/",
+    ".claude/skills/", ".agents/skills/", "skills/", ".claude/file-history/", ".claude/todos/",
+    ".claude-state/file-history/", ".claude-state/todos/", ".codex/state_", ".codex/memories_",
+    ".codex/goals_", ".codex/queue_", *SLIM_TRANSCRIPT_PREFIXES,
 )
 #: ... and at the data root, the lodge's own config and state, `lodge.db`
 #: included (it is the lodge, not an app's database). Logs are not context.
@@ -348,9 +356,15 @@ def _dir_excluded(name: str, rel: str, path: Path) -> bool:
     return name in EXCLUDED_DIR_NAMES or _path_excluded(rel)
 
 
+def _is_engine_db(rel: str) -> bool:
+    return any(fnmatch.fnmatchcase("/" + rel, "*/" + pattern) for pattern in ENGINE_DBS)
+
+
 def _file_excluded(name: str, rel: str) -> bool:
     if name in EXCLUDED_FILE_NAMES or name.endswith(EXCLUDED_FILE_SUFFIXES):
         return True
+    if any(rel.endswith(c) and _is_engine_db(rel[: -len(c)]) for c in SQLITE_COMPANIONS):
+        return True  # its rows are in the snapshot
     return _path_excluded(rel)
 
 
@@ -818,8 +832,10 @@ def _snapshot_sqlite_file(
     with tempfile.TemporaryDirectory(prefix=".woltspace-snap-", dir=tmp_dir) as snap_dir:
         dest = Path(snap_dir) / Path(db).name
         os.close(_owner_only(dest))
-        with closing(sqlite3.connect(f"{Path(db).as_uri()}?mode=ro", uri=True)) as source, \
+        # rw, not ro: a read-only connection leaves an empty -wal and a -shm beside an idle database.
+        with closing(sqlite3.connect(f"{Path(db).as_uri()}?mode=rw", uri=True)) as source, \
                 closing(sqlite3.connect(dest, isolation_level=None)) as copy:
+            source.execute("SELECT 1 FROM sqlite_master").fetchone()  # locked: fails here, backup() would wait forever
             source.backup(copy)
             if sanitize:
                 sanitize(copy)
@@ -1017,8 +1033,9 @@ def _write_members(tar: tarfile.TarFile, scan: Scan, manifest: dict, *, scratch_
                 manifest["lodge_db"] = meta
             continue
         try:
-            if rel == RETRY_DB:
-                with _snapshot_sqlite_file(entry.path, label="retry queue", tmp_dir=scratch_dir) as (snap, _):
+            if rel == RETRY_DB or (entry.kind == "file" and _is_engine_db(rel)):
+                label = "retry queue" if rel == RETRY_DB else rel
+                with _snapshot_sqlite_file(entry.path, label=label, tmp_dir=scratch_dir) as (snap, _):
                     info = tar.gettarinfo(str(entry.path), entry.arcname)
                     info.size = snap.stat().st_size
                     with open(snap, "rb") as payload:

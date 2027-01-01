@@ -810,8 +810,8 @@ def _add_entry(tar: tarfile.TarFile, entry: Entry) -> None:
 def _snapshot_sqlite_file(
     db: Path, *, label: str, tmp_dir: Path | None = None,
     sanitize: Callable[[sqlite3.Connection], None] | None = None,
-) -> Iterator[tuple[Path, dict]]:
-    """A consistent copy of a SQLite database in a private temporary file, and its row counts.
+) -> Iterator[Path]:
+    """A consistent copy of a SQLite database in a private temporary file.
 
     The backup changes no rows: it first folds the WAL into the file (a
     TRUNCATE checkpoint, skipped with one line on stderr when busy or failed),
@@ -839,21 +839,26 @@ def _snapshot_sqlite_file(
             source.backup(copy)
             if sanitize:
                 sanitize(copy)
-            names = [row[0] for row in copy.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )]
-            tables = {
-                name: copy.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]
-                for name in names
-            }
-        yield dest, {"tables": tables}
+        yield dest
+
+
+def _row_counts(snap: Path) -> dict:
+    """Rows per table of a lodge database, for the manifest. Never for an engine's: it
+    may hold a table type this SQLite does not know, which copies but cannot be read."""
+    with closing(sqlite3.connect(snap)) as conn:
+        names = [row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )]
+        return {"tables": {
+            name: conn.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0] for name in names
+        }}
 
 
 def snapshot_lodge_db(db: Path) -> tuple[bytes, dict]:
     """The lodge database, every row (see _snapshot_sqlite_file)."""
-    with _snapshot_sqlite_file(db, label="lodge.db") as (path, meta):
-        return path.read_bytes(), meta
+    with _snapshot_sqlite_file(db, label="lodge.db") as path:
+        return path.read_bytes(), _row_counts(path)
 
 
 def _withhold_push(copy: sqlite3.Connection) -> None:
@@ -875,8 +880,8 @@ def _withhold_push(copy: sqlite3.Connection) -> None:
 
 def snapshot_phone_db(db: Path, *, encrypted: bool = False) -> tuple[bytes, dict]:
     """The Lodge page's chats, every message; the push key only when encrypted."""
-    with _snapshot_sqlite_file(db, label="phone.db", sanitize=None if encrypted else _withhold_push) as (path, meta):
-        return path.read_bytes(), {**meta, "vapid_withheld": not encrypted}
+    with _snapshot_sqlite_file(db, label="phone.db", sanitize=None if encrypted else _withhold_push) as path:
+        return path.read_bytes(), {**_row_counts(path), "vapid_withheld": not encrypted}
 
 
 def _owner_only(path: Path) -> int:
@@ -1018,9 +1023,10 @@ def _write_members(tar: tarfile.TarFile, scan: Scan, manifest: dict, *, scratch_
             phone = rel == PHONE_DB
             with ExitStack() as stack:
                 try:
-                    snap, meta = stack.enter_context(_snapshot_sqlite_file(
+                    snap = stack.enter_context(_snapshot_sqlite_file(
                         entry.path, label=label, tmp_dir=scratch_dir,
                         sanitize=_withhold_push if phone and not encrypted else None))
+                    meta = _row_counts(snap)
                     info = tar.gettarinfo(str(entry.path), entry.arcname)
                     info.size = snap.stat().st_size
                 except (OSError, sqlite3.Error) as exc:
@@ -1035,7 +1041,7 @@ def _write_members(tar: tarfile.TarFile, scan: Scan, manifest: dict, *, scratch_
         try:
             if rel == RETRY_DB or (entry.kind == "file" and _is_engine_db(rel)):
                 label = "retry queue" if rel == RETRY_DB else rel
-                with _snapshot_sqlite_file(entry.path, label=label, tmp_dir=scratch_dir) as (snap, _):
+                with _snapshot_sqlite_file(entry.path, label=label, tmp_dir=scratch_dir) as snap:
                     info = tar.gettarinfo(str(entry.path), entry.arcname)
                     info.size = snap.stat().st_size
                     with open(snap, "rb") as payload:
